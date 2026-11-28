@@ -575,6 +575,137 @@ def test_retired_or_revised_experience_cannot_return_through_previous_work(tmp_p
         storage.close()
 
 
+
+@pytest.mark.parametrize("change", ["revise", "withdraw"])
+def test_selected_reply_outside_posture_packet_cannot_revive_old_work_after_restart(
+        tmp_path, monkeypatch, change):
+    """The selected source and a bounded posture packet are separate inputs."""
+    world_path = tmp_path / "world.db"
+    expert_path = tmp_path / "expert.db"
+    kernel_path = tmp_path / "kernel.db"
+    scope = HarnessScope("world", "subject", "session", 0, "owner",
+                         context_id="work:work-b", turn_id="first")
+    storage = Storage(world_path)
+    memory = PostureMemory(storage, "world")
+    # A newer large example fills most of the posture packet. The explicitly
+    # selected example is still an independent source of the expert's advice.
+    old = memory.add_experience(**episode(
+        experience_id="selected-observation", representation="example",
+        title="Stored field observation", scope="subject",
+        lesson=None, conditions=None, counterexamples=None, shift=None,
+        excerpt="ORIGINAL_OBSERVATION " + "a" * 6900, note="Use the stored reading.",
+    ))
+    memory.add_experience(**episode(
+        experience_id="local-observation", context_id=scope.context_id,
+        representation="example", title="Local sample", lesson=None,
+        conditions=None, counterexamples=None, shift=None,
+        excerpt="z" * 7900, note="q" * 3900,
+    ))
+
+    def read_source(request_scope):
+        current = memory.get_experience(old["id"])
+        visible = memory.material_experience(
+            subject_id=request_scope.engram_id, context_id=request_scope.context_id,
+            experience_id=old["id"])
+        status = ("withdrawn" if visible is None else
+                  "current" if current["revision"] == 1 else "revised")
+        result = {"id": old["id"], "revision": 1,
+                  "currentRevision": current["revision"], "status": status}
+        if visible is not None:
+            result["selected"] = {key: visible[key] for key in
+                                  ("id", "revision", "title", "excerpt", "note", "record_type")}
+        return result
+
+    def bind(expert):
+        def projections(request_scope):
+            source = read_source(request_scope)
+            return (source_context(source), source_context(source, include_current=True))
+        expert.bind_selected_source_material(
+            lambda request_scope: source_context(read_source(request_scope), include_current=True),
+            projections=projections)
+
+    def forks(requests):
+        return [json.loads(item["content"].split("WORK_MATERIAL_JSON\n", 1)[1])
+                for request in requests for item in request["messages"]
+                if isinstance(item.get("content"), str)
+                and "WORK_MATERIAL_JSON\n" in item["content"]]
+
+    def run(expert, store, turn, requests, prompt):
+        model = model_fixture(monkeypatch, requests, all_contributions=True)
+        runner = TurnRunner(
+            store, model_adapter=model, tool_provider=NoTools(),
+            turn_advisor=SelectedSourceTurnAdvisor(
+                store, read_source, expert.advisor(store, model, turn)),
+            response_reviewer=expert.posture_reviewer(store, model, turn))
+        try:
+            outcome = runner.run(turn, prompt=prompt)
+            assert outcome.status is TurnStatus.SUCCEEDED
+            expert.record_outcome(store, turn, outcome)
+        finally:
+            runner.close()
+
+    expert = ExpertRuntime(expert_path, guard=lambda: None,
+                           posture_memory=memory, expert_active=False)
+    store = HarnessStore(kernel_path)
+    bind(expert)
+    try:
+        requests = []
+        run(expert, store, scope, requests, "Proceed.")
+        packets = forks(requests)
+        assert len(packets) == 2
+        assert all(old["id"] not in {ref["id"] for ref in
+                   packet["posture_experiences"]["offered_posture_revisions"]}
+                   for packet in packets)
+        assert "ORIGINAL_OBSERVATION" in packets[1]["current_selected_source"]["content"]
+        earlier = expert.store.turn_decisions(scope.as_dict())
+        earlier_ids = {record["id"] for record in earlier}
+        assert len(earlier_ids) == 2
+        # The short pre-action and full delivery projections differ, yet
+        # neither should discard valid previous local work.
+        assert len({record["computation"]["selected_source_digest"]
+                    for record in earlier}) == 2
+        assert {record["id"] for record in expert.work_materials(
+            scope, expert.posture_materials(scope))["previous_computations"]} == earlier_ids
+    finally:
+        expert.close()
+        store.close()
+        storage.close()
+
+    storage = Storage(world_path)
+    memory = PostureMemory(storage, "world")
+    expert = ExpertRuntime(expert_path, guard=lambda: None,
+                           posture_memory=memory, expert_active=False)
+    store = HarnessStore(kernel_path)
+    bind(expert)
+    try:
+        next_turn = scope.for_turn("next")
+        assert {record["id"] for record in expert.work_materials(
+            next_turn, expert.posture_materials(next_turn))["previous_computations"]} == earlier_ids
+        if change == "revise":
+            memory.revise_experience(old["id"], expected_revision=1,
+                                     changes={"note": "Obtain a fresh reading instead."})
+        else:
+            memory.record_feedback(old["id"], expected_revision=1, verdict="withdrawn",
+                                   evidence="The stored observation has expired.")
+        requests = []
+        run(expert, store, next_turn, requests, "Continue.")
+        packets = forks(requests)
+        assert len(packets) == 2
+        for packet in packets:
+            assert not earlier_ids.intersection(
+                record["id"] for record in packet["previous_local_work"])
+            assert f'"status": "{change + "d" if change == "revise" else "withdrawn"}"' in (
+                packet["current_selected_source"]["content"])
+        # Historical evidence remains inspectable; only its new admission changes.
+        assert {record["id"] for record in
+                expert.store.turn_decisions(scope.as_dict())} == earlier_ids
+        assert memory.get_experience(old["id"])["excerpt"] == old["excerpt"]
+    finally:
+        expert.close()
+        store.close()
+        storage.close()
+
+
 def test_disabling_posture_retains_ordinary_expert_history_without_reviving_posture(tmp_path):
     expert = ExpertRuntime(tmp_path / "expert.db", guard=lambda: None, expert_active=True)
     scope = HarnessScope("world", "subject", "session", 0, "owner", context_id="origin", turn_id="next")
