@@ -35,6 +35,12 @@ export function activationMessageTarget(
   if (!pageId || !validPageIds.has(pageId)) return null;
   const eventId = side === 'receiver' ? entry.eventId : entry.sourceEventId;
   const messageId = side === 'receiver' ? entry.messageId : entry.sourceMessageId;
+  // A convergence root is not a visible message. Navigate only to its
+  // separately verified answer, leaving both input sources in the Work.
+  if (side === 'receiver' && entry.kind === 'pulse') {
+    return entry.status === 'settled' && typeof entry.resultMessageId === 'string' && entry.resultMessageId
+      ? { pageId, messageId: entry.resultMessageId } : { pageId };
+  }
   // Preserve the existing source-checked activation-message destination.
   if (messageId && messageId === eventId) return { pageId, messageId };
   // An empty spontaneous input has no message of its own. The server may

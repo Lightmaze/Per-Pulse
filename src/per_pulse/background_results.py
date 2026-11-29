@@ -21,8 +21,19 @@ def background_result_message(runtime: RuntimeService, event_id: str,
     with runtime.storage._lock:
         event = ledger.get_event(event_id)
         if (event is None or event.world_id != runtime.world_id
-                or event.center_id != center_id or event.status.value != 'settled'
-                or event.kind.value not in {'spontaneous', 'propagation'}):
+                or event.center_id != center_id or event.status.value != 'settled'):
+            return None
+        if event.kind.value == 'pulse':
+            if event.metadata.get('context_pulse') != 'convergence' or event.source.value != 'self':
+                return None
+            integration = ledger.get_dendritic_integration_for_event(event.id)
+            if (integration is None or integration.aggregate_event_id != event.id
+                    or integration.world_id != event.world_id
+                    or integration.center_id != event.center_id
+                    or integration.delivery_class != 'propagation'
+                    or integration.member_count < 2):
+                return None
+        elif event.kind.value not in {'spontaneous', 'propagation'}:
             return None
         row = runtime.storage._conn.execute(
             'SELECT id FROM harness_turns WHERE event_id=? AND engram_id=? '

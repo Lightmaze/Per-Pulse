@@ -519,10 +519,32 @@ def test_two_local_outputs_converge_once_with_both_sources_and_no_transcript_cop
         assert {message["sourcePageId"] for message in visible} == {first, second}
         assert all(message["role"] == "system" for message in visible)
         assert fused.id not in {message["id"] for message in final["messages"]}
-        assert client.get("/api/pulse").json()["budget"]["used"] == 2
+        result = [message for message in final["messages"] if message["role"] == "assistant"][-1]["id"]
+        assert runtime.causal_ledger.get_event(result).parent_event_id == fused.id
+        pulse = client.get("/api/pulse").json()
+        activation = next(item for item in pulse["recentActivations"] if item["eventId"] == fused.id)
+        assert activation["pageId"] == target
+        assert activation["messageId"] is None
+        assert activation["resultMessageId"] == result
+        assert activation["sourcePageId"] is None and activation["sourceMessageId"] is None
+        expected_history = [{
+            "eventId": fused.id, "pageId": target, "resultMessageId": result,
+            "kind": "pulse", "sourcePageId": None, "sourceMessageId": None,
+        }]
+        assert client.get("/api/pulse/results").json()["results"] == expected_history
+        hits = runtime._causal_message_projection(
+            engram_id=runtime.continuity_engram_id, owned_work_messages=True,
+            session_admitted=True, pulse_results_only=True, content_query="B_FIXTURE_OUTPUT",
+        )
+        assert [hit["event_id"] for hit in hits] == [result]
+        anchored = client.get(f"/api/pages/{target}", params={"sourceMessageId": result}).json()
+        assert any(message["id"] == result for message in anchored["messages"])
+        assert len(fixture.requests) == 6, "Reading the completed synthesis cannot launch another model turn."
+        assert pulse["budget"]["used"] == 2
     with client_for(tmp_path, pulse=settings, model_factory=fixture.factory) as client:
         time.sleep(0.2)
         assert assistant_count(view(client, target)) == 2
+        assert client.get("/api/pulse/results").json()["results"] == expected_history
         assert len(fixture.requests) == 6
         assert client.get("/api/pulse").json()["budget"]["used"] == 2
 

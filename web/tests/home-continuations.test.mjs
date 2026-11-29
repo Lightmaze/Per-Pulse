@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { homeContinuations, homeWorkNeedsAttention, verifiedHomePulse } from '../src/homeContinuations.ts';
+import { activationMessageTarget } from '../src/pulseAttention.ts';
 
 const work = (id) => ({ id, kind: 'work', title: id });
 const pages = [{ id: 'home', kind: 'home', title: 'Home' }, work('source'), work('receiver'), work('another')];
@@ -32,6 +33,23 @@ test('Home opens a completed propagated answer rather than its incoming system m
   assert.deepEqual(row.receiver, { pageId: 'receiver', messageId: 'completed-answer' });
   assert.deepEqual(row.source, { pageId: 'source', messageId: 'original-incoming' });
   assert.deepEqual(homeContinuations(pulse, pages, 3, new Set(['incoming'])), []);
+});
+
+test('Home and Activity reopen a verified convergence answer, not its aggregate root', () => {
+  const fused = event('fused', 'receiver', {
+    kind: 'pulse', messageId: null, resultMessageId: 'synthesis',
+    sourceEventId: null, sourceMessageId: null, sourcePageId: null, sourceCenterId: null,
+  });
+  const validIds = new Set(['receiver']);
+  const [row] = homeContinuations(state(fused), pages);
+  assert.deepEqual(row.receiver, { pageId: 'receiver', messageId: 'synthesis' });
+  assert.equal(row.source, null);
+  assert.deepEqual(activationMessageTarget(fused, validIds, 'receiver'), row.receiver);
+  assert.deepEqual(homeContinuations(state(fused), pages, 3, new Set(['fused'])), []);
+  const unverified = { ...fused, resultMessageId: null, messageId: 'fused' };
+  assert.deepEqual(homeContinuations(state(unverified), pages), []);
+  assert.deepEqual(activationMessageTarget(unverified, validIds, 'receiver'), { pageId: 'receiver' });
+  assert.deepEqual(homeContinuations(state({ ...fused, status: 'running' }), pages), []);
 });
 
 test('Home projects settled original Work messages, latest one per context', () => {

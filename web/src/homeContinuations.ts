@@ -51,13 +51,13 @@ export function homeContinuations(
   // The server returns its latest twenty durable activations in descending
   // order. Preserve that order; do not treat an event ID as a timestamp.
   for (const event of pulse.recentActivations ?? []) {
-    if (event.status !== 'settled' || !['propagation', 'spontaneous'].includes(event.kind)) continue;
+    if (event.status !== 'settled' || !['propagation', 'spontaneous', 'pulse'].includes(event.kind)) continue;
     const page = event.pageId && known.get(event.pageId);
     if (!page || displayed.has(page.id)) continue;
     // A propagated input is not the completed Work answer. Match the archive.
     const target = typeof event.resultMessageId === 'string' && event.resultMessageId
       ? { pageId: page.id, messageId: event.resultMessageId }
-      : activationMessageTarget(event, validIds, 'receiver');
+      : event.kind === 'pulse' ? null : activationMessageTarget(event, validIds, 'receiver');
     if (!target?.messageId) continue; // Never fabricate a World message link.
     displayed.add(page.id);
     // Opening the latest event should not resurrect an older event from the
