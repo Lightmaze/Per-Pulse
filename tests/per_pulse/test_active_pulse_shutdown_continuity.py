@@ -1,0 +1,201 @@
+"""Finish foreground work while one Pulse is live, then resume its sibling.
+
+Explicit synthetic HTTP decisions; native World, Kernel, SQLite and real files.
+Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+from fastapi.testclient import TestClient
+import httpx
+
+from material_fixture import MaterialFixture
+from per_pulse.app import create_app
+from per_pulse.service import PulseSettings
+from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+from test_pulse_integration import client_for, connect, eventually, page, view
+
+
+def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_path, monkeypatch):
+    monkeypatch.setenv("PER_PULSE_SHUTDOWN_CONTINUITY_KEY", "explicit-synthetic-credential")
+    entered, release, aborted = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    lock = threading.Lock()
+    evidence = "The north entrance is open; use the north entrance."
+    late_reply = "An aborted transport must not publish this late reply."
+    foreground_bytes = "# Current work\nComplete the independent checklist.\n"
+    resumed_bytes = "# Access brief\n" + evidence + "\n"
+
+    def factory(scope):
+        def respond(request):
+            messages = json.loads(request.content)["messages"]
+            text = json.dumps(messages)
+            user_indices = [i for i, row in enumerate(messages) if row["role"] == "user"]
+            boundary = user_indices[-1] if user_indices else -1
+            task = str(messages[boundary]["content"]) if boundary >= 0 else ""
+            with lock:
+                calls.append((scope.context_id, scope.turn_id, task, evidence in text))
+            if "PUBLISH_ACCESS_EVIDENCE" in task:
+                return MaterialFixture.response(evidence)
+            if "INTERRUPTED_READER" in task and evidence in text:
+                entered.set()
+                if not release.wait(60):
+                    return httpx.Response(504, text="Explicit fixture timeout")
+                return MaterialFixture.response(late_reply)
+            if "FOREGROUND_CHECKLIST" in task:
+                path, body = "foreground-checklist.md", foreground_bytes
+            elif "RETAINED_ACCESS_BRIEF" in task and evidence in text:
+                path, body = "resumed-access.md", resumed_bytes
+            else:
+                return MaterialFixture.response("Ready for the next contribution.")
+            results = [json.loads(row["content"]) for row in messages[boundary + 1:]
+                       if row["role"] == "tool"]
+            if not results:
+                return MaterialFixture.response(tool="mutate_file", arguments={
+                    "path": path, "expected_digest": None, "content": body,
+                })
+            assert all(result["status"] == "succeeded" for result in results)
+            if len(results) == 1:
+                return MaterialFixture.response(tool="work", sequence=1, arguments={
+                    "op": "report", "kind": "result", "note": "Completed the requested file.",
+                    "artifact_path": path,
+                })
+            return MaterialFixture.response("The requested file is complete.")
+
+        return ChatHTTPModelAdapter(
+            ChatHTTPConfig("https://fixture.invalid/chat/completions", "shutdown-continuity-fixture",
+                           credential_env="PER_PULSE_SHUTDOWN_CONTINUITY_KEY", max_retries=0),
+            transport=httpx.MockTransport(respond),
+        )
+
+    settings = PulseSettings(enabled=True, spontaneous_rate=0, check_interval_seconds=.01,
+                             refractory_seconds=0, max_background_pulses_per_hour=2,
+                             max_propagation_depth=1)
+    options = dict(pulse=settings, model_factory=factory, posture=False,
+                   allow_workspace_actions=True, auto_apply_edits=True)
+
+    def patch(client, path, body):
+        result = client.patch(path, json=body)
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    def idle(client, work, answer):
+        return eventually(lambda: view(client, work),
+                          lambda state: state["page"]["status"] == "idle" and any(
+                              row["role"] == "assistant" and row["content"] == answer
+                              for row in state["messages"]), timeout=15)
+
+    def file_delivery(client, work, path, expected):
+        home = eventually(lambda: view(client, "home"), lambda state: any(
+            row.get("sourcePageId") == work and
+            (row.get("reportedArtifact") or {}).get("path") == path
+            for row in state["messages"]), timeout=15)
+        card = next(row for row in home["messages"] if row.get("sourcePageId") == work
+                    and (row.get("reportedArtifact") or {}).get("path") == path)
+        artifact, = client.get(f"/api/pages/{work}/artifacts").json()["artifacts"]
+        assert card["reportedArtifact"]["artifactId"] == artifact["id"]
+        assert client.get(f"/api/pages/{work}/artifacts/{artifact['id']}/download").content == expected.encode()
+        return artifact["id"], card["id"]
+
+    with client_for(tmp_path, **options) as client:
+        runtime = client.app.state.pages.runtime
+        subject, world = runtime.continuity_engram_id, runtime.world_id
+        patch(client, "/api/pulse", {"paused": True})
+        source = page(client, "Entrance observation", "Prepare the entrance observation.")
+        interrupted = page(client, "Interrupted reading", "INTERRUPTED_READER")
+        retained = page(client, "Later access brief", "RETAINED_ACCESS_BRIEF")
+        for work in (source, interrupted, retained):
+            idle(client, work, "Ready for the next contribution.")
+        connect(client, source, interrupted, weight=.9)
+        connect(client, source, retained, weight=.9)
+        patch(client, f"/api/pulse/contexts/{retained}", {"paused": True})
+        sent = client.post(f"/api/pages/{source}/messages", json={"content": "PUBLISH_ACCESS_EVIDENCE"})
+        assert sent.status_code == 202, sent.text
+        original = idle(client, source, evidence)
+        source_result = next(row["id"] for row in original["messages"] if row["content"] == evidence)
+        patch(client, "/api/pulse", {"paused": False})
+        try:
+            assert entered.wait(15), "The first native propagation never reached its model."
+            def propagations():
+                return runtime.causal_ledger.list_events(kind="propagation", limit=20)
+            rows = eventually(propagations, lambda events: len(events) == 2)
+            centers = {work: runtime.world.get_task_front(work).center_id
+                       for work in (interrupted, retained)}
+            active = next(row for row in rows if row.center_id == centers[interrupted])
+            queued = next(row for row in rows if row.center_id == centers[retained])
+            assert active.status.value == "running"
+            assert queued.status.value == "queued"
+            assert active.parent_event_id == queued.parent_event_id == source_result
+            assert client.get("/api/pulse").json()["budget"]["used"] == 2
+
+            # Pause only new activity. The other Work remains in a real
+            # provider request while the person completes their own file.
+            patch(client, "/api/pulse", {"paused": True})
+            foreground = page(client, "Current checklist", "FOREGROUND_CHECKLIST")
+            idle(client, foreground, "The requested file is complete.")
+            output, report_id = file_delivery(client, foreground, "foreground-checklist.md", foreground_bytes)
+            written = tmp_path / "workspace" / "foreground-checklist.md"
+            mtime = written.stat().st_mtime_ns
+            assert not release.is_set()
+            assert runtime.causal_ledger.get_event(active.id).status.value == "running"
+            assert runtime.causal_ledger.get_event(queued.id).status.value == "queued"
+
+            # Let native abort persist the cancellation before the synthetic
+            # transport returns. Do not synthesize a terminal causal event,
+            # remove the lease, or force a new execution context.
+            original_abort = runtime.harness.abort
+            def cooperative_abort(engram_id):
+                try:
+                    return original_abort(engram_id)
+                finally:
+                    aborted.set()
+                    release.set()
+            with monkeypatch.context() as patcher:
+                patcher.setattr(runtime.harness, "abort", cooperative_abort)
+                client.portal.call(runtime.stop)
+                shutdown = runtime.close(timeout=10)
+                assert aborted.is_set()
+                assert shutdown.physical_exit_proven, shutdown.to_dict()
+                assert shutdown.owner_lease.value == "released", shutdown.to_dict()
+        finally:
+            release.set()
+
+    with lock:
+        before = len(calls)
+    # A plain restart restores the original user policy, not fixture defaults.
+    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        state = client.get("/api/pulse").json()
+        assert state["paused"] and state["budget"]["used"] == 2
+        assert runtime.causal_ledger.get_event(queued.id).status.value == "queued"
+        assert runtime.causal_ledger.get_event(active.id).status.value not in {"queued", "running"}
+        assert all(row["content"] != late_reply for row in view(client, interrupted)["messages"])
+        assert file_delivery(client, foreground, "foreground-checklist.md", foreground_bytes) == (output, report_id)
+        assert written.stat().st_mtime_ns == mtime
+        assert next(row["id"] for row in view(client, source)["messages"] if row["content"] == evidence) == source_result
+        time.sleep(.1)
+        with lock:
+            assert len(calls) == before
+        patch(client, f"/api/pulse/contexts/{retained}", {"paused": False})
+        assert runtime.causal_ledger.get_event(queued.id).status.value == "queued"
+        patch(client, "/api/pulse", {"paused": False})
+        idle(client, retained, "The requested file is complete.")
+        resumed_output, resumed_report = file_delivery(client, retained, "resumed-access.md", resumed_bytes)
+        assert runtime.causal_ledger.get_event(queued.id).status.value == "settled"
+        visible = next(row for row in view(client, retained)["messages"] if row["id"] == queued.id)
+        assert visible["sourcePageId"] == source and visible["sourceMessageId"] == source_result
+        assert client.get("/api/pulse").json()["budget"]["used"] == 2
+        assert written.stat().st_mtime_ns == mtime
+        with lock:
+            assert not any(task == "INTERRUPTED_READER" and has_evidence
+                           for _, _, task, has_evidence in calls[before:])
+
+    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+        assert file_delivery(client, retained, "resumed-access.md", resumed_bytes) == (resumed_output, resumed_report)
+        assert file_delivery(client, foreground, "foreground-checklist.md", foreground_bytes) == (output, report_id)
+        assert written.stat().st_mtime_ns == mtime
+        assert client.get("/api/pulse").json()["budget"]["used"] == 2
