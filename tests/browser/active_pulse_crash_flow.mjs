@@ -40,10 +40,11 @@ const wait = async (probe, label, timeout = 25000) => {
   }
   throw new Error('Timed out: ' + label + '\n' + (last || '') + '\n' + serverLog);
 };
+const installedWheel = process.env.PER_PULSE_INSTALLED_WHEEL === '1';
 const start = mode => {
-  const child = spawn(python, [join(root, 'tests/browser/active_pulse_crash_server.py'),
+  const child = spawn(python, [...(installedWheel ? ['-I'] : []), join(root, 'tests/browser/active_pulse_crash_server.py'),
     '--data-dir', home, '--evidence-dir', evidenceDir, '--port', String(port), '--mode', mode],
-  { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+  { cwd: installedWheel ? directory : root, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', data => { serverLog += data; });
   child.stderr.on('data', data => { serverLog += data; });
   return child;
@@ -230,7 +231,7 @@ try {
   assert.deepEqual(errors, []);
   if (screenshots) await page.screenshot({ path: join(screenshots, 'active-pulse-crash-restored-deliveries.png') });
   checks.push('a second restart preserves both receipts, bytes, effect modification times and budget without additional requests');
-  console.log(JSON.stringify({ passed: checks.length, checks, leaseWaitMs: leaseDelay,
+  console.log(JSON.stringify({ passed: checks.length, checks, leaseWaitMs: leaseDelay, installedWheel,
     provider: 'explicit synthetic HTTP; real Chromium, native World/Kernel/SQLite and OS process death' }));
 } catch (error) {
   console.error(error.stack, '\nSERVER:\n', serverLog);

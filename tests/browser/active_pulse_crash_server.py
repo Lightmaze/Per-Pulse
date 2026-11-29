@@ -31,6 +31,15 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--mode", choices=("before-crash", "after-crash"), required=True)
     args = parser.parse_args()
+    if os.environ.get('PER_PULSE_INSTALLED_WHEEL') == '1':
+        import per_pulse.app
+        import pulse_system
+        import pulse_harness
+        prefix = Path(sys.prefix).resolve()
+        assert sys.prefix != sys.base_prefix, 'Use an isolated wheel installation'
+        for module in (per_pulse.app, pulse_system, pulse_harness):
+            assert Path(module.__file__).resolve().is_relative_to(prefix), module.__file__
+        assert (Path(per_pulse.app.__file__).parent / 'static' / 'index.html').is_file()
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     journal = args.evidence_dir / "pulse-requests.jsonl"
     lock = threading.Lock()
