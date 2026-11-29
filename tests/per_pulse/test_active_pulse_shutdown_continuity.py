@@ -24,7 +24,6 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
     entered, release, aborted = threading.Event(), threading.Event(), threading.Event()
     calls = []
     local_contexts = {}
-    local_initial_turns = {}
     lock = threading.Lock()
     evidence = "The north entrance is open; use the north entrance."
     late_reply = "An aborted transport must not publish this late reply."
@@ -38,23 +37,24 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
             user_indices = [i for i, row in enumerate(messages) if row["role"] == "user"]
             boundary = user_indices[-1] if user_indices else -1
             task = str(messages[boundary]["content"]) if boundary >= 0 else ""
-            # Native propagation has its own prompt and turn. It is not a
-            # repeated user message. Remember the actual context and initial
-            # turn from the foreground request, as in the live reentry test.
+            # The factory is bound to a session, not a turn. Its turn_id is
+            # empty even during native propagation. Route this explicit HTTP
+            # fixture using the observed destination session and incoming
+            # prompt; the durable causal ledger below checks turn identity.
             with lock:
                 for marker in ("INTERRUPTED_READER", "RETAINED_ACCESS_BRIEF"):
-                    if marker in task and marker not in local_contexts:
-                        local_contexts[marker] = scope.context_id
-                        local_initial_turns[marker] = scope.turn_id
-                calls.append((scope.context_id, scope.turn_id, task, evidence in text))
+                    if task == marker:
+                        previous = local_contexts.setdefault(marker, scope.context_id)
+                        assert previous == scope.context_id
+                calls.append((scope.context_id, task, evidence in text))
                 interrupted_turn = (scope.context_id == local_contexts.get("INTERRUPTED_READER")
-                                    and scope.turn_id != local_initial_turns.get("INTERRUPTED_READER"))
+                                    and task != "INTERRUPTED_READER")
                 retained_turn = (scope.context_id == local_contexts.get("RETAINED_ACCESS_BRIEF")
-                                 and scope.turn_id != local_initial_turns.get("RETAINED_ACCESS_BRIEF"))
+                                 and task != "RETAINED_ACCESS_BRIEF")
             if "PUBLISH_ACCESS_EVIDENCE" in task:
                 return MaterialFixture.response(evidence)
             if interrupted_turn:
-                assert evidence in text, "The native propagation lost its source content."
+                assert task == evidence, "The native propagation lost its source prompt."
                 entered.set()
                 if not release.wait(60):
                     return httpx.Response(504, text="Explicit fixture timeout")
@@ -62,7 +62,7 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
             if "FOREGROUND_CHECKLIST" in task:
                 path, body = "foreground-checklist.md", foreground_bytes
             elif retained_turn:
-                assert evidence in text, "The resumed propagation lost its source content."
+                assert task == evidence, "The resumed propagation lost its source prompt."
                 path, body = "resumed-access.md", resumed_bytes
             else:
                 return MaterialFixture.response("Ready for the next contribution.")
@@ -214,9 +214,9 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert written.stat().st_mtime_ns == mtime
         with lock:
             assert not any(context == local_contexts["INTERRUPTED_READER"]
-                           for context, _, _, _ in calls[before:])
+                           for context, _, _ in calls[before:])
             assert any(context == local_contexts["RETAINED_ACCESS_BRIEF"] and has_evidence
-                       for context, _, _, has_evidence in calls[before:])
+                       for context, _, has_evidence in calls[before:])
 
     with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
         assert file_delivery(client, retained, "resumed-access.md", resumed_bytes) == (resumed_output, resumed_report)
