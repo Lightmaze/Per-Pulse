@@ -134,7 +134,14 @@ def main():
                              for row in rows],
         }
 
-    app.router.routes.insert(0, app.router.routes.pop())
+    @app.get("/api/__pulse-crash/event/{event_id}")
+    def event_status(event_id: str):
+        event = app.state.pages.runtime.causal_ledger.get_event(event_id)
+        return {"status": event.status.value if event is not None else None}
+
+    # Fixture read-only routes must precede the production SPA fallback.
+    for _ in range(2):
+        app.router.routes.insert(0, app.router.routes.pop())
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="error")
 
 

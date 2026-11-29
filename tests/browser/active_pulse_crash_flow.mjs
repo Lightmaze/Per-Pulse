@@ -114,8 +114,11 @@ try {
     }, 'Home has consumed the exact native report ' + path);
     const [artifact] = (await get('/api/pages/' + work + '/artifacts')).artifacts;
     assert.equal(report.reportedArtifact.artifactId, artifact.id);
+    await wait(async () => (await get('/api/__pulse-crash/event/' + report.id)).status === 'settled',
+      'exact Home report causal event settled');
     await open('home', 'Home');
     const card = page.locator('#message-' + report.id);
+    await card.getByRole('button', { name: 'Open verified file' }).click();
     const download = page.waitForEvent('download');
     await card.getByRole('button', { name: 'Download file', exact: true }).click();
     const result = await download;
@@ -163,6 +166,8 @@ try {
   const crashState = await status();
   assert.equal(crashState.propagations.find(row => row.id === active.id).status, 'running');
   assert.equal(crashState.propagations.find(row => row.id === queued.id).status, 'queued');
+  await open(retained, 'Later access brief');
+  assert.equal(await page.locator('.composer textarea').inputValue(), retainedDraft);
   const requests = await journal();
   checks.push('active native Pulse and held sibling coexist with a completed, downloaded foreground file');
   // Confirm real OS death before reading the native lease. Never shorten it.
