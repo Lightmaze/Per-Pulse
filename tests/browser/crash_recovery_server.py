@@ -46,7 +46,9 @@ def main():
         last_user = next((m for m in reversed(payload["messages"])
                           if m.get("role") == "user"), {})
         is_summary = summary_allowed.is_set() and _SUCCESSION_PROMPT in json.dumps(last_user, ensure_ascii=False)
-        record({"kind": "summary_request" if is_summary else "request", "mode": args.mode})
+        messages = payload["messages"]
+        is_home = args.mode == "reply" and not is_summary and "Completed the recovered report." in json.dumps(last_user)
+        record({"kind": "summary_request" if is_summary else "home_request" if is_home else "request", "mode": args.mode})
         if is_summary:
             delta = {"content": "Retain the original Work and its unconfirmed file effect. [Synthetic summary fixture]"}
             finish = "stop"
@@ -57,12 +59,52 @@ def main():
                     "content": "Written once before the process died.\n",
                 })}}]}
             finish = "tool_calls"
-        else:
-            # Deliberately respond only to a NEW human instruction. The test
-            # independently asserts that restarting never calls this fixture.
-            assert "CONTINUE_AFTER_REVIEW" in json.dumps(last_user), "Old work was replayed"
-            delta = {"content": "Continued the same Work after review. [Synthetic crash fixture]"}
+        elif is_home:
+            delta = {"content": "Received the recovered report. [Synthetic crash fixture]"}
             finish = "stop"
+        else:
+            # Check the actual provider wire, not merely the observer UI.
+            # Every assistant call must be followed by a corresponding result
+            # before a new user message or assistant round can start.
+            pending = set()
+            for row in messages:
+                if row["role"] == "tool":
+                    assert row["tool_call_id"] in pending, row
+                    pending.remove(row["tool_call_id"])
+                else:
+                    assert not pending, ("Unpaired historical tool calls", pending)
+                    pending = {call["id"] for call in row.get("tool_calls", [])}
+            assert not pending, pending
+            assert "CONTINUE_AFTER_REVIEW" in json.dumps(last_user), "Old work was replayed"
+            assert any(row["role"] == "user" and "recovered-report.md" in row["content"]
+                       for row in messages), "Original task is missing"
+            old = [json.loads(row["content"]) for row in messages
+                   if row["role"] == "tool" and row["tool_call_id"] == "fixture-crash-write"]
+            assert len(old) == 1 and old[0]["status"] == "uncertain", old
+            assert old[0]["error_code"] == "recovery_unknown_effect", old
+            index = max(i for i, row in enumerate(messages) if row["role"] == "user")
+            results = [json.loads(row["content"]) for row in messages[index + 1:] if row["role"] == "tool"]
+            assert all(row["status"] == "succeeded" for row in results), results
+            if not results:
+                name, arguments = "read_file", {"path": "interrupted.txt"}
+            elif len(results) == 1:
+                observed = results[0]["output"]["content"]
+                assert observed == "Written once before the process died.\n", results
+                name, arguments = "mutate_file", {"path": "recovered-report.md",
+                    "expected_digest": None, "content": "# Recovered report\n\n" + observed}
+            elif len(results) == 2:
+                name, arguments = "work", {"op": "report", "kind": "result",
+                    "note": "Completed the recovered report.", "artifact_path": "recovered-report.md"}
+            else:
+                assert len(results) == 3, results
+                name = None
+            if name:
+                delta = {"tool_calls": [{"index": 0, "id": f"fixture-continue-{len(results)}",
+                    "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+                finish = "tool_calls"
+            else:
+                delta = {"content": "Continued the same Work after review. [Synthetic crash fixture]"}
+                finish = "stop"
         chunks = [
             {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
             {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],

@@ -68,7 +68,7 @@ try {
   assert.equal(await page.title(), 'Per Pulse');
   await page.getByRole('button', { name: 'Create a page', exact: true }).click();
   await page.getByRole('textbox', { name: 'Page name', exact: true }).fill('Interrupted file');
-  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill('WRITE_BEFORE_CRASH');
+  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill('WRITE_BEFORE_CRASH: save the observation in interrupted.txt, then create recovered-report.md from the actual observation and report the completed file to Home.');
   await page.getByRole('button', { name: 'Create page', exact: true }).click();
   await page.getByText('Your approval is needed', { exact: true }).waitFor();
   const work = new URL(page.url()).pathname.split('/').pop();
@@ -136,12 +136,37 @@ try {
   assert.equal(await page.locator('.composer textarea').inputValue(), draft);
   await page.locator('.composer textarea').fill('CONTINUE_AFTER_REVIEW');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await page.getByText('Your approval is needed', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Allow once', exact: true }).click();
   await page.getByText('Continued the same Work after review. [Synthetic crash fixture]', { exact: true }).waitFor();
   await outcomes.locator('summary').click();
   assert.match(await outcomes.innerText(), /interrupted\.txt/);
-  assert.deepEqual((await journal()).map(event => event.kind), ['request', 'effect', 'request']);
   assert.equal((await stat(file)).mtimeMs, fileStat.mtimeMs);
-  checks.push('Home does not expose Work action details; new input continues the original Work without a repeat effect');
+  const resultPath = join(home, 'workspace/recovered-report.md');
+  const resultBytes = await readFile(resultPath);
+  assert.equal(resultBytes.toString('utf8'), '# Recovered report\n\nWritten once before the process died.\n');
+  const resultStat = await stat(resultPath);
+  const view = async id => (await (await fetch(base + '/api/pages/' + id)).json());
+  await wait(async () => {
+    const snapshot = await view('home');
+    return snapshot.page.status === 'idle' && snapshot.messages.some(row =>
+      row.content === 'Received the recovered report. [Synthetic crash fixture]');
+  }, 'Home settles the recovered Work delivery');
+  const report = (await view('home')).messages.find(row => row.reportedArtifact?.path === 'recovered-report.md');
+  assert.equal(report.sourcePageId, work);
+  assert.ok(report.sourceMessageId);
+  await page.locator('aside.sidebar').getByRole('link', { name: 'Home', exact: true }).click();
+  const article = page.locator('#message-' + report.id);
+  await article.getByRole('button', { name: 'Open verified file' }).click();
+  const downloaded = page.waitForEvent('download');
+  await article.getByRole('button', { name: 'Download file' }).click();
+  assert.deepEqual(await readFile(await (await downloaded).path()), resultBytes);
+  await article.getByRole('button', { name: 'Close file preview' }).click();
+  await article.locator('.source-line').getByRole('link', { name: 'Interrupted file', exact: true }).click();
+  await page.locator('#message-' + report.sourceMessageId).getByText('Continued the same Work after review. [Synthetic crash fixture]', { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).pathname.split('/').pop(), work);
+  assert.deepEqual((await journal()).map(event => event.kind), ['request', 'effect', 'request', 'request', 'request', 'request', 'home_request']);
+  checks.push('original Work reads the uncertain file, finishes a different approved file, reports to Home, downloads it and returns to the exact source without replay');
 
   const retainedDraft = 'Keep this draft while the original Work continues across a native generation.';
   await page.locator('.composer textarea').fill(retainedDraft);
@@ -158,8 +183,10 @@ try {
   assert.match(await outcomes.innerText(), /interrupted\.txt/);
   assert.equal(await page.locator('.composer textarea').inputValue(), retainedDraft);
   assert.equal(await outcomes.getByRole('button').count(), 0);
-  assert.equal((await (await fetch(base + `/api/pages/${work}/artifacts`)).json()).artifacts.length, 0);
-  assert.deepEqual((await journal()).map(event => event.kind), ['request', 'effect', 'request', 'summary_request']);
+  assert.equal((await (await fetch(base + `/api/pages/${work}/artifacts`)).json()).artifacts.length, 1);
+  assert.deepEqual((await journal()).map(event => event.kind), ['request', 'effect', 'request', 'request', 'request', 'request', 'home_request', 'summary_request']);
+  assert.equal((await stat(resultPath)).mtimeMs, resultStat.mtimeMs);
+  assert.deepEqual(await readFile(resultPath), resultBytes);
   assert.equal((await stat(file)).mtimeMs, fileStat.mtimeMs);
   if (screenshots) await page.screenshot({ path: join(screenshots, 'crash-unconfirmed-after-succession.png') });
   checks.push('committed native succession retains the same Work uncertainty and draft without a new approval or repeated effect');
