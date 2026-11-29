@@ -130,6 +130,7 @@ class ExpertRuntime:
         self.store = ExpertStore(path)
         self.guard, self.trace = guard, None
         self.selected_source_material = None
+        self.selected_source_projections = None
         try:
             if self.mode == "semantic":
                 trace_path = ":memory:" if str(path) == ":memory:" else str(path) + ".trace"
@@ -149,11 +150,14 @@ class ExpertRuntime:
     def posture_reviewer(self, main_store, model, scope):
         return _PostureReviewer(self, main_store, model)
 
-    def bind_selected_source_material(self, reader):
-        """Bind the product's native source projection before any Work runs."""
-        if not callable(reader):
+    def bind_selected_source_material(self, reader, *, projections=None):
+        """Bind current source text and its equivalent bounded projections."""
+        if not callable(reader) or (projections is not None and not callable(projections)):
             raise TypeError("selected source reader must be callable")
         self.selected_source_material = reader
+        self.selected_source_projections = (
+            projections if projections is not None else lambda scope: (reader(scope),)
+        )
 
     def posture_materials(self, scope, *, task_terms=()):
         if self.posture_memory is None:
@@ -201,10 +205,26 @@ class ExpertRuntime:
         materials = self.store.materials(owner, scope.context_id)
         cache = {}
         previous, omitted = [], []
+        # The selected source is independent of the bounded posture shortlist.
+        # A fork may have read it even when its experience ID was not offered
+        # there. Reuse the old contribution only if its source projection still
+        # matches. Both current/compacted renderings describe the same revision.
+        source_digests = set()
+        if (self.selected_source_projections is not None
+                and any(record.get("computation", {}).get("selected_source_digest")
+                        is not None for record in materials["previous_computations"])):
+            source_digests = {
+                fingerprint(projection)
+                for projection in self.selected_source_projections(scope)
+                if projection is not None
+            }
         for record in materials["previous_computations"]:
-            offered = record.get("computation", {}).get("offered_posture_revisions", [])
+            computation = record.get("computation", {})
+            offered = computation.get("offered_posture_revisions", [])
             stale = self._stale_posture_refs(scope, offered, cache=cache)
-            if stale or (not self.expert_active and not offered):
+            selected_digest = computation.get("selected_source_digest")
+            stale_source = selected_digest is not None and selected_digest not in source_digests
+            if stale or stale_source or (not self.expert_active and not offered):
                 omitted.append(record["id"])
             else:
                 previous.append(record)

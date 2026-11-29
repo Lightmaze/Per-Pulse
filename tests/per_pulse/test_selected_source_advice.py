@@ -9,6 +9,7 @@ from threading import Event
 import pytest
 
 from pulse_harness.core.context_window import OMITTED_NOTE, fit_context
+from per_pulse.language import LanguageTurnAdvisor, LANGUAGE_POLICY
 from per_pulse.selected_source_advice import (
     MAX_SELECTED_JSON_CHARS, SOURCE_POLICY, SelectedSourceTurnAdvisor, source_context,
 )
@@ -143,12 +144,18 @@ def test_native_context_window_restores_selected_current_source_without_a_new_pr
     assert "currentSelection" in recovered.context
     assert recovered.receipt["per_pulse_selected_source"]["currentRevision"] == 2
 
-def test_verified_source_is_supplied_before_optional_expert_decision():
+@pytest.mark.parametrize("language", ["auto", "zh-CN"])
+@pytest.mark.parametrize("source_status", ["current", "revised", "withdrawn"])
+def test_verified_source_is_supplied_through_language_before_optional_expert_decision(
+        language, source_status):
     class Store:
+        index = 0
+
         def next_model_round_index(self, scope):
-            return 0
+            return self.index
 
     seen = []
+
     class Expert:
         continues = True
 
@@ -156,22 +163,41 @@ def test_verified_source_is_supplied_before_optional_expert_decision():
             raise AssertionError("the verified source-aware path must be used")
 
         def advise_with_source(self, request, *, source_material, cancel_event):
-            seen.append((request, source_material))
+            seen.append((request, source_material, cancel_event))
             return TurnAdvice(context="Expert contribution.", receipt={"expert": "used"})
 
     scope = HarnessScope("world", "subject", "session", 0, "owner", turn_id="choice")
     request = ModelRequest(scope, ({
         "role": "user", "content": "Do the work", "item_id": "task", "transcript_seq": 1,
     },), (), 0)
-    advisor = SelectedSourceTurnAdvisor(Store(), lambda scope: status("revised"), Expert())
-    combined = advisor.advise(request, cancel_event=Event())
-    assert len(seen) == 1
-    assert seen[0][0] is request
-    assert "Use a real preview" in seen[0][1]
+    store = Store()
+    source = status(source_status)
+    # The actual product order is selected source -> language -> expert.
+    language_advisor = LanguageTurnAdvisor(store, lambda: language, Expert())
+    advisor = SelectedSourceTurnAdvisor(store, lambda scope: source, language_advisor)
+    cancelled = Event()
+    combined = advisor.advise(request, cancel_event=cancelled)
+    assert seen == [(request, source_context(source), cancelled)]
     assert "Expert contribution." in combined.context
-    assert "Use a real preview" in combined.context
+    assert source_context(source) in combined.context
     assert combined.receipt["expert"] == "used"
-    assert combined.receipt["per_pulse_selected_source"]["status"] == "revised"
+    assert combined.receipt["per_pulse_selected_source"]["status"] == source_status
+    if language == "zh-CN":
+        assert "Simplified Chinese" in combined.context
+        assert combined.receipt["per_pulse_language"] == {
+            "policy": LANGUAGE_POLICY, "responseLanguage": language,
+        }
+    else:
+        assert "per_pulse_language" not in combined.receipt
+
+    # The next tool round refreshes source status but does not resample language.
+    store.index = 1
+    continued = advisor.advise(request, cancel_event=cancelled)
+    assert seen == [(request, source_context(source), cancelled)] * 2
+    assert "Expert contribution." in continued.context
+    assert "per_pulse_language" not in continued.receipt
+    assert "Simplified Chinese" not in continued.context
+
 
 @pytest.mark.parametrize("change", ["withdraw", "revise"])
 def test_source_work_change_during_expert_computation_replaces_stale_work_b_advice(change):

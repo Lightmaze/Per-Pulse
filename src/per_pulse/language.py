@@ -55,16 +55,26 @@ class LanguageTurnAdvisor:
         self.continues = bool(getattr(previous, "continues", False))
 
     def advise(self, request: ModelRequest, *, cancel_event: Event) -> TurnAdvice | None:
+        return self.advise_with_source(request, source_material=None, cancel_event=cancel_event)
+
+    def advise_with_source(self, request: ModelRequest, *, source_material: str | None,
+                           cancel_event: Event) -> TurnAdvice | None:
+        """Keep the verified source attached through this presentation wrapper."""
         # Snapshot before an existing advisor does any optional computation;
         # a setting changed while that computation runs belongs to a new turn.
         first_round = self._store.next_model_round_index(request.scope) == 0
         language = self._read_language() if first_round else "auto"
         context = language_context(language)
         try:
-            previous = (
-                self._previous.advise(request, cancel_event=cancel_event)
-                if self._previous is not None else None
-            )
+            aware = getattr(self._previous, "advise_with_source", None)
+            if source_material is not None and callable(aware):
+                previous = aware(request, source_material=source_material,
+                                 cancel_event=cancel_event)
+            else:
+                previous = (
+                    self._previous.advise(request, cancel_event=cancel_event)
+                    if self._previous is not None else None
+                )
             if previous is not None and not isinstance(previous, TurnAdvice):
                 raise ValueError("invalid previous turn advice")
             if previous is not None:

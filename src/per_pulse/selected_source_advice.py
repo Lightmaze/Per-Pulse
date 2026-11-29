@@ -278,5 +278,10 @@ def install_selected_source_advisor(kernel: Any,
     if expert is not None:
         # Delivery uses a separately bounded view that omits native advice.
         # Give it the same live World source, even if the main history fits.
+        def projections(scope):
+            source = read_source(scope)
+            return (source_context(source), source_context(source, include_current=True))
+
         expert.bind_selected_source_material(
-            lambda scope: source_context(read_source(scope), include_current=True))
+            lambda scope: source_context(read_source(scope), include_current=True),
+            projections=projections)

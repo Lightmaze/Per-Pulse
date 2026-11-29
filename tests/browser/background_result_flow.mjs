@@ -154,6 +154,10 @@ try {
   assert.equal(await editor.getByRole('textbox', { name: 'Original passage', exact: true }).inputValue(), backgroundResult.content);
   assert.equal(await editor.locator('#example-followup').inputValue(), '');
   assert.equal(await editor.locator('#example-followup option').count(), 1);
+  // Preserve a substantial authored note so a later, newer local example
+  // can displace this selected source from the bounded automatic packet.
+  await editor.getByRole('textbox', { name: 'What should we notice? (optional)', exact: true })
+    .fill('Historical calibration context. '.repeat(124).slice(0, 3800));
   await editor.getByRole('button', { name: 'Save example', exact: true }).click();
   const exampleCard = page.locator('.lesson').filter({ has: page.getByRole('heading', { name: 'An observed background result', exact: true }) });
   await exampleCard.waitFor();
@@ -381,6 +385,45 @@ try {
   assert.equal((await get('/api/pulse')).budget.used, 1);
   checks.push('A saved spontaneous reply starts an independent Work, produces a native file reported Home, preserves its evidence class and exact source revision, and spends no extra Pulse admission.');
 
+  // Fill the existing posture packet with a newer large local example.
+  // Both examples are saved from settled native replies through the UI.
+  const sendSavedTask = async (task, expected) => {
+    await page.goto(base + '/page/' + savedWork);
+    const before = new Set((await get('/api/pages/' + savedWork)).messages.map(row => row.id));
+    await page.getByRole('textbox', { name: 'Message Saved reply follow-up', exact: true }).fill(task);
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    let answer;
+    await wait(async () => {
+      answer = (await get('/api/pages/' + savedWork)).messages.find(row =>
+        !before.has(row.id) && row.role === 'assistant' && row.content === expected && row.status === 'settled');
+      return answer;
+    }, 'settled local calculation: ' + task, 30000);
+    return answer;
+  };
+  const appendix = await sendSavedTask('Record the detailed local calibration appendix.',
+    'Local calibration appendix. '.repeat(282).slice(0, 7900));
+  await page.locator('#message-' + appendix.id).getByRole('button', { name: 'Save example', exact: true }).click();
+  const localEditor = page.getByRole('dialog', { name: 'Save example', exact: true });
+  await localEditor.getByRole('textbox', { name: 'Example name', exact: true }).fill('Local calibration appendix');
+  await localEditor.getByRole('textbox', { name: 'Original passage', exact: true }).fill(appendix.content);
+  await localEditor.getByRole('textbox', { name: 'What should we notice? (optional)', exact: true })
+    .fill('Local calibration detail. '.repeat(160).slice(0, 3900));
+  await localEditor.getByRole('button', { name: 'Save example', exact: true }).click();
+  await page.locator('.lesson').filter({ has: page.getByRole('heading', { name: 'Local calibration appendix', exact: true }) })
+    .getByText('In use · v1', { exact: true }).waitFor();
+  const localExample = (await experiences(savedWork)).find(row => row.title === 'Local calibration appendix');
+  assert.equal(localExample.excerpt, appendix.content);
+  assert.equal(localExample.note, 'Local calibration detail. '.repeat(160).slice(0, 3900).trim());
+  const oldExample = (await experiences(work)).find(row => row.id === savedExample.id);
+  assert.equal(oldExample.note, 'Historical calibration context. '.repeat(124).slice(0, 3800).trim());
+  await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  // Use the appendix as the task cue. The old example's title contains
+  // "observation", which would otherwise outrank this larger local record.
+  await sendSavedTask('Check continuity using the local calibration appendix.', 'The continuity check is complete.');
+  await stop(server); server = start(true, true, directory, true);
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'reopen the selected-source calculation');
+  await sendSavedTask('Confirm continuity using the local calibration appendix after reopening.', 'The continuity check is complete.');
+
   // The original Work continues after the source owner changes the example.
   // Its first draft deliberately misses the change; the delivery expert must
   // receive the live source and make the next native file action possible.
@@ -456,7 +499,7 @@ try {
     '# Follow-up\n\nUse the revised note: verify the current observation before relying on the historical reply.\n');
   assert.deepEqual((await get('/api/pages/' + work)).messages, originalMessages);
   assert.equal((await get('/api/pulse')).budget.used, 1);
-  checks.push('A saved Pulse reply is revised and withdrawn in its source Work across restarts; the delivery expert changes the receiving Work’s actual file, and withdrawal permits a fresh file without changing prior bytes or Pulse allowance.');
+  checks.push('A saved Pulse reply outside the bounded automatic packet retains its previous calculation across restart while current; revision suppresses that calculation before the next decision and delivery, changes the actual file, and withdrawal permits a fresh file without changing prior bytes or Pulse allowance.');
 
   // Independently exercise real propagation with a fresh isolated test World.
   await page.close();
