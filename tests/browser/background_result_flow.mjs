@@ -1077,6 +1077,115 @@ try {
 
   checks.push('A Home file links the actual settled Work result beyond the 500-message window (520 explicit authored native history rows). Initial and repeated source-read failures recover without losing the report or changing its revision; the exact old result and both Work paths remain available. The refined source yields a different later file before withdrawal; original answers, all nine delivered files and allowance survive restart.');
 
+  // Real operator pause retains both completed source observations until the
+  // native controller can admit their influence together. No synthetic event
+  // or browser response is inserted; the Dendrite must produce the fusion.
+  await page.close();
+  await stop(server);
+  const convergenceDir = join(directory, 'convergence');
+  server = start(false, false, convergenceDir, true);
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'native convergence World');
+  await post('/api/pulse/weekly-usage', { enabled: true, weeklyLimit: 100 }, 200, 'PATCH');
+  const north = await createWork('North gate');
+  const south = await createWork('South gate');
+  const synthesis = await createWork('Gate synthesis', 'Compare the independent gate observations as they arrive.');
+  await post('/api/pulse/connections', { sourcePageId: north, targetPageId: synthesis, weight: 0.9 }, 201);
+  await post('/api/pulse/connections', { sourcePageId: south, targetPageId: synthesis, weight: 0.9 }, 201);
+  await post('/api/pulse', { paused: true }, 200, 'PATCH');
+  for (const [id, content, answer] of [
+    [north, 'Record the north gate reading.', 'North gate is open.'],
+    [south, 'Record the south gate reading.', 'South gate is closed.'],
+  ]) {
+    await post('/api/pages/' + id + '/messages', { content }, 202);
+    await wait(async () => {
+      const view = await get('/api/pages/' + id);
+      return view.page.status === 'idle' && view.messages.some(row =>
+        row.role === 'assistant' && row.content === answer && row.status === 'settled');
+    }, 'foreground gate reading while Pulse paused');
+  }
+  assert.equal((await get('/api/pulse')).budget.used, 0);
+  await post('/api/pulse', { paused: false }, 200, 'PATCH');
+  let fused;
+  await wait(async () => {
+    fused = (await get('/api/pulse')).recentActivations.find(row =>
+      row.pageId === synthesis && row.kind === 'pulse' && row.status === 'settled' && row.resultMessageId);
+    return Boolean(fused);
+  }, 'native two-source convergence', 30000);
+  const expectedSynthesis = 'Gate synthesis: north gate open; south gate closed. Use the north gate.';
+  const synthesisMessages = (await get('/api/pages/' + synthesis)).messages;
+  assert.equal(synthesisMessages.find(row => row.id === fused.resultMessageId)?.content, expectedSynthesis);
+  assert.equal(synthesisMessages.filter(row => row.role === 'assistant').length, 2);
+  const sources = synthesisMessages.filter(row => row.activation === 'propagation');
+  assert.deepEqual(new Set(sources.map(row => row.sourcePageId)), new Set([north, south]));
+  assert.equal(sources.length, 2);
+  assert.equal(fused.sourcePageId, null);
+  assert.equal(fused.messageId, null);
+  assert.equal((await get('/api/pulse')).budget.used, 2);
+
+  page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(base);
+  const fusionCard = page.locator('#home-local-results li').filter({ hasText: 'Gate synthesis' });
+  await fusionCard.locator('.home-continuation-open').waitFor();
+  assert.equal(await fusionCard.locator('.home-continuation-source').count(), 0);
+  await fusionCard.locator('.home-continuation-open').click();
+  await wait(() => new URL(page.url()).hash === '#message-' + fused.resultMessageId, 'Home opens actual fused answer');
+  await page.locator('#message-' + fused.resultMessageId).waitFor();
+  for (const source of sources) await page.locator('#message-' + source.id).waitFor();
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
+  await page.getByRole('button', { name: 'Gate synthesis · Open result', exact: true }).click();
+  await wait(() => new URL(page.url()).hash === '#message-' + fused.resultMessageId, 'Activity opens fused answer');
+  await page.locator('.main-nav').getByRole('link', { name: 'Home', exact: true }).click();
+  await page.getByRole('button', { name: 'Browse saved results', exact: true }).click();
+  const archivedFusion = page.locator('ol[aria-label="Saved results"] li').filter({ hasText: 'Gate synthesis' })
+    .locator('.home-continuation-open');
+  await archivedFusion.waitFor();
+  await archivedFusion.click();
+  await wait(() => new URL(page.url()).hash === '#message-' + fused.resultMessageId, 'archive opens original fused answer');
+
+  await stop(server);
+  server = start(true, false, convergenceDir, true);
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'reopened convergence World');
+  await page.goto(base);
+  await page.getByRole('button', { name: 'Browse saved results', exact: true }).click();
+  await archivedFusion.click();
+  await page.locator('#message-' + fused.resultMessageId).waitFor();
+  assert.deepEqual((await get('/api/pages/' + synthesis)).messages, synthesisMessages);
+  await page.locator('.main-nav').getByRole('link', { name: 'Home', exact: true }).click();
+  await page.getByRole('button', { name: 'Create a page', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Page name', exact: true }).fill('Gate access brief');
+  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true })
+    .fill('Prepare a Markdown access brief for Gate synthesis.');
+  await page.getByRole('button', { name: 'Create page', exact: true }).click();
+  await page.getByRole('heading', { name: 'Gate access brief', exact: true }).waitFor();
+  const briefId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop());
+  let gateDelivery;
+  await wait(async () => {
+    gateDelivery = (await get('/api/pages/home')).messages.find(row =>
+      row.sourcePageId === briefId && row.reportedArtifact?.path === 'gate-access.md');
+    return Boolean(gateDelivery);
+  }, 'later Work uses the fused result in an actual file', 30000);
+  assert.ok(gateDelivery.content.includes(fused.resultMessageId));
+  assert.ok(gateDelivery.content.includes(expectedSynthesis));
+  await page.locator('.main-nav').getByRole('link', { name: 'Home', exact: true }).click();
+  const gateCard = page.locator('#message-' + gateDelivery.id);
+  await gateCard.getByRole('button', { name: 'Open verified file' }).click();
+  const gateDownload = page.waitForEvent('download');
+  await gateCard.getByRole('button', { name: 'Download file', exact: true }).click();
+  const gateBytes = await readFile(await (await gateDownload).path());
+  assert.equal(gateBytes.toString('utf8'), '# Gate access\n\n' + expectedSynthesis + '\n');
+  await stop(server);
+  server = start(true, false, convergenceDir, true);
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'reopen delivered gate brief');
+  await page.goto(base);
+  await gateCard.getByRole('button', { name: 'Open verified file' }).click();
+  const reopenedGateDownload = page.waitForEvent('download');
+  await gateCard.getByRole('button', { name: 'Download file', exact: true }).click();
+  assert.deepEqual(await readFile(await (await reopenedGateDownload).path()), gateBytes);
+  assert.deepEqual((await get('/api/pages/' + synthesis)).messages, synthesisMessages);
+  assert.equal((await get('/api/pulse')).budget.used, 2);
+  checks.push('Two ordinary source Works finish during operator pause, then native Dendrite fuses them. Home, Activity and archive reopen the exact answer with both original source messages; a later Work finds it after restart, writes and reports a real file, and its bytes and Pulse allowance survive another restart.');
+
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ checks, errors, viewports: ['1280x900', '390x844'], modelEvidence: 'explicit_synthetic_transport_only' }, null, 2));
 } catch (error) {

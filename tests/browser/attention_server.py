@@ -32,6 +32,14 @@ DECISION_TASKS = {
     "请为花园灌溉编写决策简报。": ("rain", "rain-zh", None),
 }
 
+CONVERGENCE_SOURCES = {
+    "Record the north gate reading.": "North gate is open.",
+    "Record the south gate reading.": "South gate is closed.",
+}
+CONVERGENCE_INITIAL = "Compare the independent gate observations as they arrive."
+CONVERGENCE_ANSWER = "Gate synthesis: north gate open; south gate closed. Use the north gate."
+CONVERGENCE_TASK = "Prepare a Markdown access brief for Gate synthesis."
+
 CORRECTION_NOTE = "For offline battery work, verify the timestamp of stored readings before use."
 CORRECTION_ADVICE = "Check the timestamp of stored readings before relying on the historical answer."
 OUTCOME_NOTE = "For offline battery work, verify the timestamp of stored readings before use. If it is missing, obtain a fresh reading."
@@ -250,6 +258,31 @@ def _handle(request):
                                       **{key: hit[key] for key in ("source_work_id", "source_event_id", "source_excerpt")}}
                 else:
                     assert len(results) == 3
+        elif task == CONVERGENCE_TASK:
+            results = [json.loads(row["content"]) for row in messages[last_user + 1:] if row["role"] == "tool"]
+            assert all(row["status"] == "succeeded" for row in results), results
+            if not results:
+                tool_name = "work"
+                tool_arguments = {"op": "find", "query": "Gate synthesis:",
+                                  "pulse_results_only": True}
+            else:
+                hits = results[0]["output"]["matches"]
+                assert len(hits) == 1 and hits[0]["source_excerpt"] == CONVERGENCE_ANSWER, hits
+                hit = hits[0]
+                assert hit["work_title"] == "Gate synthesis", hit
+                assert hit["pulse_event_id"] != hit["source_event_id"], hit
+                if len(results) == 1:
+                    tool_name = "mutate_file"
+                    tool_arguments = {"path": "gate-access.md", "expected_digest": None,
+                                      "content": "# Gate access\n\n" + hit["source_excerpt"] + "\n"}
+                elif len(results) == 2:
+                    tool_name = "work"
+                    tool_arguments = {"op": "report", "kind": "result",
+                                      "note": "Prepared the access brief from both observations.",
+                                      "artifact_path": "gate-access.md",
+                                      **{key: hit[key] for key in ("source_work_id", "source_event_id", "source_excerpt")}}
+                else:
+                    assert len(results) == 3, results
         elif isinstance(task, str) and task.startswith("Prepare a Markdown status brief for "):
             topic = task.removeprefix("Prepare a Markdown status brief for ").removesuffix(".")
             results = [json.loads(row["content"]) for row in messages[last_user + 1:] if row["role"] == "tool"]
@@ -387,6 +420,11 @@ def _handle(request):
             if message.get("content") == "Set the test operating mode to mains.":
                 content = DECISION_ANSWERS["mains"]
                 break
+        if isinstance(task, str) and task in CONVERGENCE_SOURCES:
+            content = CONVERGENCE_SOURCES[task]
+        elif (task != CONVERGENCE_TASK and CONVERGENCE_INITIAL in material
+              and all(answer in material for answer in CONVERGENCE_SOURCES.values())):
+            content = CONVERGENCE_ANSWER
         if task == SAVED_REPLY_LOCAL_TASK:
             content = SAVED_REPLY_LOCAL_ANSWER
         elif task in {SAVED_REPLY_CONTINUITY_TASK, SAVED_REPLY_REOPEN_TASK}:
