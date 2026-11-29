@@ -131,17 +131,19 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert sent.status_code == 202, sent.text
         original = idle(client, source, evidence)
         source_result = next(row["id"] for row in original["messages"] if row["content"] == evidence)
+
         def propagations():
             return runtime.causal_ledger.list_events(kind="propagation", limit=20)
 
         patch(client, "/api/pulse", {"paused": False})
         try:
-            rows = eventually(propagations, lambda events: len(events) == 2)
+            eventually(propagations, lambda events: len(events) == 2)
             assert entered.wait(15), (
                 f"The first native propagation did not reach its expected model scope; "
                 f"requests={calls!r}, events={propagations()!r}, "
                 f"activity={client.get('/api/pulse').json()!r}"
             )
+            rows = propagations()
             centers = {work: runtime.world.get_task_front(work).center_id
                        for work in (interrupted, retained)}
             active = next(row for row in rows if row.center_id == centers[interrupted])
