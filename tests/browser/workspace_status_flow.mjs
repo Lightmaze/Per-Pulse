@@ -5,7 +5,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { once } from 'node:events';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -19,12 +21,25 @@ await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
 const port = socket.address().port;
 await new Promise(resolve => socket.close(resolve));
 const base = 'http://127.0.0.1:' + port;
-let browser, page, serverLog = '', releaseHome = () => {};
-const server = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [join(root, 'tests/browser/fixture_server.py')], {
-  cwd: root, env: { ...process.env, PER_PULSE_QA_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'],
-});
-server.stdout.on('data', data => { serverLog += data; });
-server.stderr.on('data', data => { serverLog += data; });
+const directory = await mkdtemp(join(tmpdir(), 'per-pulse-status-'));
+let browser, page, server, serverLog = '', releaseHome = () => {};
+const startServer = () => {
+  const child = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [join(root, 'tests/browser/fixture_server.py')], {
+    cwd: root, env: { ...process.env, PER_PULSE_QA_PORT: String(port), PER_PULSE_QA_DATA_DIR: directory },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', data => { serverLog += data; });
+  child.stderr.on('data', data => { serverLog += data; });
+  return child;
+};
+const stopServer = async child => {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const stopped = once(child, 'exit');
+  child.kill('SIGTERM');
+  const force = setTimeout(() => child.kill('SIGKILL'), 10000);
+  try { await stopped; } finally { clearTimeout(force); }
+};
+server = startServer();
 const wait = async (fn, label) => {
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
@@ -102,7 +117,10 @@ try {
       const id = body.page.id;
       await wait(async () => (await data('/api/pages/' + id)).page.status === 'needs_attention',
         'native decision pending in ' + title);
-      pending.push({ id, title });
+      const execution = (await data('/api/pages/' + id)).execution;
+      assert.equal(execution.pendingActions.length, 1);
+      assert.ok(execution.pendingActions[0].canResolve);
+      pending.push({ id, title, turnId: execution.turnId, actionId: execution.pendingActions[0].actionId });
     }
     const reviewSection = page.locator('section.home-continuations').filter({
       has: page.getByRole('heading', { name: 'Pages needing attention', exact: true }),
@@ -126,10 +144,119 @@ try {
         'opening and returning from a different Work cannot resolve ' + item.title);
     }
     assert.equal((await data('/api/pages/' + failedId)).page.status, 'error');
+    await page.unroute('**/api/pages/home');
+    const identity = await data('/api/bootstrap');
+    const assertHeld = async items => {
+      for (const item of items) {
+        const view = await data('/api/pages/' + item.id);
+        assert.equal(view.page.status, 'needs_attention', item.title);
+        assert.equal(view.execution.turnId, item.turnId);
+        assert.equal(view.execution.pendingActions[0].actionId, item.actionId);
+        assert.ok(view.execution.pendingActions[0].canResolve);
+      }
+    };
+    const fixtureFiles = async () => (await data('/__fixture/status')).files.filter(name => name.startsWith('pending-review-'));
+    const checkFile = async (id, index, originalAction) => {
+      const name = 'pending-review-' + index + '.txt';
+      const records = (await data('/api/pages/' + id + '/artifacts')).artifacts.filter(item => item.path === name);
+      assert.equal(records.length, 1, 'one original artifact for ' + name);
+      const artifact = records[0];
+      assert.equal(artifact.pageId, id);
+      if (originalAction) assert.equal(artifact.actionId, originalAction);
+      const response = await fetch(base + '/api/pages/' + id + '/artifacts/' + artifact.id + '/download');
+      assert.ok(response.ok);
+      const expected = 'Confirmed review ' + index + '.\n';
+      assert.equal(await response.text(), expected);
+      assert.equal(await readFile(join(directory, 'workspace', name), 'utf8'), expected);
+      return artifact;
+    };
+    // A real Home task, not just a retained draft, must finish while five
+    // independent Works still await their own user decisions.
+    assert.deepEqual(await fixtureFiles(), []);
+    await home.fill('WRITE_PENDING_REVIEW_5 — finish my current Home note.');
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await page.getByRole('button', { name: 'Allow once', exact: true }).waitFor();
+    await assertHeld(pending);
+    assert.deepEqual(await fixtureFiles(), []);
+    await page.getByRole('button', { name: 'Allow once', exact: true }).click();
+    await wait(async () => (await data('/api/pages/home')).page.status === 'idle'
+      && (await data('/api/pages/home/artifacts')).artifacts.some(item => item.path === 'pending-review-5.txt'),
+      'foreground Home delivers a file while five other decisions remain held');
+    const homeArtifact = await checkFile('home', 5);
+    await assertHeld(pending);
+    assert.deepEqual(await fixtureFiles(), ['pending-review-5.txt']);
+
+    // Return to the oldest Work and resolve its own original action, then
+    // carry the completed message back to Home with its original source.
+    await page.locator('aside.sidebar a[href="/page/' + pending[0].id + '"]').click();
+    await page.getByRole('heading', { name: pending[0].title, exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Allow once', exact: true }).click();
+    await wait(async () => (await data('/api/pages/' + pending[0].id)).page.status === 'idle',
+      'late approval finishes the original Work');
+    const oldArtifact = await checkFile(pending[0].id, 0, pending[0].actionId);
+    const resultText = 'Synthetic model fixture: this page has finished its turn.';
+    const result = page.locator('.message-assistant').filter({ hasText: resultText }).last();
+    await result.waitFor();
+    const messageId = await result.getAttribute('data-message-id');
+    assert.ok(messageId);
+    await result.getByRole('button', { name: 'Bring to Home', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Bring this back to Home.', exact: true });
+    await dialog.getByRole('button', { name: 'Bring to Home', exact: true }).click();
+    await home.waitFor();
+    const source = page.locator('.message').filter({ hasText: resultText })
+      .locator('.source-line a[href*="/page/' + pending[0].id + '#message-"]');
+    await source.waitFor();
+    assert.ok((await source.getAttribute('href')).endsWith('#message-' + messageId));
+    await source.click();
+    await result.waitFor();
+    assert.equal(new URL(page.url()).hash, '#message-' + messageId);
+    await assertHeld(pending.slice(1));
+    assert.deepEqual(await fixtureFiles(), ['pending-review-0.txt', 'pending-review-5.txt']);
+
+    // A clean OS process restart keeps both completed works and their
+    // immutable receipts, but does not automatically apply undecided actions.
+    const homeFile = join(directory, 'workspace', 'pending-review-5.txt');
+    const oldFile = join(directory, 'workspace', 'pending-review-0.txt');
+    const written = [await stat(homeFile), await stat(oldFile)];
+    await stopServer(server);
+    assert.notEqual(server.signalCode, 'SIGKILL', 'clean shutdown must not require a forced kill');
+    server = startServer();
+    await wait(async () => (await fetch(base + '/api/health')).ok, 'immediate clean restart of the same World');
+    const reopened = await data('/api/bootstrap');
+    assert.equal(reopened.workspaceId, identity.workspaceId);
+    assert.notEqual(reopened.serviceInstanceId, identity.serviceInstanceId);
+    assert.equal((await data('/__fixture/status')).requests, 0, 'restart does not replay model requests');
+    for (const item of pending.slice(1)) {
+      const view = await data('/api/pages/' + item.id);
+      assert.equal(view.execution.turnId, item.turnId);
+      assert.ok(!view.execution.pendingActions.some(action => action.canResolve));
+    }
+    assert.equal((await checkFile('home', 5)).id, homeArtifact.id);
+    assert.equal((await checkFile(pending[0].id, 0, pending[0].actionId)).id, oldArtifact.id);
+    assert.equal((await stat(homeFile)).mtimeMs, written[0].mtimeMs);
+    assert.equal((await stat(oldFile)).mtimeMs, written[1].mtimeMs);
+    await page.reload();
+    await result.waitFor();
+    await page.locator('aside.sidebar').getByRole('link', { name: 'Home', exact: true }).click();
+    await home.waitFor();
+    await home.fill('Continue my Home work after reopening the same workspace.');
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await wait(async () => {
+      const view = await data('/api/pages/home');
+      const messages = view.messages;
+      const index = messages.findIndex(item => item.content === 'Continue my Home work after reopening the same workspace.');
+      return index >= 0 && messages.slice(index + 1).some(item => item.role === 'assistant' && item.status === 'settled');
+    }, 'fresh Home work after restart');
+    assert.deepEqual(await fixtureFiles(), ['pending-review-0.txt', 'pending-review-5.txt']);
+    assert.equal((await stat(homeFile)).mtimeMs, written[0].mtimeMs);
+    assert.equal((await stat(oldFile)).mtimeMs, written[1].mtimeMs);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ checks: ['native Work completion clears its sidebar marker while Home is idle',
       'five original approvals remain pending while sixth attention item is a real failed Work',
-      'read-only status refresh retains Home route, draft and focus and makes no model request'], errors }));
+      'read-only status refresh retains Home route, draft and focus and makes no model request',
+      'new Home file completes under five held decisions',
+      'late scoped approval delivers another file and returns its original source',
+      'clean restart retains both exact artifacts without replaying undecided actions, and new Home work finishes'], errors }));
   }
   if (screenshots) await page.screenshot({ path: join(screenshots, 'work-completed-from-home.png') });
 } catch (error) {
@@ -138,9 +265,6 @@ try {
 } finally {
   releaseHome();
   await browser?.close();
-  const stopped = new Promise(resolve => server.once('exit', resolve));
-  server.kill('SIGTERM');
-  const force = setTimeout(() => server.kill('SIGKILL'), 10000);
-  if (server.exitCode === null && server.signalCode === null) await stopped;
-  clearTimeout(force);
+  await stopServer(server);
+  await rm(directory, { recursive: true, force: true });
 }

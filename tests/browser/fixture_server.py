@@ -2,6 +2,7 @@
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -73,10 +74,12 @@ def handler(request):
             return httpx.Response(400, json={'error': {'message': 'Unsupported root tool schema composition'}})
     messages = body['messages']
     text = json.dumps(messages)
+    current_user = next((m for m in reversed(messages) if m.get('role') == 'user'), {})
+    current_text = json.dumps(current_user.get('content', ''))
     has_tool = any(m.get('role') == 'tool' for m in messages)
     # A real native failed Work is needed alongside approval holds: the
     # foreground admission limit must not be bypassed by synthetic statuses.
-    if 'FAIL_FOR_REVIEW' in text:
+    if 'FAIL_FOR_REVIEW' in current_text:
         return httpx.Response(400, headers={'content-type': 'application/json'},
                               json={'error': {'message': 'Explicit synthetic provider rejection'}})
     if 'FAIL_AFTER_TOOL' in text and has_tool:
@@ -113,6 +116,13 @@ def handler(request):
     elif not has_tool and 'WRITE_' in text:
         name = 'slow.txt' if 'SLOW_AFTER_APPROVAL' in text else 'declined.txt' if 'WRITE_DECLINE' in text else 'approved.txt'
         arguments = {'path': name, 'expected_digest': None, 'content': 'A real file from a synthetic model fixture.\n'}
+        pending_review = re.search(r'WRITE_PENDING_REVIEW_(\d+)', current_text)
+        if pending_review:
+            index = pending_review.group(1)
+            arguments = {
+                'path': f'pending-review-{index}.txt', 'expected_digest': None,
+                'content': f'Confirmed review {index}.\n',
+            }
         if 'WRITE_LITERAL_MARKER' in text:
             arguments = {'path': 'literal-markers.txt', 'expected_digest': hashlib.sha256(literal_before.encode()).hexdigest(), 'patch': {'edits': [{'old': 'Draft heading.', 'new': 'Final heading.'}]}}
         elif 'WRITE_REDACTED' in text:
