@@ -405,16 +405,24 @@ try {
   await page.locator('#message-' + appendix.id).getByRole('button', { name: 'Save example', exact: true }).click();
   const localEditor = page.getByRole('dialog', { name: 'Save example', exact: true });
   await localEditor.getByRole('textbox', { name: 'Example name', exact: true }).fill('Local calibration appendix');
+  await localEditor.getByRole('textbox', { name: 'Original passage', exact: true }).fill(appendix.content);
   await localEditor.getByRole('textbox', { name: 'What should we notice? (optional)', exact: true })
     .fill('Local calibration detail. '.repeat(160).slice(0, 3900));
   await localEditor.getByRole('button', { name: 'Save example', exact: true }).click();
   await page.locator('.lesson').filter({ has: page.getByRole('heading', { name: 'Local calibration appendix', exact: true }) })
     .getByText('In use · v1', { exact: true }).waitFor();
+  const localExample = (await experiences(savedWork)).find(row => row.title === 'Local calibration appendix');
+  assert.equal(localExample.excerpt, appendix.content);
+  assert.equal(localExample.note, 'Local calibration detail. '.repeat(160).slice(0, 3900).trim());
+  const oldExample = (await experiences(work)).find(row => row.id === savedExample.id);
+  assert.equal(oldExample.note, 'Historical calibration context. '.repeat(124).slice(0, 3800).trim());
   await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
-  await sendSavedTask('Check the selected observation continuity.', 'The continuity check is complete.');
+  // Use the appendix as the task cue. The old example's title contains
+  // "observation", which would otherwise outrank this larger local record.
+  await sendSavedTask('Check continuity using the local calibration appendix.', 'The continuity check is complete.');
   await stop(server); server = start(true, true, directory, true);
   await wait(async () => (await fetch(base + '/api/health')).ok, 'reopen the selected-source calculation');
-  await sendSavedTask('Confirm the selected observation continuity after reopening.', 'The continuity check is complete.');
+  await sendSavedTask('Confirm continuity using the local calibration appendix after reopening.', 'The continuity check is complete.');
 
   // The original Work continues after the source owner changes the example.
   // Its first draft deliberately misses the change; the delivery expert must

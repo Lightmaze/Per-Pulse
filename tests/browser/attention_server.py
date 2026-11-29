@@ -52,8 +52,8 @@ SAVED_REPLY_FINAL = "The follow-up file is ready."
 SAVED_REPLY_FRESH = "The fresh follow-up file is ready."
 SAVED_REPLY_LOCAL_TASK = "Record the detailed local calibration appendix."
 SAVED_REPLY_LOCAL_ANSWER = ("Local calibration appendix. " * 282)[:7900]
-SAVED_REPLY_CONTINUITY_TASK = "Check the selected observation continuity."
-SAVED_REPLY_REOPEN_TASK = "Confirm the selected observation continuity after reopening."
+SAVED_REPLY_CONTINUITY_TASK = "Check continuity using the local calibration appendix."
+SAVED_REPLY_REOPEN_TASK = "Confirm continuity using the local calibration appendix after reopening."
 SAVED_REPLY_CONTINUITY = "Retain the original observation for the next calculation."
 SAVED_REPLY_CHECKED = "The continuity check is complete."
 SAVED_REPLY_PREFLIGHT = "Recompute from the current selected source, without carrying forward the old calculation."
@@ -65,6 +65,19 @@ def selected_status(text):
 
 
 def handler(request):
+    # Adapter failures can be reported as a failed turn without a traceback.
+    # Surface the actual synthetic fixture contract failure in browser CI.
+    try:
+        return _handle(request)
+    except Exception as error:
+        import traceback
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+        print(f"Attention fixture {type(error).__name__} at {frame.name}:{frame.lineno}: "
+              f"{frame.line}; {str(error)[:1200]}", file=sys.stderr, flush=True)
+        raise
+
+
+def _handle(request):
     messages = json.loads(request.content)["messages"]
     tool_arguments = None
     tool_name = "attention"
@@ -93,9 +106,11 @@ def handler(request):
                 source = selected_status(packet["current_selected_source"]["content"])
                 assert source["status"] == "current", source
                 posture = packet["posture_experiences"]
-                assert source["id"] not in {row["id"] for row in posture["offered_posture_revisions"]}, posture
-                assert any(row["title"] == "Local calibration appendix"
-                           for row in posture["episodes"]), posture
+                # The task explicitly names the large local appendix so that
+                # literal task-cue ranking cannot offer the smaller old source first.
+                offered_titles = [row["title"] for row in posture["episodes"]]
+                assert source["id"] not in {row["id"] for row in posture["offered_posture_revisions"]}, offered_titles
+                assert "Local calibration appendix" in offered_titles, offered_titles
                 if task == SAVED_REPLY_REOPEN_TASK:
                     assert any(SAVED_REPLY_CONTINUITY in row["contribution"]
                                for row in packet["previous_local_work"]), packet
