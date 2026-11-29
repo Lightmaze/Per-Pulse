@@ -152,15 +152,15 @@ jobs:
           "$installed_python" -m pip check
           "$installed_python" tests/release/installed_wheel_smoke.py
           echo "PER_PULSE_INSTALLED_PYTHON=$installed_python" >> "$GITHUB_ENV"
-      - name: Continue a World created by the published a41 wheel
+      - name: Continue a World created by the published a42 wheel
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           previous="$RUNNER_TEMP/per-pulse-previous"
           mkdir -p "$previous"
-          gh release download v0.1.0a41 --repo "$GITHUB_REPOSITORY" --pattern 'per_pulse-0.1.0a41-py3-none-any.whl' --dir "$previous"
-          echo "deec84fd5580d9dfa567124452e00e9c4bdde3352e0619b7d80b1f3ac6165410  $previous/per_pulse-0.1.0a41-py3-none-any.whl" | sha256sum -c -
+          gh release download v0.1.0a42 --repo "$GITHUB_REPOSITORY" --pattern 'per_pulse-0.1.0a42-py3-none-any.whl' --dir "$previous"
+          echo "055e35afc15e10837f48f45e7faed165eaca3da41eed28560f381585ae391157  $previous/per_pulse-0.1.0a42-py3-none-any.whl" | sha256sum -c -
           python -m venv "$previous/venv"
           "$previous/venv/bin/python" -m pip install --disable-pip-version-check "$previous/"*.whl
           "$previous/venv/bin/python" tests/release/installed_upgrade.py seed "$previous"
