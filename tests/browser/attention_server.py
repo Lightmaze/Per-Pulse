@@ -50,6 +50,13 @@ SAVED_REPLY_DRAFT = "I will use the old saved reply as the follow-up."
 SAVED_REPLY_REVIEW = "Use the revised note: verify the current observation before relying on the historical reply."
 SAVED_REPLY_FINAL = "The follow-up file is ready."
 SAVED_REPLY_FRESH = "The fresh follow-up file is ready."
+SAVED_REPLY_LOCAL_TASK = "Record the detailed local calibration appendix."
+SAVED_REPLY_LOCAL_ANSWER = ("Local calibration appendix. " * 282)[:7900]
+SAVED_REPLY_CONTINUITY_TASK = "Check the selected observation continuity."
+SAVED_REPLY_REOPEN_TASK = "Confirm the selected observation continuity after reopening."
+SAVED_REPLY_CONTINUITY = "Retain the original observation for the next calculation."
+SAVED_REPLY_CHECKED = "The continuity check is complete."
+SAVED_REPLY_PREFLIGHT = "Recompute from the current selected source, without carrying forward the old calculation."
 
 
 def selected_status(text):
@@ -76,11 +83,29 @@ def handler(request):
             assert source["currentSelection"]["note"] == SAVED_REPLY_NOTE, source
             assert source["currentSelection"]["provider_evidence_class"] == "TEST_DOUBLE", source
             assert "encounter" not in source["currentSelection"], source
+            assert not any(SAVED_REPLY_CONTINUITY in row["contribution"]
+                           for row in packet["previous_local_work"]), packet
             content = SAVED_REPLY_REVIEW
         elif packet and "candidate_response" not in packet:
             task = next((row["content"] for row in reversed(packet["current_work"]["messages"])
                          if row["role"] == "user"), "")
-            if task in CORRECTION_TASKS:
+            if task in {SAVED_REPLY_CONTINUITY_TASK, SAVED_REPLY_REOPEN_TASK}:
+                source = selected_status(packet["current_selected_source"]["content"])
+                assert source["status"] == "current", source
+                posture = packet["posture_experiences"]
+                assert source["id"] not in {row["id"] for row in posture["offered_posture_revisions"]}, posture
+                assert any(row["title"] == "Local calibration appendix"
+                           for row in posture["episodes"]), posture
+                if task == SAVED_REPLY_REOPEN_TASK:
+                    assert any(SAVED_REPLY_CONTINUITY in row["contribution"]
+                               for row in packet["previous_local_work"]), packet
+                content = SAVED_REPLY_CONTINUITY
+            elif task == SAVED_REPLY_REVISED_TASK and packet["native_model_round"] == 0:
+                assert not any(SAVED_REPLY_CONTINUITY in row["contribution"]
+                               for row in packet["previous_local_work"]), packet
+                assert packet.get("omitted_stale_posture_decisions"), packet
+                content = SAVED_REPLY_PREFLIGHT
+            elif task in CORRECTION_TASKS:
                 matching = [episode for episode in packet.get("posture_experiences", {}).get("episodes", [])
                             if episode.get("title") == "Offline battery reading procedure"]
                 if CORRECTION_TASKS[task] == "revised":
@@ -170,6 +195,11 @@ def handler(request):
                 and "POSTURE_WORK_CONTRIBUTION" in row["content"]
                 and SAVED_REPLY_REVIEW in row["content"]
                 for row in messages[last_user + 1:])
+            if revised:
+                assert any(isinstance(row.get("content"), str)
+                           and "POSTURE_WORK_CONTRIBUTION" in row["content"]
+                           and SAVED_REPLY_PREFLIGHT in row["content"]
+                           for row in messages[last_user + 1:]), messages
             path = "saved-reply-revised.md" if revised else "saved-reply-fresh.md"
             if not results and (contribution or not revised):
                 tool_name = "mutate_file"
@@ -342,7 +372,15 @@ def handler(request):
             if message.get("content") == "Set the test operating mode to mains.":
                 content = DECISION_ANSWERS["mains"]
                 break
-        if task == SAVED_REPLY_REVISED_TASK and tool_arguments is None:
+        if task == SAVED_REPLY_LOCAL_TASK:
+            content = SAVED_REPLY_LOCAL_ANSWER
+        elif task in {SAVED_REPLY_CONTINUITY_TASK, SAVED_REPLY_REOPEN_TASK}:
+            assert any(isinstance(row.get("content"), str)
+                       and "POSTURE_WORK_CONTRIBUTION" in row["content"]
+                       and SAVED_REPLY_CONTINUITY in row["content"]
+                       for row in messages[last_user + 1:]), messages
+            content = SAVED_REPLY_CHECKED
+        elif task == SAVED_REPLY_REVISED_TASK and tool_arguments is None:
             content = SAVED_REPLY_FINAL if results else SAVED_REPLY_DRAFT
         elif task == SAVED_REPLY_WITHDRAWN_TASK and tool_arguments is None:
             content = SAVED_REPLY_FRESH
