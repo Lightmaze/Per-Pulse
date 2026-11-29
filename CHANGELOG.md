@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.0a43
+
+- Start an independent Work directly from a saved Pulse reply, keeping its source and the original conversation (#407).
+- Carry the current selected experience into delivery review so a revision can change the actual file and a withdrawal stops future reuse (#408).
+- Keep applicable earlier calculations across restart even when their selected source is outside the automatic material packet; retire stale calculations when that source changes, including through the language advisor (#409).
+
 ## 0.1.0a42
 
 - Open experience feedback from the exact delivered Home file or settled Work answer, with the original Work and result already selected (#402).
