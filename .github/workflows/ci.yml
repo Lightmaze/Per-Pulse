@@ -84,6 +84,9 @@ jobs:
       - name: Verify original Work recovery after a process dies during a file effect
         run: |
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python PER_PULSE_CRASH_SCREENSHOTS="$RUNNER_TEMP/per-pulse-crash-screenshots" node tests/browser/crash_recovery_flow.mjs
+      - name: Verify real active Pulse process death and held sibling delivery in Chromium
+        run: |
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python PER_PULSE_CRASH_SCREENSHOTS="$RUNNER_TEMP/per-pulse-crash-screenshots" node tests/browser/active_pulse_crash_flow.mjs
       - name: Keep crash recovery browser evidence
         if: always()
         uses: actions/upload-artifact@v4
