@@ -23,6 +23,8 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
     monkeypatch.setenv("PER_PULSE_SHUTDOWN_CONTINUITY_KEY", "explicit-synthetic-credential")
     entered, release, aborted = threading.Event(), threading.Event(), threading.Event()
     calls = []
+    local_contexts = {}
+    local_initial_turns = {}
     lock = threading.Lock()
     evidence = "The north entrance is open; use the north entrance."
     late_reply = "An aborted transport must not publish this late reply."
@@ -36,18 +38,31 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
             user_indices = [i for i, row in enumerate(messages) if row["role"] == "user"]
             boundary = user_indices[-1] if user_indices else -1
             task = str(messages[boundary]["content"]) if boundary >= 0 else ""
+            # Native propagation has its own prompt and turn. It is not a
+            # repeated user message. Remember the actual context and initial
+            # turn from the foreground request, as in the live reentry test.
             with lock:
+                for marker in ("INTERRUPTED_READER", "RETAINED_ACCESS_BRIEF"):
+                    if marker in task and marker not in local_contexts:
+                        local_contexts[marker] = scope.context_id
+                        local_initial_turns[marker] = scope.turn_id
                 calls.append((scope.context_id, scope.turn_id, task, evidence in text))
+                interrupted_turn = (scope.context_id == local_contexts.get("INTERRUPTED_READER")
+                                    and scope.turn_id != local_initial_turns.get("INTERRUPTED_READER"))
+                retained_turn = (scope.context_id == local_contexts.get("RETAINED_ACCESS_BRIEF")
+                                 and scope.turn_id != local_initial_turns.get("RETAINED_ACCESS_BRIEF"))
             if "PUBLISH_ACCESS_EVIDENCE" in task:
                 return MaterialFixture.response(evidence)
-            if "INTERRUPTED_READER" in task and evidence in text:
+            if interrupted_turn:
+                assert evidence in text, "The native propagation lost its source content."
                 entered.set()
                 if not release.wait(60):
                     return httpx.Response(504, text="Explicit fixture timeout")
                 return MaterialFixture.response(late_reply)
             if "FOREGROUND_CHECKLIST" in task:
                 path, body = "foreground-checklist.md", foreground_bytes
-            elif "RETAINED_ACCESS_BRIEF" in task and evidence in text:
+            elif retained_turn:
+                assert evidence in text, "The resumed propagation lost its source content."
                 path, body = "resumed-access.md", resumed_bytes
             else:
                 return MaterialFixture.response("Ready for the next contribution.")
@@ -116,12 +131,17 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert sent.status_code == 202, sent.text
         original = idle(client, source, evidence)
         source_result = next(row["id"] for row in original["messages"] if row["content"] == evidence)
+        def propagations():
+            return runtime.causal_ledger.list_events(kind="propagation", limit=20)
+
         patch(client, "/api/pulse", {"paused": False})
         try:
-            assert entered.wait(15), "The first native propagation never reached its model."
-            def propagations():
-                return runtime.causal_ledger.list_events(kind="propagation", limit=20)
             rows = eventually(propagations, lambda events: len(events) == 2)
+            assert entered.wait(15), (
+                f"The first native propagation did not reach its expected model scope; "
+                f"requests={calls!r}, events={propagations()!r}, "
+                f"activity={client.get('/api/pulse').json()!r}"
+            )
             centers = {work: runtime.world.get_task_front(work).center_id
                        for work in (interrupted, retained)}
             active = next(row for row in rows if row.center_id == centers[interrupted])
@@ -191,8 +211,10 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert client.get("/api/pulse").json()["budget"]["used"] == 2
         assert written.stat().st_mtime_ns == mtime
         with lock:
-            assert not any(task == "INTERRUPTED_READER" and has_evidence
-                           for _, _, task, has_evidence in calls[before:])
+            assert not any(context == local_contexts["INTERRUPTED_READER"]
+                           for context, _, _, _ in calls[before:])
+            assert any(context == local_contexts["RETAINED_ACCESS_BRIEF"] and has_evidence
+                       for context, _, _, has_evidence in calls[before:])
 
     with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
         assert file_delivery(client, retained, "resumed-access.md", resumed_bytes) == (resumed_output, resumed_report)
