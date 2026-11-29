@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0a44
+
+- Open completed multi-source Pulse answers from Home, Activity and later Work search, preserving the original contributions and source navigation (#412).
+- Verify that an independent foreground file and a held sibling calculation survive an active Pulse interruption, including actual process death, restart and continued file delivery (#411, #413–415).
+
 ## 0.1.0a43
 
 - Start an independent Work directly from a saved Pulse reply, keeping its source and the original conversation (#407).
