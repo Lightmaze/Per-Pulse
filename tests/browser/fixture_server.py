@@ -2,6 +2,7 @@
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -113,6 +114,13 @@ def handler(request):
     elif not has_tool and 'WRITE_' in text:
         name = 'slow.txt' if 'SLOW_AFTER_APPROVAL' in text else 'declined.txt' if 'WRITE_DECLINE' in text else 'approved.txt'
         arguments = {'path': name, 'expected_digest': None, 'content': 'A real file from a synthetic model fixture.\n'}
+        pending_review = re.search(r'WRITE_PENDING_REVIEW_(\d+)', text)
+        if pending_review:
+            index = pending_review.group(1)
+            arguments = {
+                'path': f'pending-review-{index}.txt', 'expected_digest': None,
+                'content': f'Confirmed review {index}.\n',
+            }
         if 'WRITE_LITERAL_MARKER' in text:
             arguments = {'path': 'literal-markers.txt', 'expected_digest': hashlib.sha256(literal_before.encode()).hexdigest(), 'patch': {'edits': [{'old': 'Draft heading.', 'new': 'Final heading.'}]}}
         elif 'WRITE_REDACTED' in text:
