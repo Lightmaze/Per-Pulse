@@ -427,7 +427,8 @@ class PageService:
             with self.runtime.storage._lock:
                 rows = self.runtime.storage._conn.execute(
                     "SELECT seq, id, center_id FROM causal_events "
-                    "WHERE world_id=? AND kind IN ('spontaneous', 'propagation') "
+                    "WHERE world_id=? AND (kind IN ('spontaneous', 'propagation') "
+                    "OR (kind='pulse' AND json_extract(metadata, '$.context_pulse')='convergence')) "
                     "AND status='settled' AND (? IS NULL OR seq < ?) "
                     "ORDER BY seq DESC LIMIT ?",
                     (world_id, before_seq, before_seq, limit),
