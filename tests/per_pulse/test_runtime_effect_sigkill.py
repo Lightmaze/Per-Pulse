@@ -44,7 +44,14 @@ def test_killed_effect_stays_uncertain_and_original_work_can_continue(tmp_path):
     try:
         _healthy(client, first)
         world = client.get("/api/bootstrap").json()["workspaceId"]
-        created = client.post("/api/pages", json={"title": "Interrupted file", "instruction": "WRITE_BEFORE_CRASH"})
+        created = client.post("/api/pages", json={
+            "title": "Interrupted file",
+            "instruction": (
+                "WRITE_BEFORE_CRASH: save the observation in interrupted.txt, "
+                "then create recovered-report.md from the actual observation "
+                "and report the completed file to Home."
+            ),
+        })
         assert created.status_code == 201, created.text
         work = created.json()["page"]["id"]
         route = f"/api/pages/{work}"
@@ -115,12 +122,38 @@ def test_killed_effect_stays_uncertain_and_original_work_can_continue(tmp_path):
         assert path.read_text() == "Written once before the process died.\n", "Stop is not undo"
         sent = client.post(route + "/messages", json={"content": "CONTINUE_AFTER_REVIEW"})
         assert sent.status_code == 202, sent.text
+        # The shared fixture now validates the actual provider history, reads
+        # the uncertain file and requests approval for a distinct final report.
+        # The original one-reply fixture contract is no longer the user journey.
+        _until(lambda: any(a["canResolve"] for a in client.get(route + "/execution").json()["pendingActions"]),
+               "new report approval after reading the interrupted file")
+        pending = next(a for a in client.get(route + "/execution").json()["pendingActions"] if a["canResolve"])
+        assert pending["actionId"] != action_id
+        result_path = home / "workspace/recovered-report.md"
+        assert not result_path.exists()
+        approved = client.post(route + "/execution/actions/" + pending["actionId"],
+                               json={"decision": "allow_once"})
+        assert approved.status_code == 200, approved.text
         _until(lambda: any("Continued the same Work" in m["content"]
                            for m in client.get(route).json()["messages"]), "same Work continues after explicit review")
+        _until(lambda: client.get("/api/pages/home").json()["page"]["status"] == "idle"
+               and any(m["content"] == "Received the recovered report. [Synthetic crash fixture]"
+                       for m in client.get("/api/pages/home").json()["messages"]),
+               "Home consumes the recovered report")
         state = client.get(route + "/execution").json()
         assert state["turnId"] != turn_id and not state["recoveryRequired"]
         assert state["uncertainActions"][0]["actionId"] == action_id
-        assert [e["kind"] for e in events()] == ["request", "effect", "request"]
+        assert state["uncertainActions"][0]["status"] == "uncertain"
+        assert result_path.read_text() == "# Recovered report\n\nWritten once before the process died.\n"
+        work_messages = client.get(route).json()["messages"]
+        report = next(m for m in client.get("/api/pages/home").json()["messages"]
+                      if (m.get("reportedArtifact") or {}).get("path") == "recovered-report.md")
+        assert report["sourcePageId"] == work
+        assert any(m["id"] == report["sourceMessageId"] and "Continued the same Work" in m["content"]
+                   for m in work_messages)
+        assert [e["kind"] for e in events()] == [
+            "request", "effect", "request", "request", "request", "request", "home_request",
+        ]
         assert path.stat().st_mtime_ns == original_stat.st_mtime_ns, "No repeat file write"
     finally:
         client.close()
