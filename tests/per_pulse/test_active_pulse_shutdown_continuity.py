@@ -53,6 +53,13 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
                                  and task != "RETAINED_ACCESS_BRIEF")
             if "PUBLISH_ACCESS_EVIDENCE" in task:
                 return MaterialFixture.response(evidence)
+            # A delivered Work report is itself a native Home stimulus. It
+            # may still need a model turn even while autonomous Pulse is held.
+            if task.startswith("Selected update from Work "):
+                for filename in ("foreground-checklist.md", "resumed-access.md"):
+                    if filename in task:
+                        return MaterialFixture.response(f"Received {filename}.")
+                raise AssertionError(f"Unexpected Work report: {task!r}")
             if interrupted_turn:
                 assert task == evidence, "The native propagation lost its source prompt."
                 entered.set()
@@ -115,6 +122,18 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert client.get(f"/api/pages/{work}/artifacts/{artifact['id']}/download").content == expected.encode()
         return artifact["id"], card["id"]
 
+    def settled_home_report(client, runtime, report_id, path):
+        # The visible file card only proves ingress, not that Home consumed
+        # the report. Complete this foreground continuation before measuring
+        # whether the paused restart sends any new provider requests.
+        event = eventually(lambda: runtime.causal_ledger.get_event(report_id),
+                           lambda row: row is not None and row.status.value == "settled", timeout=15)
+        assert event.center_id is None
+        idle(client, "home", f"Received {path}.")
+        with lock:
+            assert sum(task.startswith("Selected update from Work ") and path in task
+                       for _, task, _ in calls) == 1, calls
+
     with client_for(tmp_path, **options) as client:
         runtime = client.app.state.pages.runtime
         subject, world = runtime.continuity_engram_id, runtime.world_id
@@ -159,6 +178,7 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
             foreground = page(client, "Current checklist", "FOREGROUND_CHECKLIST")
             idle(client, foreground, "The requested file is complete.")
             output, report_id = file_delivery(client, foreground, "foreground-checklist.md", foreground_bytes)
+            settled_home_report(client, runtime, report_id, "foreground-checklist.md")
             written = tmp_path / "workspace" / "foreground-checklist.md"
             mtime = written.stat().st_mtime_ns
             assert not release.is_set()
@@ -201,12 +221,13 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert next(row["id"] for row in view(client, source)["messages"] if row["content"] == evidence) == source_result
         time.sleep(.1)
         with lock:
-            assert len(calls) == before
+            assert len(calls) == before, f"Unexpected requests after paused restart: {calls[before:]!r}"
         patch(client, f"/api/pulse/contexts/{retained}", {"paused": False})
         assert runtime.causal_ledger.get_event(queued.id).status.value == "queued"
         patch(client, "/api/pulse", {"paused": False})
         idle(client, retained, "The requested file is complete.")
         resumed_output, resumed_report = file_delivery(client, retained, "resumed-access.md", resumed_bytes)
+        settled_home_report(client, runtime, resumed_report, "resumed-access.md")
         assert runtime.causal_ledger.get_event(queued.id).status.value == "settled"
         visible = next(row for row in view(client, retained)["messages"] if row["id"] == queued.id)
         assert visible["sourcePageId"] == source and visible["sourceMessageId"] == source_result
@@ -218,8 +239,15 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
             assert any(context == local_contexts["RETAINED_ACCESS_BRIEF"] and has_evidence
                        for context, _, has_evidence in calls[before:])
 
+    with lock:
+        before_final_restart = len(calls)
     with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
         assert file_delivery(client, retained, "resumed-access.md", resumed_bytes) == (resumed_output, resumed_report)
         assert file_delivery(client, foreground, "foreground-checklist.md", foreground_bytes) == (output, report_id)
         assert written.stat().st_mtime_ns == mtime
         assert client.get("/api/pulse").json()["budget"]["used"] == 2
+
+    with lock:
+        assert not any(task.startswith("Selected update from Work ") or
+                       context == local_contexts["INTERRUPTED_READER"]
+                       for context, task, _ in calls[before_final_restart:]), calls[before_final_restart:]
