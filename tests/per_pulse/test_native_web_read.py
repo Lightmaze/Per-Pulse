@@ -64,7 +64,11 @@ def test_self_reading_creates_sourced_file_then_recalls_old_observation_after_re
         with monkeypatch.context() as patch:
             patch.setattr(store, "actions_for_session", counted_actions)
             assert client.app.state.pages.execution.snapshot(work)["webSources"]["items"] == [source]
-        assert sum(query.get("status") is ActionStatus.SUCCEEDED for query in queries) == 1
+        # Each source kind has its own bounded native query. Do not scan all
+        # successful actions: unrelated file reads would hide retained sources.
+        succeeded = [query for query in queries if query.get("status") is ActionStatus.SUCCEEDED]
+        assert sorted(query["tool_name"] for query in succeeded) == ["read_web", "run_command"]
+        assert all(query["limit"] == 129 for query in succeeded)
         text = (tmp_path / "workspace/expedition.txt").read_text()
         assert ORIGINAL in text and URL in text and "not evidence" not in text
         home = wait_for(lambda: client.get("/api/pages/home").json(),
