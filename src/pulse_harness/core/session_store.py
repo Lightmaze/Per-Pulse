@@ -3514,23 +3514,36 @@ class HarnessStore:
         classification determines the only permitted authority cardinality.
         """
 
+        # Read the same durable relationships in batches. Claiming a new action
+        # must still detect corruption anywhere in the store, but should not
+        # issue two or three additional SQL statements for every old action.
+        # Result and argument payloads are not used by this classification check.
         actions = self._db.execute(
-            "SELECT * FROM actions ORDER BY session_id, action_request_id"
+            """SELECT action_request_id, session_id, world_id, engram_id,
+                      context_id, turn_id, epoch, owner_id, capability_digest, tool_name
+               FROM actions"""
         ).fetchall()
+        actions_by_id = {action["action_request_id"]: action for action in actions}
         rows = self._db.execute(
             "SELECT * FROM action_classifications ORDER BY session_id, action_request_id"
         ).fetchall()
         if len(rows) != len(actions):
             raise StoreUnavailable("action classification cardinality is corrupt")
+        authorities = {
+            row["action_request_id"]: row
+            for row in self._db.execute(
+                """SELECT action_request_id, COUNT(*) AS authority_count,
+                          MIN(authority_required) AS authority_required
+                   FROM action_authorities GROUP BY action_request_id"""
+            )
+        }
         seen: set[str] = set()
         for row in rows:
             action_id = row["action_request_id"]
             if action_id in seen:
                 raise StoreUnavailable("action classification is duplicated")
             seen.add(action_id)
-            action = self._db.execute(
-                "SELECT * FROM actions WHERE action_request_id = ?", (action_id,)
-            ).fetchone()
+            action = actions_by_id.get(action_id)
             if action is None:
                 raise StoreUnavailable("action classification references an unknown action")
             scope = _scope_from_row(action)
@@ -3587,12 +3600,8 @@ class HarnessStore:
                     raise StoreUnavailable("action classification mutability flag is invalid") from exc
                 if tool_mutable not in {0, 1}:
                     raise StoreUnavailable("action classification mutability flag is invalid")
-            authority_count = int(
-                self._db.execute(
-                    "SELECT COUNT(*) FROM action_authorities WHERE action_request_id = ?",
-                    (action_id,),
-                ).fetchone()[0]
-            )
+            authority = authorities.get(action_id)
+            authority_count = int(authority["authority_count"]) if authority is not None else 0
             if classification is ActionClassification.MUTABLE_REQUIRED:
                 if (
                     tool_mutable != 1
@@ -3602,7 +3611,6 @@ class HarnessStore:
                     raise StoreUnavailable(
                         "mutable action authority cardinality is corrupt"
                     )
-                authority = self._action_authority_row(action_id)
                 if authority is None or int(authority["authority_required"]) != 1:
                     raise StoreUnavailable(
                         "mutable action authority cardinality is corrupt"

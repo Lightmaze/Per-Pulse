@@ -167,3 +167,52 @@ def test_unsettled_turns_survive_recent_history_and_additive_index_upgrade(tmp_p
         assert indexes["turns_session_unsettled"] == 1
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("corruption", ["missing_classification", "wrong_scope", "missing_authority", "wrong_authority_flag"])
+def test_a_new_action_still_rejects_corrupt_authority_in_another_work(tmp_path, corruption):
+    """A cheap claim cannot lose the global classification integrity check."""
+    path = tmp_path / "kernel.db"
+    store = HarnessStore(path)
+    old = _scope("old-action")
+    current = HarnessScope("world", "subject", "next-session", 0, "owner",
+                           context_id="next-work", turn_id="new-action")
+    authority = {
+        "version": 1, "required": True, "provider_type": "test",
+        "provider_source": "fixture", "descriptor_digest": "a" * 64,
+        "identity": {"fixture": "file"},
+    }
+    try:
+        store.create_session(old)
+        store.create_turn(old, "Prepare a file")
+        store.create_action(
+            old, action_request_id="old-write", tool_name="mutate_file",
+            arguments={"path": "source.md"}, requires_approval=False,
+            classification="mutable_required", authority=authority,
+        )
+        assert store.claim_action_start(old, "old-write", authority=authority).status.value == "starting"
+        store.create_session(current)
+        store.create_turn(current, "Read the file")
+        store.create_action(
+            current, action_request_id="new-read", tool_name="read_file",
+            arguments={"path": "source.md"}, requires_approval=False,
+            classification="read_only_not_required",
+        )
+        # An outside commit deliberately breaks an older Work's durable
+        # authority, while the current action and its own scope stay intact.
+        statements = {
+            "missing_classification": "DELETE FROM action_classifications WHERE action_request_id = 'old-write'",
+            "wrong_scope": "UPDATE action_classifications SET context_id = 'wrong-work' WHERE action_request_id = 'old-write'",
+            "missing_authority": "DELETE FROM action_authorities WHERE action_request_id = 'old-write'",
+            "wrong_authority_flag": "UPDATE action_authorities SET authority_required = 0 WHERE action_request_id = 'old-write'",
+        }
+        with sqlite3.connect(path) as outside:
+            outside.execute(statements[corruption])
+        with pytest.raises(StoreUnavailable):
+            store.claim_action_start(current, "new-read")
+        with sqlite3.connect(path) as outside:
+            assert outside.execute(
+                "SELECT status FROM actions WHERE action_request_id = 'new-read'"
+            ).fetchone() == ("intent",)
+    finally:
+        store.close()
