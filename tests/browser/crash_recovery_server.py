@@ -53,11 +53,22 @@ def main():
             delta = {"content": "Retain the original Work and its unconfirmed file effect. [Synthetic summary fixture]"}
             finish = "stop"
         elif args.mode == "effect":
-            delta = {"tool_calls": [{"index": 0, "id": "fixture-crash-write", "type": "function",
-                "function": {"name": "mutate_file", "arguments": json.dumps({
+            calls = [
+                ("fixture-crash-read", "read_file", {"path": "original-observation.txt"}),
+                ("fixture-crash-write", "mutate_file", {
                     "path": "interrupted.txt", "expected_digest": None,
                     "content": "Written once before the process died.\n",
-                })}}]}
+                }),
+                ("fixture-crash-unstarted", "mutate_file", {
+                    "path": "not-started.txt", "expected_digest": None,
+                    "content": "This effect must never be replayed.\n",
+                }),
+            ]
+            delta = {"tool_calls": [
+                {"index": index, "id": identity, "type": "function",
+                 "function": {"name": name, "arguments": json.dumps(arguments)}}
+                for index, (identity, name, arguments) in enumerate(calls)
+            ]}
             finish = "tool_calls"
         elif is_home:
             delta = {"content": "Received the recovered report. [Synthetic crash fixture]"}
@@ -78,10 +89,18 @@ def main():
             assert "CONTINUE_AFTER_REVIEW" in json.dumps(last_user), "Old work was replayed"
             assert any(row["role"] == "user" and "recovered-report.md" in row["content"]
                        for row in messages), "Original task is missing"
-            old = [json.loads(row["content"]) for row in messages
-                   if row["role"] == "tool" and row["tool_call_id"] == "fixture-crash-write"]
-            assert len(old) == 1 and old[0]["status"] == "uncertain", old
-            assert old[0]["error_code"] == "recovery_unknown_effect", old
+            old = [(row["tool_call_id"], json.loads(row["content"])) for row in messages
+                   if row["role"] == "tool" and row["tool_call_id"].startswith("fixture-crash-")]
+            assert [identity for identity, _ in old] == [
+                "fixture-crash-read", "fixture-crash-write", "fixture-crash-unstarted",
+            ], old
+            observed_before_crash, uncertain, unstarted = [result for _, result in old]
+            assert observed_before_crash["status"] == "succeeded", old
+            assert observed_before_crash["output"]["content"] == "Original project observation.\n", old
+            assert uncertain["status"] == "uncertain", old
+            assert uncertain["error_code"] == "recovery_unknown_effect", old
+            assert unstarted["status"] == "cancelled", old
+            assert unstarted["error_code"] == "not_admitted_before_turn_end", old
             index = max(i for i, row in enumerate(messages) if row["role"] == "user")
             results = [json.loads(row["content"]) for row in messages[index + 1:] if row["role"] == "tool"]
             assert all(row["status"] == "succeeded" for row in results), results
@@ -91,7 +110,8 @@ def main():
                 observed = results[0]["output"]["content"]
                 assert observed == "Written once before the process died.\n", results
                 name, arguments = "mutate_file", {"path": "recovered-report.md",
-                    "expected_digest": None, "content": "# Recovered report\n\n" + observed}
+                    "expected_digest": None, "content": "# Recovered report\n\n"
+                    + observed_before_crash["output"]["content"] + observed}
             elif len(results) == 2:
                 name, arguments = "work", {"op": "report", "kind": "result",
                     "note": "Completed the recovered report.", "artifact_path": "recovered-report.md"}

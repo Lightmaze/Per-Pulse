@@ -23,6 +23,8 @@ from test_runtime_inflight_sigkill import _healthy, _port, _stop, _until
 def test_killed_effect_stays_uncertain_and_original_work_can_continue(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, evidence = tmp_path / "home", tmp_path / "evidence"
+    (home / "workspace").mkdir(parents=True)
+    (home / "workspace/original-observation.txt").write_text("Original project observation.\n")
     port = _port()
     env = {**os.environ, "PYTHONPATH": str(root / "src")}
 
@@ -47,7 +49,7 @@ def test_killed_effect_stays_uncertain_and_original_work_can_continue(tmp_path):
         created = client.post("/api/pages", json={
             "title": "Interrupted file",
             "instruction": (
-                "WRITE_BEFORE_CRASH: save the observation in interrupted.txt, "
+                "WRITE_BEFORE_CRASH: read original-observation.txt, save the new observation in interrupted.txt, "
                 "then create recovered-report.md from the actual observation "
                 "and report the completed file to Home."
             ),
@@ -79,6 +81,7 @@ def test_killed_effect_stays_uncertain_and_original_work_can_continue(tmp_path):
                 with sqlite3.connect(f"file:{home / 'kernel.db'}?mode=ro", uri=True) as db:
                     native = db.execute("SELECT status FROM actions WHERE action_request_id = ?", (action_id,)).fetchone()
                 assert native == ("running",), "The fixture must stop before the durable effect receipt"
+                assert not (home / "workspace/not-started.txt").exists()
                 assert not receipt.done()
                 _stop(first)
             finally:
@@ -144,7 +147,9 @@ def test_killed_effect_stays_uncertain_and_original_work_can_continue(tmp_path):
         assert state["turnId"] != turn_id and not state["recoveryRequired"]
         assert state["uncertainActions"][0]["actionId"] == action_id
         assert state["uncertainActions"][0]["status"] == "uncertain"
-        assert result_path.read_text() == "# Recovered report\n\nWritten once before the process died.\n"
+        assert result_path.read_text() == ("# Recovered report\n\nOriginal project observation.\n"
+                                           "Written once before the process died.\n")
+        assert not (home / "workspace/not-started.txt").exists()
         work_messages = client.get(route).json()["messages"]
         report = next(m for m in client.get("/api/pages/home").json()["messages"]
                       if (m.get("reportedArtifact") or {}).get("path") == "recovered-report.md")
