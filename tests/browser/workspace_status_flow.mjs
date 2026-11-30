@@ -201,8 +201,12 @@ try {
     assert.ok(messageId);
     await result.getByRole('button', { name: 'Bring to Home', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Bring this back to Home.', exact: true });
+    const returnText = resultText + ' WORKSPACE_STATUS_RETURN';
+    await dialog.getByRole('textbox', { name: 'What would you like to bring back?', exact: true }).fill(returnText);
     await dialog.getByRole('button', { name: 'Bring to Home', exact: true }).click();
     await home.waitFor();
+    await wait(async () => (await data('/__fixture/status')).returnEntered,
+      'the selected result starts its own real Home turn');
     const source = page.locator('.message').filter({ hasText: resultText })
       .locator('.source-line a[href*="/page/' + pending[0].id + '#message-"]');
     await source.waitFor();
@@ -212,6 +216,34 @@ try {
     assert.equal(new URL(page.url()).hash, '#message-' + messageId);
     await assertHeld(pending.slice(1));
     assert.deepEqual(await fixtureFiles(), ['pending-review-0.txt', 'pending-review-5.txt']);
+
+    // The visible source is the person's admitted Home input, not proof
+    // that its model turn has finished. Exercise the navigation while that
+    // turn is deliberately held, then establish durable completion before
+    // checking that a *settled* turn is not replayed on a clean restart.
+    const beforeReturn = await data('/api/pages/home');
+    const returnInput = beforeReturn.messages.find(item =>
+      item.role === 'user' && item.content === returnText);
+    assert.ok(returnInput, 'the original selected Home input is retained');
+    assert.equal(returnInput.sourcePageId, pending[0].id);
+    assert.equal(returnInput.sourceMessageId, messageId);
+    const beforeIndex = beforeReturn.messages.findIndex(item => item.id === returnInput.id);
+    assert.ok(!beforeReturn.messages.slice(beforeIndex + 1).some(item =>
+      item.role === 'assistant' && item.status === 'settled'),
+      'opening the original source does not imply the held Home turn settled');
+    await data('/__fixture/release-return');
+    let returnAnswer;
+    await wait(async () => {
+      const view = await data('/api/pages/home');
+      const index = view.messages.findIndex(item => item.id === returnInput.id);
+      returnAnswer = index >= 0 && view.messages.slice(index + 1).find(item =>
+        item.role === 'assistant' && item.status === 'settled');
+      return view.page.status === 'idle' && Boolean(returnAnswer);
+    }, 'the returned Home input actually finishes before clean restart');
+    const settledTrace = (await data('/__fixture/status')).requestTrace;
+    assert.equal(settledTrace.filter(item => item.workspaceStatusReturn).length, 1,
+      'exactly one physical model request consumes the selected Home result');
+    await assertHeld(pending.slice(1));
 
     // A clean OS process restart keeps both completed works and their
     // immutable receipts, but does not automatically apply undecided actions.
@@ -225,7 +257,14 @@ try {
     const reopened = await data('/api/bootstrap');
     assert.equal(reopened.workspaceId, identity.workspaceId);
     assert.notEqual(reopened.serviceInstanceId, identity.serviceInstanceId);
-    assert.equal((await data('/__fixture/status')).requests, 0, 'restart does not replay model requests');
+    const restartStatus = await data('/__fixture/status');
+    assert.equal(restartStatus.requests, 0,
+      'restart does not replay settled model requests: ' + JSON.stringify(restartStatus.requestTrace));
+    const reopenedHome = await data('/api/pages/home');
+    assert.ok(reopenedHome.messages.some(item => item.id === returnInput.id
+      && item.sourcePageId === pending[0].id && item.sourceMessageId === messageId));
+    assert.ok(reopenedHome.messages.some(item => item.id === returnAnswer.id
+      && item.role === 'assistant' && item.status === 'settled'));
     for (const item of pending.slice(1)) {
       const view = await data('/api/pages/' + item.id);
       assert.equal(view.execution.turnId, item.turnId);
@@ -239,6 +278,9 @@ try {
     await result.waitFor();
     await page.locator('aside.sidebar').getByRole('link', { name: 'Home', exact: true }).click();
     await home.waitFor();
+    const reopenedStatus = await data('/__fixture/status');
+    assert.equal(reopenedStatus.requests, 0,
+      'read-only source navigation after restart sends no model requests: ' + JSON.stringify(reopenedStatus.requestTrace));
     await home.fill('Continue my Home work after reopening the same workspace.');
     await page.getByRole('button', { name: 'Send message', exact: true }).click();
     await wait(async () => {
@@ -255,7 +297,8 @@ try {
       'five original approvals remain pending while sixth attention item is a real failed Work',
       'read-only status refresh retains Home route, draft and focus and makes no model request',
       'new Home file completes under five held decisions',
-      'late scoped approval delivers another file and returns its original source',
+      'late scoped approval delivers another file and returns its original source while the admitted Home turn is held',
+      'the returned Home input settles exactly once before restart and its original answer survives',
       'clean restart retains both exact artifacts without replaying undecided actions, and new Home work finishes'], errors }));
   }
   if (screenshots) await page.screenshot({ path: join(screenshots, 'work-completed-from-home.png') });
@@ -264,6 +307,9 @@ try {
   throw error;
 } finally {
   releaseHome();
+  if (server?.exitCode === null && server?.signalCode === null) {
+    await data('/__fixture/release-return').catch(() => {});
+  }
   await browser?.close();
   await stopServer(server);
   await rm(directory, { recursive: true, force: true });

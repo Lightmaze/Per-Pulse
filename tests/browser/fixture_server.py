@@ -20,6 +20,9 @@ state = Path(configured_state or temporary.name)
 release = threading.Event()
 entered = threading.Event()
 requests = []
+request_traces = []
+return_entered = threading.Event()
+return_release = threading.Event()
 before = 'Draft heading.\npassword=abc\nOrdinary report content.\n'
 literal_before = 'Draft heading.\n[REDACTED] is literal source text.\n'
 large_before = 'DRAFT ' + 'An explicitly synthetic long report. ' * 1_400 + '\n'
@@ -64,7 +67,7 @@ download_before = '\ufeffDRAFT\r\n' + 'A fixture line: café 文本.\r\n' * 1400
 if not (state / 'workspace' / download_name).exists():
     (state / 'workspace' / download_name).write_bytes(download_before.encode('utf-8'))
 
-def handler(request):
+def handler(request, scope):
     body = json.loads(request.content)
     requests.append(body)
     # Match Anthropic's real schema rejection, including native runtime tools.
@@ -77,6 +80,27 @@ def handler(request):
     current_user = next((m for m in reversed(messages) if m.get('role') == 'user'), {})
     current_text = json.dumps(current_user.get('content', ''))
     has_tool = any(m.get('role') == 'tool' for m in messages)
+    # Test-only request identity; never copy the whole prompt into the trace.
+    trace = {'contextId': scope.context_id, 'sessionId': scope.session_id,
+             'currentUserSha256': hashlib.sha256(current_text.encode()).hexdigest(),
+             'workspaceStatusReturn': 'WORKSPACE_STATUS_RETURN' in current_text}
+    try:
+        runtime = app.state.pages.runtime
+        active = runtime.harness._provider_parent_scope(scope)
+        trace['turnId'] = active.turn_id
+        turn = runtime.causal_ledger.get_turn(active.turn_id)
+        event = runtime.causal_ledger.get_event(turn.event_id) if turn else None
+        if event is not None:
+            trace.update(eventId=event.id, eventKind=event.kind.value,
+                         eventSource=event.source.value, eventStatus=event.status.value)
+    except Exception as exc:
+        # A diagnostic read must not change the fixture's provider response.
+        trace['scopeObservationError'] = type(exc).__name__
+    request_traces.append(trace)
+    if trace['workspaceStatusReturn']:
+        return_entered.set()
+        if not return_release.wait(30):
+            raise RuntimeError('Workspace-status return was never released by the browser')
     # A real native failed Work is needed alongside approval holds: the
     # foreground admission limit must not be bypassed by synthetic statuses.
     if 'FAIL_FOR_REVIEW' in current_text:
@@ -155,13 +179,14 @@ def handler(request):
     return httpx.Response(200, headers={'content-type':'text/event-stream'}, content=stream)
 
 def factory(scope):
-    return ChatHTTPModelAdapter(ChatHTTPConfig('https://fixture.invalid/chat/completions', 'synthetic-browser-fixture', credential_env='PER_PULSE_QA_KEY'), transport=httpx.MockTransport(handler))
+    return ChatHTTPModelAdapter(ChatHTTPConfig('https://fixture.invalid/chat/completions', 'synthetic-browser-fixture', credential_env='PER_PULSE_QA_KEY'), transport=httpx.MockTransport(lambda request: handler(request, scope)))
 
 app = create_app(state, model_factory=factory, allow_workspace_actions=True)
 
 @app.get('/__fixture/status')
 def status():
-    return {'requests': len(requests), 'entered': entered.is_set(), 'files': sorted(p.name for p in (state / 'workspace').glob('*.txt')),
+    return {'requests': len(requests), 'entered': entered.is_set(),
+            'returnEntered': return_entered.is_set(), 'requestTrace': list(request_traces), 'files': sorted(p.name for p in (state / 'workspace').glob('*.txt')),
             'document': {'path': document_name, 'content': document, 'sha256': hashlib.sha256(document.encode()).hexdigest(),
                          'revision': document_revision}}
 
@@ -170,14 +195,19 @@ def unblock():
     release.set()
     return {'released': True}
 
+@app.get('/__fixture/release-return')
+def unblock_return():
+    return_release.set()
+    return {'released': True}
+
 @app.post('/__fixture/replace-download')
 def replace_download():
     (state / 'workspace' / download_name).write_text('PRIVATE_LATER_WRITER: a different version.\n')
     return {'replaced': True}
 
 # Put fixture routes before the frontend catch-all, only in this test server.
-fixture_routes = app.router.routes[-3:]
-del app.router.routes[-3:]
+fixture_routes = app.router.routes[-4:]
+del app.router.routes[-4:]
 frontend_index = next(i for i, route in enumerate(app.router.routes) if getattr(route, 'path', None) == '/{route:path}')
 app.router.routes[frontend_index:frontend_index] = fixture_routes
 
