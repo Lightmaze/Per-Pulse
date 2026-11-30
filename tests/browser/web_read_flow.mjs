@@ -341,13 +341,49 @@ try {
   await page.getByRole('heading', { name: 'Reading expedition', exact: true }).waitFor();
   await composer.fill('Read an unsupported webpage.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
-  await page.getByText('This URL uses HTTP. Try a public HTTPS text page.', { exact: true }).waitFor();
+  const invalidReply = 'This URL uses HTTP. Try a public HTTPS text page.';
+  await page.getByText(invalidReply, { exact: true }).waitFor();
+  // A streamed reply can be visible before its native turn settles. Do not
+  // submit the next request while the old turn still owns the composer.
+  const settledInvalid = await wait(() => get('/api/pages/' + work), value =>
+    value.page.status === 'idle' && value.messages.at(-1)?.content === invalidReply,
+    'unreadable URL turn settled');
   assert.equal((await get('/__web/status')).webRequests, 0);
-  assert.deepEqual((await get('/api/pages/' + work)).execution.webSources.items, [source]);
-  await composer.fill('Recall the original webpage from saved history.');
-  await page.getByRole('button', { name: 'Send message', exact: true }).click();
-  await wait(() => get('/api/pages/' + work), value => value.page.status === 'idle'
-    && value.messages.filter(m => m.content === 'Recovered the original saved webpage observation.').length === 2, 'continue after unreadable URL');
+  assert.deepEqual(settledInvalid.execution.webSources.items, [source]);
+  const recallReply = 'Recovered the original saved webpage observation.';
+  const recallTask = 'Recall the original webpage from saved history.';
+  const previousIds = new Set(settledInvalid.messages.map(m => m.id));
+  assert.equal(settledInvalid.messages.filter(m => m.content === recallReply).length, 1);
+  await composer.fill(recallTask);
+  const send = page.getByRole('button', { name: 'Send message', exact: true });
+  await send.waitFor({ state: 'visible' });
+  const admitted = page.waitForResponse(response => response.request().method() === 'POST'
+    && response.url() === base + '/api/pages/' + work + '/messages');
+  await send.click();
+  const admission = await admitted;
+  assert.equal(admission.status(), 202, 'the second recall must be admitted by the original Work');
+  let latest;
+  try {
+    const continued = await wait(async () => {
+      latest = await get('/api/pages/' + work);
+      return latest;
+    }, value => value.page.status === 'idle'
+      && value.messages.some(m => !previousIds.has(m.id) && m.role === 'user' && m.content === recallTask)
+      && value.messages.some(m => !previousIds.has(m.id) && m.content === recallReply),
+      'continue after unreadable URL');
+    assert.equal(continued.messages.filter(m => m.content === recallReply).length, 2);
+    assert.deepEqual(continued.execution.webSources.items, [source]);
+    assert.equal((await get('/__web/status')).webRequests, 0);
+  } catch (error) {
+    // Keep the failed native state visible in CI; never retry the user's send
+    // or mistake the earlier successful reply for this turn's result.
+    console.error('Second recall observation:', JSON.stringify({
+      page: latest?.page, recentMessages: latest?.messages.slice(-6).map(m => ({
+        id: m.id, role: m.role, status: m.status, content: m.content.slice(0, 300)
+      })), fixture: await get('/__web/status')
+    }));
+    throw error;
+  }
   checks.push('an unreadable URL has a useful visible reason; the existing source survives and the next message can continue');
   // A second, real native Work follows a public PDF source rather than making
   // the person download and reattach it. Only model and website HTTP are fixtures.
