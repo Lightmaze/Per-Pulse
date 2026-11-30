@@ -1921,7 +1921,9 @@ class TurnRunner:
     ) -> ModelRequest:
         counts = self._validate_assistant_transcript_authority(scope.session_scope())
         messages_list: list[dict[str, Any]] = []
-        for message in self._session_messages(scope):
+        history = self._session_messages(scope)
+        delivered = {message.item_id for message in history if message.role == "tool"}
+        for message in history:
             content = message.content
             if message.item_id.startswith(TURN_ADVICE_PREFIX):
                 # Retain provenance in history without replaying obsolete advice
@@ -1957,6 +1959,46 @@ class TurnRunner:
                 # Adapters and context fitting must never infer calls from text.
                 record["tool_call_count"] = counts[message.item_id]
             messages_list.append(record)
+            if (message.role == "assistant" and record["tool_call_count"]
+                    and message.scope.turn_id != scope.turn_id):
+                # A stopped turn can have completed model authority but no
+                # delivered tool message (e.g. a crash after a physical write).
+                # A later Chat Completions request still needs a result for
+                # every historical call. Project the durable terminal outcome,
+                # without delivering a receipt or starting any action.
+                _, calls = self._parse_assistant_message(
+                    message.scope, message.content, tool_call_count=record["tool_call_count"],
+                )
+                missing = [call for call in calls
+                           if f"tool-result:{call.action_request_id}" not in delivered]
+                if missing and self.store.get_turn(message.scope).status in {
+                    TurnStatus.CANCELLED, TurnStatus.FAILED, TurnStatus.SUCCEEDED,
+                }:
+                    actions = {action.action_request_id: action
+                               for action in self.store.actions_for_turn(message.scope)}
+                    for persisted in missing:
+                        action = actions.get(persisted.action_request_id)
+                        if action is None:
+                            status, output, error = (
+                                "cancelled", {"note": "This call was not admitted before the turn ended."},
+                                "not_admitted_before_turn_end",
+                            )
+                        elif action.terminal:
+                            result = self._tool_result(persisted.call, action)
+                            status, output, error = result.status, dict(result.output), result.error_code
+                            if action.status is ActionStatus.UNCERTAIN:
+                                output = {**output, "note": "The previous effect is unconfirmed. Inspect current state before making a new decision; do not replay the old action."}
+                        else:
+                            continue
+                        messages_list.append({
+                            "role": "tool",
+                            "item_id": f"historical-outcome:{persisted.action_request_id}",
+                            "content": json.dumps({
+                                "tool_call_id": persisted.call.tool_call_id,
+                                "action_request_id": persisted.action_request_id,
+                                "status": status, "output": output, "error_code": error,
+                            }, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                        })
         messages = tuple(messages_list)
         # A native regime may narrow model input without replacing durable
         # history. Advice, review and the adapter consume this same projection.
