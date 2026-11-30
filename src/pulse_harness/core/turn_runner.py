@@ -125,7 +125,8 @@ class _TranscriptCache:
     upto: int = 0
     messages: list[TranscriptMessage] = field(default_factory=list)
     validated_upto: int = 0
-    assistant_tool_call_counts: dict[str, int] = field(default_factory=dict)
+    # Only validated identities are cached, not mutable arguments or action outcomes.
+    assistant_tool_identities: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
 
 
 def _action_request_id(scope: HarnessScope, call: ToolCall) -> str:
@@ -1821,7 +1822,9 @@ class TurnRunner:
                 cache.upto = cache.messages[-1].transcript_seq
             return tuple(cache.messages)
 
-    def _validate_assistant_transcript_authority(self, scope: HarnessScope) -> dict[str, int]:
+    def _validate_assistant_transcript_authority(
+        self, scope: HarnessScope,
+    ) -> dict[str, tuple[tuple[str, str], ...]]:
         """Every assistant message must match its completed model round.
 
         Each message is checked once: transcript rows and completed rounds do
@@ -1833,18 +1836,18 @@ class TurnRunner:
         with self._transcript_lock:
             cache = self._transcripts.get(session.session_id)
             validated = cache.validated_upto if cache is not None else 0
-            counts = cache.assistant_tool_call_counts if cache is not None else {}
+            identities = cache.assistant_tool_identities if cache is not None else {}
         pending = [m for m in messages if m.role == "assistant" and m.transcript_seq > validated]
-        new_counts = self._validate_assistant_messages(session, pending) if pending else {}
+        new_identities = self._validate_assistant_messages(session, pending) if pending else {}
         with self._transcript_lock:
-            counts.update(new_counts)
+            identities.update(new_identities)
             if cache is not None and self._transcripts.get(session.session_id) is cache and messages:
                 cache.validated_upto = max(cache.validated_upto, messages[-1].transcript_seq)
-        return counts
+        return identities
 
     def _validate_assistant_messages(
         self, scope: HarnessScope, messages: list[TranscriptMessage],
-    ) -> dict[str, int]:
+    ) -> dict[str, tuple[tuple[str, str], ...]]:
         # Only new assistant messages need terminal authority decoded again.
         # Narrow the durable lookup by original turn using the existing
         # session/turn index; a cold reopen still validates every pending turn.
@@ -1861,7 +1864,7 @@ class TurnRunner:
             for round_record in sorted(rounds, key=lambda record: (record.created_at, record.round_id))
             if round_record.assistant_item_id
         }
-        counts: dict[str, int] = {}
+        identities: dict[str, tuple[tuple[str, str], ...]] = {}
         for message in messages:
             if message.role != "assistant":
                 continue
@@ -1890,25 +1893,24 @@ class TurnRunner:
                     "assistant transcript tool-call count differs from authority",
                     code="continuation_authority_mismatch",
                 )
-            counts[message.item_id] = round_record.tool_call_count
-        return counts
+            identities[message.item_id] = tuple(
+                (persisted.call.tool_call_id, persisted.action_request_id) for persisted in calls
+            )
+        return identities
 
     def _known_tool_call_ids(self, scope: HarnessScope) -> set[str]:
-        counts = self._validate_assistant_transcript_authority(scope.session_scope())
+        identities = self._validate_assistant_transcript_authority(scope.session_scope())
         known: set[str] = set()
         for message in self._session_messages(scope):
             if message.role != "assistant" or (scope.turn_id and message.scope.turn_id != scope.turn_id):
                 continue
-            _, calls = self._parse_assistant_message(
-                message.scope, message.content, tool_call_count=counts[message.item_id],
-            )
-            for persisted in calls:
-                if persisted.call.tool_call_id in known:
+            for tool_call_id, _ in identities[message.item_id]:
+                if tool_call_id in known:
                     raise ProviderProtocolError(
                         "durable transcript repeats a tool_call_id",
                         code="duplicate_tool_call_id",
                     )
-                known.add(persisted.call.tool_call_id)
+                known.add(tool_call_id)
         return known
 
     def _request(
@@ -1919,7 +1921,7 @@ class TurnRunner:
         continuation_of: tuple[ToolCall, ...],
         tool_results: tuple[ToolResult, ...],
     ) -> ModelRequest:
-        counts = self._validate_assistant_transcript_authority(scope.session_scope())
+        identities = self._validate_assistant_transcript_authority(scope.session_scope())
         messages_list: list[dict[str, Any]] = []
         history = self._session_messages(scope)
         delivered = {message.item_id for message in history if message.role == "tool"}
@@ -1958,7 +1960,7 @@ class TurnRunner:
             if message.role == "assistant":
                 # Host-only projection of existing durable terminal authority.
                 # Adapters and context fitting must never infer calls from text.
-                record["tool_call_count"] = counts[message.item_id]
+                record["tool_call_count"] = len(identities[message.item_id])
             # A partially completed batch already has a durable prefix of
             # tool results in execution order. Append recovered suffix results
             # after that prefix, before the next non-tool message.
@@ -1973,17 +1975,21 @@ class TurnRunner:
                 # A later Chat Completions request still needs a result for
                 # every historical call. Project the durable terminal outcome,
                 # without delivering a receipt or starting any action.
-                _, calls = self._parse_assistant_message(
-                    message.scope, message.content, tool_call_count=record["tool_call_count"],
-                )
-                missing = [call for call in calls
-                           if f"tool-result:{call.action_request_id}" not in delivered]
-                if missing and self.store.get_turn(message.scope).status in {
+                # Most historical batches are fully delivered. Their verified
+                # identities suffice; decode full arguments only for a gap.
+                missing_ids = {action_id for _, action_id in identities[message.item_id]
+                               if f"tool-result:{action_id}" not in delivered}
+                if missing_ids and self.store.get_turn(message.scope).status in {
                     TurnStatus.CANCELLED, TurnStatus.FAILED, TurnStatus.SUCCEEDED,
                 }:
+                    _, calls = self._parse_assistant_message(
+                        message.scope, message.content, tool_call_count=record["tool_call_count"],
+                    )
                     actions = {action.action_request_id: action
                                for action in self.store.actions_for_turn(message.scope)}
-                    for persisted in missing:
+                    for persisted in calls:
+                        if persisted.action_request_id not in missing_ids:
+                            continue
                         action = actions.get(persisted.action_request_id)
                         if action is None:
                             status, output, error = (
@@ -2546,7 +2552,7 @@ class TurnRunner:
 
     def _assistant_text(self, scope: HarnessScope) -> str:
         text: list[str] = []
-        counts = self._validate_assistant_transcript_authority(scope.session_scope())
+        identities = self._validate_assistant_transcript_authority(scope.session_scope())
         for message in TranscriptStore(self.store).messages(scope):
             if message.role != "assistant":
                 continue
@@ -2555,7 +2561,7 @@ class TurnRunner:
             # field to unwrap; selector objects, arrays and JSON strings must
             # survive terminal-turn replay without being dropped or decoded.
             response_text, _ = self._parse_assistant_message(
-                message.scope, message.content, tool_call_count=counts[message.item_id],
+                message.scope, message.content, tool_call_count=len(identities[message.item_id]),
             )
             text.append(response_text)
         return "".join(text)

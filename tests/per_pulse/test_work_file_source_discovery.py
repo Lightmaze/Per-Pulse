@@ -7,6 +7,7 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 from __future__ import annotations
 
+import json
 import os
 import statistics
 import time
@@ -69,7 +70,38 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     """
     turn_count = int(os.environ.get("PER_PULSE_LONG_WORK_TURNS", "12"))
     assert turn_count >= 2
-    fixture = WorkFixture(monkeypatch.setenv)
+    class PagedWorkFixture(WorkFixture):
+        scan_file_history = False
+        inspect_pages = 1
+
+        def handler(self, request):
+            if self.scan_file_history:
+                messages = json.loads(request.content)["messages"]
+                current = max(i for i, item in enumerate(messages) if item["role"] == "user")
+                results = [json.loads(item["content"]) for item in messages[current + 1:]
+                           if item["role"] == "tool"]
+                if len(results) == self.inspect_pages:
+                    # Follow the actual native cursor, including empty pages
+                    # produced by a long history of non-file-writing actions.
+                    assert results[-1]["status"] == "succeeded"
+                    page = results[-1]["output"]
+                    if page["file_history_complete"]:
+                        assert page["next_file_before_action_id"] is None
+                        self.scan_file_history = False
+                    else:
+                        cursor = page["next_file_before_action_id"]
+                        assert cursor and all(
+                            arguments.get("file_before_action_id") != cursor
+                            for _, arguments in self.plan[:self.inspect_pages]
+                        ), "File history pagination must advance"
+                        self.plan.insert(self.inspect_pages, ("work", {
+                            "op": "inspect", "work_id": self.plan[0][1]["work_id"],
+                            "include_files": True, "file_before_action_id": cursor,
+                        }))
+                        self.inspect_pages += 1
+            return super().handler(request)
+
+    fixture = PagedWorkFixture(monkeypatch.setenv)
     authority_reads = []
     admission_reads = []
     original_unsettled = session_store.HarnessStore.unsettled_turns_for_session
@@ -81,6 +113,30 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
 
     monkeypatch.setattr(session_store.HarnessStore, "unsettled_turns_for_session", record_unsettled)
     pending_turns = None
+    request_turn = None
+    historical_reparses = 0
+    # Only the comparative baseline run permits the old redundant parsing.
+    baseline = os.environ.get("PER_PULSE_LONG_WORK_BASELINE") == "1"
+    original_request = TurnRunner._request
+    original_parse = TurnRunner._parse_assistant_message
+
+    def record_request(self, scope, *args, **kwargs):
+        nonlocal request_turn
+        request_turn = scope.turn_id
+        try:
+            return original_request(self, scope, *args, **kwargs)
+        finally:
+            request_turn = None
+
+    def record_parse(self, scope, content, *, tool_call_count):
+        nonlocal historical_reparses
+        if (request_turn is not None and scope.turn_id != request_turn
+                and pending_turns is None and tool_call_count):
+            historical_reparses += 1
+        return original_parse(self, scope, content, tool_call_count=tool_call_count)
+
+    monkeypatch.setattr(TurnRunner, "_request", record_request)
+    monkeypatch.setattr(TurnRunner, "_parse_assistant_message", record_parse)
     original_validate = TurnRunner._validate_assistant_messages
     original_read = session_store.HarnessStore.model_rounds_for_session
 
@@ -132,7 +188,8 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         assert (tmp_path / "workspace" / "source-approved.md").read_text() == (
             "# Evidence\nVerified original source.\n"
         )
-        fixture.plan = []
+        fixture.plan = [("read_file", {"path": "source-approved.md",
+                                      "expected_digest": originals["source-approved.md"]["sha256"]})]
         durations = []
         profiles = None
         if os.environ.get("PER_PULSE_LONG_WORK_PROFILE") == "1":
@@ -156,11 +213,16 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 if profile is not None:
                     profile.disable()
             assert "selected internal work is complete" in result.content
+            assert fixture.outcomes[0]["status"] == "succeeded"
+            assert "Verified original source" in fixture.outcomes[0]["output"]["content"]
             durations.append(time.perf_counter() - started)
             if (index + 1) % 20 == 0:
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
         assert authority_reads
+        print(f"Historical tool batch reparses during requests: {historical_reparses}", flush=True)
+        if not baseline:
+            assert not historical_reparses, "Completed historical batches must not be decoded again to build requests"
         # The real foreground admission path must not load completed turns
         # simply to decide whether the next Work message can run.
         assert len(admission_reads) >= turn_count
@@ -196,6 +258,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         result = _activate(second, resumed["messageId"])
         assert "selected internal work is complete" in result.content
         assert authority_reads
+        print(f"Historical tool batch reparses through reopen: {historical_reparses}", flush=True)
+        if not baseline:
+            assert not historical_reparses, "Cold validation must not be followed by redundant historical decoding"
         print(f"Reopened original Work: {time.perf_counter() - started:.3f}s; "
               f"authority batches={[len(batch) for _, batch, _ in authority_reads]}", flush=True)
         fixture.plan = [
@@ -212,6 +277,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                       "input_file_work_id": source_id,
                       "input_file_artifact_id": originals["source-approved.md"]["id"]}),
         ]
+        fixture.scan_file_history = True
         created = second.create_page(
             "Follow-on delivered Work",
             "Find which of the earlier Work's two finished files is approved. "
@@ -227,12 +293,19 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             clock.setattr(session_store, "utc_now", lambda: same_millisecond)
             _activate(second, created["initialMessageId"])
         assert [result["status"] for result in fixture.outcomes] == [
-            "succeeded", "succeeded", "succeeded", "succeeded", "succeeded",
-        ], fixture.outcomes
-        inspection = fixture.outcomes[0]["output"]
-        assert inspection["file_receipts_are_historical"] is True
-        assert inspection["file_history_complete"] is True
-        files = inspection["completed_files"]
+            "succeeded",
+        ] * (fixture.inspect_pages + 4), fixture.outcomes
+        assert not fixture.scan_file_history
+        inspections = [result["output"] for result in fixture.outcomes[:fixture.inspect_pages]]
+        assert all(page["file_receipts_are_historical"] is True for page in inspections)
+        assert all(page["file_history_complete"] is False for page in inspections[:-1])
+        assert inspections[-1]["file_history_complete"] is True
+        if turn_count >= 128:
+            assert fixture.inspect_pages > 1
+            assert not inspections[0]["completed_files"]
+        files = [entry for page in inspections for entry in page["completed_files"]]
+        assert len(files) == len(originals)
+        print(f"Native file history pages before delivery: {fixture.inspect_pages}", flush=True)
         assert {entry["path"] for entry in files} == set(originals)
         assert all(entry["source_work_id"] == source_id for entry in files)
         assert all(entry["source_turn_id"] == source_turn for entry in files)
@@ -242,9 +315,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         assert {entry["path"]: entry["sha256"] for entry in files} == {
             path: artifact["sha256"] for path, artifact in originals.items()
         }
-        older = fixture.outcomes[1]["output"]["completed_files"]
+        older = fixture.outcomes[fixture.inspect_pages]["output"]["completed_files"]
         assert [entry["path"] for entry in older] == ["source-draft.md"]
-        assert "Verified original source" in fixture.outcomes[2]["output"]["content"]
+        assert "Verified original source" in fixture.outcomes[fixture.inspect_pages + 1]["output"]["content"]
         assert (tmp_path / "workspace" / "delivered-evidence.md").read_text() == (
             "# Delivered\nVerified original source, not the draft.\n"
         )
