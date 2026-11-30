@@ -82,7 +82,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     monkeypatch.setattr(session_store.HarnessStore, "unsettled_turns_for_session", record_unsettled)
     pending_turns = None
     request_turn = None
-    historical_reparses = []
+    historical_reparses = 0
+    # Only the comparative baseline run permits the old redundant parsing.
+    baseline = os.environ.get("PER_PULSE_LONG_WORK_BASELINE") == "1"
     original_request = TurnRunner._request
     original_parse = TurnRunner._parse_assistant_message
 
@@ -95,9 +97,10 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             request_turn = None
 
     def record_parse(self, scope, content, *, tool_call_count):
+        nonlocal historical_reparses
         if (request_turn is not None and scope.turn_id != request_turn
                 and pending_turns is None and tool_call_count):
-            historical_reparses.append(scope.turn_id)
+            historical_reparses += 1
         return original_parse(self, scope, content, tool_call_count=tool_call_count)
 
     monkeypatch.setattr(TurnRunner, "_request", record_request)
@@ -185,7 +188,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
         assert authority_reads
-        assert not historical_reparses, "Completed historical batches must not be decoded again to build requests"
+        print(f"Historical tool batch reparses during requests: {historical_reparses}", flush=True)
+        if not baseline:
+            assert not historical_reparses, "Completed historical batches must not be decoded again to build requests"
         # The real foreground admission path must not load completed turns
         # simply to decide whether the next Work message can run.
         assert len(admission_reads) >= turn_count
@@ -221,7 +226,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         result = _activate(second, resumed["messageId"])
         assert "selected internal work is complete" in result.content
         assert authority_reads
-        assert not historical_reparses, "Cold validation must not be followed by redundant historical decoding"
+        print(f"Historical tool batch reparses through reopen: {historical_reparses}", flush=True)
+        if not baseline:
+            assert not historical_reparses, "Cold validation must not be followed by redundant historical decoding"
         print(f"Reopened original Work: {time.perf_counter() - started:.3f}s; "
               f"authority batches={[len(batch) for _, batch, _ in authority_reads]}", flush=True)
         fixture.plan = [
