@@ -154,3 +154,54 @@ def test_cancel_while_encoding_never_sends(monkeypatch, cancel_mode):
         assert sent == [], "Cancellation before dispatch must not contact the provider"
     finally:
         adapter.close()
+
+
+def test_short_tool_result_projection_reuses_exact_text_without_sharing_wire_objects(monkeypatch):
+    from dataclasses import replace
+    from pulse_harness.adapters import chat_http
+    from pulse_harness.core.errors import ProviderProtocolError
+
+    adapter = _adapter(monkeypatch, 8192, [])
+    record = {"role": "tool", "item_id": "same-durable-item",
+              "content": json.dumps({"tool_call_id": "read-original", "status": "succeeded",
+                                     "output": {"content": "原始来源"}, "error_code": None,
+                                     "action_request_id": "internal-only"}, ensure_ascii=False)}
+    request = replace(_request("Read the source."), messages=(record,))
+    calls = []
+    decode = chat_http._decode
+
+    def observed(value):
+        calls.append(value)
+        return decode(value)
+
+    monkeypatch.setattr(chat_http, "_decode", observed)
+    try:
+        first = adapter.request_body(request)["messages"][0]
+        expected = dict(first)
+        assert json.loads(first["content"]) == {
+            "status": "succeeded", "output": {"content": "原始来源"}, "error_code": None,
+        }
+        first["tool_call_id"] = "caller-mutated"
+        first["content"] = "caller-mutated"
+        assert adapter.request_body(request)["messages"][0] == expected
+        assert calls == [record["content"]]
+
+        # A projection may replace content without replacing its durable ID.
+        record["content"] = record["content"].replace("原始来源", "更新来源")
+        changed = adapter.request_body(request)["messages"][0]
+        assert json.loads(changed["content"])["output"]["content"] == "更新来源"
+        assert len(calls) == 2
+
+        record["content"] = '{"tool_call_id":"a","tool_call_id":"b"}'
+        with pytest.raises(ProviderProtocolError, match="invalid kernel tool-result"):
+            adapter.request_body(request)
+
+        # A large observation is never retained by the short-result cache.
+        record["content"] = json.dumps({"tool_call_id": "large", "output": "x" * 5000})
+        adapter.request_body(request)
+        adapter.request_body(request)
+        assert calls[-2:] == [record["content"], record["content"]]
+        assert adapter._short_tool_result_wire.cache_info().currsize == 2
+    finally:
+        adapter.close()
+    assert adapter._short_tool_result_wire.cache_info().currsize == 0

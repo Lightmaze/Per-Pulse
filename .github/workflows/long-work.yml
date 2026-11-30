@@ -8,6 +8,7 @@ on:
       - 'fix/long-work-*'
     paths:
       - 'src/pulse_harness/core/**'
+      - 'src/pulse_harness/adapters/chat_http.py'
       - 'tests/per_pulse/test_work_file_source_discovery.py'
       - 'tests/per_pulse/test_active_pulse_sourced_delivery.py'
       - '.github/workflows/long-work.yml'
