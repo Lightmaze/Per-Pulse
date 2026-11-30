@@ -4,7 +4,8 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -313,6 +314,29 @@ try {
     item => item.id === retained.id).length, 1, 'continuation does not save a duplicate experience');
   assert.equal((await get('/__web/status')).webRequests, 0, 'restart continuation does not refetch webpage');
   checks.push('saved web experiences can start a new native Work after restart without resaving or refetching');
+  // Verify the post-restart Work produces a new file using the exact retained
+  // passage and a real later read, then returns it via the native report path.
+  const comparisonPath = 'retained-field-comparison.txt';
+  const comparison = await wait(() => get('/api/pages/home'), value => value.messages.some(
+    m => m.sourcePageId === resumedId && m.reportedArtifact?.path === comparisonPath),
+    'post-restart comparison file reported to Home');
+  const comparisonReport = comparison.messages.find(
+    m => m.sourcePageId === resumedId && m.reportedArtifact?.path === comparisonPath);
+  const expectedComparison = 'Saved observation (' + retained.id + '):\n' + searchedPassage
+    + '\n\nLater field note:\nA later field note.\n';
+  await page.goto(base + '/');
+  const comparisonArticle = page.locator('#message-' + comparisonReport.id);
+  await comparisonArticle.getByRole('button', { name: 'Open verified file' }).click();
+  const comparisonDownloadEvent = page.waitForEvent('download');
+  await comparisonArticle.getByRole('button', { name: 'Download file', exact: true }).click();
+  const comparisonDownload = await comparisonDownloadEvent;
+  assert.equal(comparisonDownload.suggestedFilename(), comparisonPath);
+  const comparisonBytes = await readFile(await comparisonDownload.path());
+  assert.equal(comparisonBytes.toString('utf8'), expectedComparison);
+  assert.equal(createHash('sha256').update(comparisonBytes).digest('hex'),
+    comparisonReport.reportedArtifact.sha256);
+  assert.equal((await get('/__web/status')).webRequests, 0);
+  checks.push('a restarted Work reads a later note, writes a comparison from the retained passage, and returns verified bytes to Home without refetch');
   await page.goto(base + '/page/' + work);
   await page.getByRole('heading', { name: 'Reading expedition', exact: true }).waitFor();
   await composer.fill('Read an unsupported webpage.');

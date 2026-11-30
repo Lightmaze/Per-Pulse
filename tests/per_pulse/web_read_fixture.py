@@ -88,6 +88,25 @@ class WebFixture:
             if (task.startswith("Use the retained field observation for a new task")
                     or ("WEB_EXPERIENCE_JSON" in task
                         and "My request for this Work:\nUse the retained field observation for a new task" in task)):
+                if "compare a third field note." in task:
+                    saved = json.loads(task.split("WEB_EXPERIENCE_JSON\n", 1)[1].split(
+                        "\n\nMy request for this Work:\n", 1)[0])
+                    assert saved["excerpt"] and saved["id"]
+                    path = "retained-field-comparison.txt"
+                    assert all(row["status"] == "succeeded" for row in results)
+                    if not results:
+                        return response(tool="read_file", arguments={"path": "source-history-notes.txt"})
+                    if len(results) == 1:
+                        comparison = ("Saved observation (" + saved["id"] + "):\n" +
+                                      saved["excerpt"] + "\n\nLater field note:\n" +
+                                      results[0]["output"]["content"])
+                        return response(tool="mutate_file", arguments={"path": path,
+                            "expected_digest": None, "content": comparison})
+                    if len(results) == 2:
+                        return response(tool="work", arguments={"op": "report", "kind": "result",
+                            "note": "Compared the retained observation with the later field note.",
+                            "artifact_path": path})
+                    assert len(results) == 3
                 return response("The follow-up Work completed a separate field-note comparison.")
             if task.startswith("Independent conversation"):
                 return response("This independent Work has no web observation.")
