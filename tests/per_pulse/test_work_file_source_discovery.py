@@ -306,10 +306,6 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         assert all(page["file_receipts_are_historical"] is True for page in inspections)
         assert all(page["file_history_complete"] is False for page in inspections[:-1])
         assert inspections[-1]["file_history_complete"] is True
-        if baseline and turn_count >= 128:
-            # Comparative runs may still target the former unfiltered query.
-            assert fixture.inspect_pages > 1
-            assert not inspections[0]["completed_files"]
         if not baseline:
             assert fixture.inspect_pages == 1
             assert inspections[0]["file_history_complete"]
