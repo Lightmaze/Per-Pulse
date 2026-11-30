@@ -115,9 +115,26 @@ try {
       assert.ok(created.ok, 'create native pending Work ' + i);
       const body = await created.json();
       const id = body.page.id;
-      await wait(async () => (await data('/api/pages/' + id)).page.status === 'needs_attention',
-        'native decision pending in ' + title);
-      const execution = (await data('/api/pages/' + id)).execution;
+      // Attention includes actions whose durable approval is still being
+      // admitted. Wait for the original actionable decision, not just the
+      // summary badge, and retain the exact observation used for the check.
+      let execution;
+      try {
+        await wait(async () => {
+          const view = await data('/api/pages/' + id);
+          execution = view.execution;
+          return view.page.status === 'needs_attention'
+            && execution.pendingActions.length === 1
+            && execution.pendingActions[0].canResolve;
+        }, 'native decision becomes actionable in ' + title);
+      } catch (error) {
+        throw new Error(`${error.message}\nLast approval observation: ${JSON.stringify({
+          status: execution?.status, turnId: execution?.turnId,
+          recoveryRequired: execution?.recoveryRequired,
+          actions: execution?.pendingActions.map(({ actionId, canResolve, blockedReason }) =>
+            ({ actionId, canResolve, blockedReason })),
+        })}`, { cause: error });
+      }
       assert.equal(execution.pendingActions.length, 1);
       assert.ok(execution.pendingActions[0].canResolve);
       pending.push({ id, title, turnId: execution.turnId, actionId: execution.pendingActions[0].actionId });
