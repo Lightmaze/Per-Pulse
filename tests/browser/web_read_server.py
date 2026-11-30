@@ -26,6 +26,11 @@ if __name__ == "__main__":
         for name in ("per_pulse", "pulse_harness", "pulse_system"):
             origin = Path(__import__(name).__file__).resolve()
             assert origin.is_relative_to(Path(sys.prefix).resolve()) and "site-packages" in origin.parts, origin
+    workspace = Path(args.data_dir) / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    notes = workspace / "source-history-notes.txt"
+    if not notes.exists():
+        notes.write_text("A later field note.\n", encoding="utf-8")
     fixture = WebFixture(pytest.MonkeyPatch())
     fixture.body += "<p>" + "Further original field observations. " * 1000 + "</p>"
     app = create_app(args.data_dir, model_factory=fixture.factory, posture=True,

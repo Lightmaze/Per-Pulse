@@ -98,13 +98,14 @@ class PageExecution:
         return tuple(self.runtime.harness.scope_for(subject, scope.context_id) for subject in lineage)
 
     def _historical_actions(self, scopes: tuple[HarnessScope, ...], *,
-                            status: ActionStatus, limit: int) -> list[ActionRecord]:
+                            status: ActionStatus, limit: int,
+                            tool_name: str | None = None) -> list[ActionRecord]:
         """Newest generation first, with one bounded scan across all scopes."""
         actions = []
         for scope in scopes:
             try:
                 rows = self._kernel.store.actions_for_session(
-                    scope, status=status, limit=limit - len(actions),
+                    scope, status=status, limit=limit - len(actions), tool_name=tool_name,
                 )
             except ScopeConflict as error:
                 if str(error).startswith("unknown session:"):
@@ -260,12 +261,14 @@ class PageExecution:
                 break
         return list(reversed(steps))
 
-    def command_outputs(self, page_id: str, scopes=None, *, actions=None) -> dict:
+    def command_outputs(self, page_id: str, scopes=None) -> dict:
         """Recent command receipts; polling does not open retained output files."""
-        if actions is None:
-            scope = self._scope(page_id)
-            scopes = self._history_scopes(scope) if scopes is None else scopes
-            actions = self._historical_actions(scopes, status=ActionStatus.SUCCEEDED, limit=129)
+        scopes = self._history_scopes(self._scope(page_id)) if scopes is None else scopes
+        # Apply the native tool filter before the history bound. Unrelated file
+        # reads must not displace saved command results from the page.
+        actions = self._historical_actions(
+            scopes, status=ActionStatus.SUCCEEDED, limit=129, tool_name="run_command",
+        )
         items = []
         for action in actions[:128]:
             streams = command_output.capture(action)
@@ -288,12 +291,12 @@ class PageExecution:
                 break
         return {'items': items, 'truncated': len(actions) > 128 or len(items) == 8}
 
-    def web_sources(self, page_id: str, scopes=None, *, actions=None) -> dict:
+    def web_sources(self, page_id: str, scopes=None) -> dict:
         """Recent verified observations in this page; never fetch while polling."""
-        if actions is None:
-            scope = self._scope(page_id)
-            scopes = self._history_scopes(scope) if scopes is None else scopes
-            actions = self._historical_actions(scopes, status=ActionStatus.SUCCEEDED, limit=129)
+        scopes = self._history_scopes(self._scope(page_id)) if scopes is None else scopes
+        actions = self._historical_actions(
+            scopes, status=ActionStatus.SUCCEEDED, limit=129, tool_name=web_read.NAME,
+        )
         sources = [source for action in actions[:128] if action.result_delivered
                    if (source := web_read.source_from_action(action)) is not None]
         return {"items": sources[:8], "truncated": len(actions) > 128 or len(sources) > 8}
@@ -369,9 +372,8 @@ class PageExecution:
         try:
             scopes = self._history_scopes(scope)
             history = self._uncertainty(scope, scopes)
-            succeeded = self._historical_actions(scopes, status=ActionStatus.SUCCEEDED, limit=129)
-            outputs = self.command_outputs(page_id, scopes, actions=succeeded)
-            web_sources = self.web_sources(page_id, scopes, actions=succeeded)
+            outputs = self.command_outputs(page_id, scopes)
+            web_sources = self.web_sources(page_id, scopes)
             try:
                 session = kernel.store.get_session(scope)
             except ScopeConflict as error:
