@@ -68,7 +68,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     Set PER_PULSE_LONG_WORK_TURNS=200 for the manual long-history timing run.
     Timings include the actual native turn, not just the authority query.
     """
-    turn_count = int(os.environ.get("PER_PULSE_LONG_WORK_TURNS", "12"))
+    turn_count = int(os.environ.get("PER_PULSE_LONG_WORK_TURNS", "132"))
     assert turn_count >= 2
     class PagedWorkFixture(WorkFixture):
         scan_file_history = False
@@ -81,8 +81,8 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 results = [json.loads(item["content"]) for item in messages[current + 1:]
                            if item["role"] == "tool"]
                 if len(results) == self.inspect_pages:
-                    # Follow the actual native cursor, including empty pages
-                    # produced by a long history of non-file-writing actions.
+                    # Follow native cursors, including empty pages from older
+                    # versions and bounded scans of non-artifact mutations.
                     assert results[-1]["status"] == "succeeded"
                     page = results[-1]["output"]
                     if page["file_history_complete"]:
@@ -219,6 +219,12 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             if (index + 1) % 20 == 0:
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
+        # A cursor issued by an older version could point to a successful read.
+        # Keep its real identity to check compatibility after reopening.
+        recent_read, = first.runtime.kernel_service.store.actions_for_session(
+            first.execution._scope(source_id).session_scope(), tool_name="read_file", limit=1,
+        )
+        legacy_cursor = recent_read.action_request_id
         assert authority_reads
         print(f"Historical tool batch reparses during requests: {historical_reparses}", flush=True)
         if not baseline:
@@ -300,9 +306,13 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         assert all(page["file_receipts_are_historical"] is True for page in inspections)
         assert all(page["file_history_complete"] is False for page in inspections[:-1])
         assert inspections[-1]["file_history_complete"] is True
-        if turn_count >= 128:
+        if baseline and turn_count >= 128:
+            # Comparative runs may still target the former unfiltered query.
             assert fixture.inspect_pages > 1
             assert not inspections[0]["completed_files"]
+        if not baseline:
+            assert fixture.inspect_pages == 1
+            assert inspections[0]["file_history_complete"]
         files = [entry for page in inspections for entry in page["completed_files"]]
         assert len(files) == len(originals)
         print(f"Native file history pages before delivery: {fixture.inspect_pages}", flush=True)
@@ -342,6 +352,26 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             "undone": False,
         }
         assert "Verified input read from earlier Work" in home["content"]
+        if not baseline:
+            # A legacy non-writing cursor remains valid in its own Work, but
+            # a cursor from this different Work cannot select the source's files.
+            fixture.plan = [
+                ("work", {"op": "inspect", "work_id": source_id, "include_files": True,
+                          "file_before_action_id": legacy_cursor}),
+                ("work", {"op": "inspect", "work_id": source_id, "include_files": True,
+                          "file_before_action_id": target_artifact["id"]}),
+            ]
+            sent = second.send(target_id, "Reopen the old source list from its saved cursor.")
+            _activate(second, sent["messageId"])
+            assert len(fixture.outcomes) == 2
+            assert fixture.outcomes[0]["status"] == "succeeded"
+            legacy = fixture.outcomes[0]["output"]
+            assert legacy["file_history_complete"] is True
+            assert legacy["next_file_before_action_id"] is None
+            assert {entry["artifact_id"] for entry in legacy["completed_files"]} == {
+                artifact["id"] for artifact in originals.values()
+            }
+            assert fixture.outcomes[1]["status"] != "succeeded"
         _check_nested_work_view(second, monkeypatch, source_id, source_message_id, target_id)
     finally:
         second.runtime.close()

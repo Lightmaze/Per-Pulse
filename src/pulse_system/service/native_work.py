@@ -541,7 +541,9 @@ class NativeWork:
         """Page original Kernel file receipts from one owned Work.
 
         The cursor is an action's original identity in the same Work, not
-        permission to read its bytes. Read current content with read_file.
+        permission to read its bytes. Older cursors may name non-writing
+        actions; only file mutations consume the scan budget. Read current
+        content with read_file.
         """
         r = self.runtime
         try:
@@ -578,7 +580,7 @@ class NativeWork:
                 try:
                     actions = store.actions_for_session(
                         session, status=ActionStatus.SUCCEEDED,
-                        limit=size, before=current_before)
+                        tool_name='mutate_file', limit=size, before=current_before)
                 except ScopeConflict as error:
                     if str(error).startswith('unknown session:'):
                         break
@@ -588,8 +590,6 @@ class NativeWork:
                 for action in reversed(actions):
                     scanned += 1
                     last_action_id = action.action_request_id
-                    if action.tool_name != 'mutate_file':
-                        continue
                     try:
                         source = self._artifact_source(action)
                     except ScopeConflict:
