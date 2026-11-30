@@ -81,6 +81,27 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
 
     monkeypatch.setattr(session_store.HarnessStore, "unsettled_turns_for_session", record_unsettled)
     pending_turns = None
+    request_turn = None
+    historical_reparses = []
+    original_request = TurnRunner._request
+    original_parse = TurnRunner._parse_assistant_message
+
+    def record_request(self, scope, *args, **kwargs):
+        nonlocal request_turn
+        request_turn = scope.turn_id
+        try:
+            return original_request(self, scope, *args, **kwargs)
+        finally:
+            request_turn = None
+
+    def record_parse(self, scope, content, *, tool_call_count):
+        if (request_turn is not None and scope.turn_id != request_turn
+                and pending_turns is None and tool_call_count):
+            historical_reparses.append(scope.turn_id)
+        return original_parse(self, scope, content, tool_call_count=tool_call_count)
+
+    monkeypatch.setattr(TurnRunner, "_request", record_request)
+    monkeypatch.setattr(TurnRunner, "_parse_assistant_message", record_parse)
     original_validate = TurnRunner._validate_assistant_messages
     original_read = session_store.HarnessStore.model_rounds_for_session
 
@@ -132,7 +153,8 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         assert (tmp_path / "workspace" / "source-approved.md").read_text() == (
             "# Evidence\nVerified original source.\n"
         )
-        fixture.plan = []
+        fixture.plan = [("read_file", {"path": "source-approved.md",
+                                      "expected_digest": originals["source-approved.md"]["sha256"]})]
         durations = []
         profiles = None
         if os.environ.get("PER_PULSE_LONG_WORK_PROFILE") == "1":
@@ -156,11 +178,14 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 if profile is not None:
                     profile.disable()
             assert "selected internal work is complete" in result.content
+            assert fixture.outcomes[0]["status"] == "succeeded"
+            assert "Verified original source" in fixture.outcomes[0]["output"]["content"]
             durations.append(time.perf_counter() - started)
             if (index + 1) % 20 == 0:
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
         assert authority_reads
+        assert not historical_reparses, "Completed historical batches must not be decoded again to build requests"
         # The real foreground admission path must not load completed turns
         # simply to decide whether the next Work message can run.
         assert len(admission_reads) >= turn_count
@@ -196,6 +221,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         result = _activate(second, resumed["messageId"])
         assert "selected internal work is complete" in result.content
         assert authority_reads
+        assert not historical_reparses, "Cold validation must not be followed by redundant historical decoding"
         print(f"Reopened original Work: {time.perf_counter() - started:.3f}s; "
               f"authority batches={[len(batch) for _, batch, _ in authority_reads]}", flush=True)
         fixture.plan = [
