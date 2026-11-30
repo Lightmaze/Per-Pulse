@@ -74,6 +74,12 @@ class WebFixture:
             current = messages[boundary:]
             results = [json.loads(row["content"]) for row in current if row["role"] == "tool"]
             task = current[0]["content"]
+            if task.startswith("READ_HISTORY_BATCH:"):
+                assert all(row["status"] == "succeeded" for row in results)
+                if len(results) < 22:
+                    return response(tool="read_file", arguments={"path": "source-history-notes.txt"},
+                                    tool_id=f"fixture-history-{task}-{len(results)}")
+                return response("Read 22 retained notes. " + task)
             if task.startswith("Read an unsupported webpage"):
                 if not results:
                     return response(tool="read_web", arguments={"url": "http://reading.example/plain"})

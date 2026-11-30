@@ -208,6 +208,26 @@ try {
   assert.equal((await json('/__command/evidence')).commands, 3);
   check('a synthetic storage failure keeps the actual command exit visible without presenting saved output or inviting a rerun');
 
+  // The command list must survive more than 128 unrelated native actions.
+  for (let batch = 0; batch < 6; batch++) {
+    const task = 'READ_HISTORY_BATCH:' + batch;
+    await composer.fill(task);
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await page.getByText('Read 22 retained notes. ' + task, { exact: true }).waitFor({ timeout: 60000 });
+    await wait(async () => {
+      const value = await json(`/api/pages/${pageId}`);
+      return value.page.status === 'idle' && value.messages.at(-1).content === 'Read 22 retained notes. ' + task;
+    }, 'later read batch settled');
+  }
+  const longView = await json(`/api/pages/${pageId}`);
+  assert.equal(longView.execution.commandOutputs.items.length, 3);
+  assert.ok(longView.execution.commandOutputs.items.some(item => item.actionId === output.actionId));
+  assert.equal(longView.execution.commandOutputs.truncated, false);
+  await open('explicit-pipe-fixture long');
+  assert.match(await reader.locator('pre').textContent(), /^ordinary progress/);
+  assert.equal((await json('/__command/evidence')).commands, 3);
+  check('132 later native file reads leave original commands discoverable and readable without re-execution');
+
   const beforeRestart = await json('/__command/evidence');
   await composer.fill('Draft survives offline reopening.');
   await stop(server); server = start(true);

@@ -35,6 +35,11 @@ if __name__ == '__main__':
     parser.add_argument('--offline', action='store_true')
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
+    workspace = args.data_dir / 'workspace'
+    workspace.mkdir(exist_ok=True)
+    notes = workspace / 'source-history-notes.txt'
+    if not notes.exists():
+        notes.write_text('A later investigation note.\n', encoding='utf-8')
     counts_path = args.data_dir / 'explicit-command-fixture-counts.json'
     counts = json.loads(counts_path.read_text()) if counts_path.exists() else {'commands': 0, 'requests': 0}
     lock = threading.Lock()
@@ -59,6 +64,13 @@ if __name__ == '__main__':
         messages = json.loads(request.content)['messages']
         current = max(index for index, message in enumerate(messages) if message['role'] == 'user')
         task = messages[current]['content']
+        if task.startswith('READ_HISTORY_BATCH:'):
+            results = [json.loads(message['content']) for message in messages[current + 1:] if message['role'] == 'tool']
+            assert all(result['status'] == 'succeeded' for result in results)
+            if len(results) < 22:
+                return MaterialFixture.response(tool='read_file', arguments={'path': 'source-history-notes.txt'},
+                                                sequence=len(results))
+            return MaterialFixture.response('Read 22 retained notes. ' + task)
         if not any(name in task for name in ['RUN_OUTPUT_FIXTURE', 'RUN_CAPPED_FIXTURE', 'RUN_SAVE_FAILURE_FIXTURE']):
             return MaterialFixture.response('A later ordinary turn. [Explicit synthetic fixture]')
         results = [json.loads(message['content']) for message in messages[current + 1:] if message['role'] == 'tool']

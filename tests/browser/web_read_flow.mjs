@@ -89,6 +89,20 @@ try {
   const report = home.messages.find(m => m.sourcePageId === work);
   await page.locator('#message-' + report.id).locator('.source-line a.session-link').click();
   await page.getByRole('heading', { name: 'Reading expedition', exact: true }).waitFor();
+  // More than the old 128-action global scan, through ordinary foreground turns.
+  for (let batch = 0; batch < 6; batch++) {
+    const task = 'READ_HISTORY_BATCH:' + batch;
+    await page.getByRole('textbox', { name: /^Message / }).fill(task);
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await page.getByText('Read 22 retained notes. ' + task, { exact: true }).waitFor({ timeout: 60000 });
+    await wait(() => get('/api/pages/' + work), value => value.page.status === 'idle'
+      && value.messages.at(-1).content === 'Read 22 retained notes. ' + task, 'later read batch settled');
+  }
+  const longView = await get('/api/pages/' + work);
+  assert.deepEqual(longView.execution.webSources.items, [source]);
+  assert.equal(longView.execution.webSources.truncated, false);
+  assert.equal((await get('/__web/status')).webRequests, 1);
+  checks.push('132 later native file reads leave the original web observation discoverable without refetch');
   await page.locator('.web-sources summary').click();
   await page.getByText("Only part of this page's text was read.", { exact: true }).waitFor();
   const link = page.locator('.web-sources a');
