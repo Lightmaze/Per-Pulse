@@ -17,6 +17,7 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -47,6 +48,18 @@ def _decode(value: str) -> Any:
             out[key] = val
         return out
     return json.loads(value, parse_constant=reject, object_pairs_hook=unique)
+
+
+def _tool_result_wire(content: str) -> tuple[str, str]:
+    """Translate validated text to immutable wire fields, without retaining authority."""
+    try:
+        result = _decode(content)
+        identity = result["tool_call_id"]
+        if not isinstance(identity, str):
+            raise ValueError("invalid tool identity")
+        return identity, _json({key: result.get(key) for key in ("status", "output", "error_code")})
+    except (ValueError, KeyError, TypeError):
+        raise ProviderProtocolError("invalid kernel tool-result transcript") from None
 
 
 def _usage_count(value: Any, field: str) -> int:
@@ -429,6 +442,10 @@ class ChatHTTPModelAdapter:
         # carried an image; later requests leave images out and say why.
         self.images_refused: int | None = None
         self.config = config
+        # Each Kernel session owns its adapter. Cache only pure translations of
+        # short tool results, keyed by exact text (not cursor or mutable record).
+        # Large observations remain uncached; no pixels or authority are cached.
+        self._short_tool_result_wire = lru_cache(maxsize=256)(_tool_result_wire)
         self._schemas = _decode(_json(dict(WORKSPACE_SCHEMAS if tool_schemas is None else tool_schemas)))
         self._client = httpx.Client(timeout=config.timeout_seconds, follow_redirects=False,
                                     trust_env=False, transport=transport)
@@ -498,6 +515,8 @@ class ChatHTTPModelAdapter:
         messages: list[dict[str, Any]] = []
         transcript_messages: list[dict[str, Any]] = []
         reasoning = ""
+        profile = self.config.resolved_profile
+        reasoning_field = self.config.reasoning_wire_field
         for record in request.messages:
             role, content = record.get("role"), record.get("content")
             if not isinstance(content, str):
@@ -529,34 +548,29 @@ class ChatHTTPModelAdapter:
                             raise ProviderProtocolError("invalid assistant tool transcript")
                         message["tool_calls"].append({"id": call["tool_call_id"], "type": "function",
                             "function": {"name": call["name"], "arguments": _json(call["arguments"])}})
-                        if self.config.resolved_profile == "gemini":
+                        if profile == "gemini":
                             metadata = _google_tool_metadata(call.get("provider_metadata"))
                             if metadata:
                                 message["tool_calls"][-1]["extra_content"] = metadata
-                        if self.config.resolved_profile == "openrouter":
+                        if profile == "openrouter":
                             metadata = call.get("provider_metadata", {}).get("openrouter", {})
                             if "reasoning_details" in metadata:
                                 if not isinstance(metadata["reasoning_details"], list):
                                     raise ProviderProtocolError("retained reasoning_details must be an array")
                                 message["reasoning_details"] = metadata["reasoning_details"]
-                if self.config.reasoning_wire_field and (reasoning or message.get("tool_calls")):
-                    message[self.config.reasoning_wire_field] = reasoning
+                if reasoning_field and (reasoning or message.get("tool_calls")):
+                    message[reasoning_field] = reasoning
                 reasoning = ""
             elif role == "tool":
-                try:
-                    result = _decode(content)
-                    message = {"role": "tool", "tool_call_id": result["tool_call_id"],
-                               "content": _json({key: result.get(key) for key in ("status", "output", "error_code")})}
-                    if not isinstance(message["tool_call_id"], str):
-                        raise ValueError("invalid tool identity")
-                except (ValueError, KeyError, TypeError):
-                    raise ProviderProtocolError("invalid kernel tool-result transcript") from None
+                translate = self._short_tool_result_wire if len(content) <= 4096 else _tool_result_wire
+                identity, wire_content = translate(content)
+                message = {"role": "tool", "tool_call_id": identity, "content": wire_content}
             elif role not in {"system", "user"}:
                 raise ProviderProtocolError("unsupported transcript role")
             messages.append(message)
             if not str(record.get("item_id", "")).startswith("auxiliary-context:"):
                 transcript_messages.append(message)
-        token_field = "max_completion_tokens" if self.config.resolved_profile == "openai" else "max_tokens"
+        token_field = "max_completion_tokens" if profile == "openai" else "max_tokens"
         body: dict[str, Any] = {"model": self.config.model, "messages": messages,
             "stream": True, token_field: self.config.max_output_tokens,
             "stream_options": {"include_usage": True}}
@@ -632,6 +646,7 @@ class ChatHTTPModelAdapter:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._short_tool_result_wire.cache_clear()
             streams = tuple(self._streams)
         for stream in streams:
             stream.close()

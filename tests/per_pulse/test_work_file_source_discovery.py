@@ -240,7 +240,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 print(f"Profile: {label} {sample} complete follow-ups "
                       "(caller thread; cumulative entries can overlap)", flush=True)
                 stats.sort_stats("cumulative").print_stats(30)
-                stats.print_stats(r"session_store\.py|turn_runner\.py|context_window\.py", 40)
+                stats.print_stats(r"session_store\.py|turn_runner\.py|context_window\.py|chat_http\.py", 60)
                 stats.sort_stats("tottime").print_stats(30)
         print(f"Native Work follow-ups: {turn_count}; "
               f"first {sample} median={statistics.median(durations[:sample]):.3f}s; "
