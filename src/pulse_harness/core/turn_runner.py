@@ -1923,6 +1923,7 @@ class TurnRunner:
         messages_list: list[dict[str, Any]] = []
         history = self._session_messages(scope)
         delivered = {message.item_id for message in history if message.role == "tool"}
+        historical_tail: list[dict[str, Any]] = []
         for message in history:
             content = message.content
             if message.item_id.startswith(TURN_ADVICE_PREFIX):
@@ -1958,6 +1959,12 @@ class TurnRunner:
                 # Host-only projection of existing durable terminal authority.
                 # Adapters and context fitting must never infer calls from text.
                 record["tool_call_count"] = counts[message.item_id]
+            # A partially completed batch already has a durable prefix of
+            # tool results in execution order. Append recovered suffix results
+            # after that prefix, before the next non-tool message.
+            if message.role != "tool":
+                messages_list.extend(historical_tail)
+                historical_tail.clear()
             messages_list.append(record)
             if (message.role == "assistant" and record["tool_call_count"]
                     and message.scope.turn_id != scope.turn_id):
@@ -1990,7 +1997,7 @@ class TurnRunner:
                                 output = {**output, "note": "The previous effect is unconfirmed. Inspect current state before making a new decision; do not replay the old action."}
                         else:
                             continue
-                        messages_list.append({
+                        historical_tail.append({
                             "role": "tool",
                             "item_id": f"historical-outcome:{persisted.action_request_id}",
                             "content": json.dumps({
@@ -1999,6 +2006,7 @@ class TurnRunner:
                                 "status": status, "output": output, "error_code": error,
                             }, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                         })
+        messages_list.extend(historical_tail)
         messages = tuple(messages_list)
         # A native regime may narrow model input without replacing durable
         # history. Advice, review and the adapter consume this same projection.

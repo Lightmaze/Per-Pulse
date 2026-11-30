@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, stat, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, stat, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -54,6 +54,8 @@ const stop = async (child, signal = 'SIGTERM') => {
 const journal = async () => (await readFile(join(evidence, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
 
 try {
+  await mkdir(join(home, 'workspace'), { recursive: true });
+  await writeFile(join(home, 'workspace/original-observation.txt'), 'Original project observation.\n');
   server = start('effect');
   await wait(async () => (await fetch(base + '/api/health')).ok, 'service ready');
   browser = await chromium.launch({
@@ -68,7 +70,7 @@ try {
   assert.equal(await page.title(), 'Per Pulse');
   await page.getByRole('button', { name: 'Create a page', exact: true }).click();
   await page.getByRole('textbox', { name: 'Page name', exact: true }).fill('Interrupted file');
-  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill('WRITE_BEFORE_CRASH: save the observation in interrupted.txt, then create recovered-report.md from the actual observation and report the completed file to Home.');
+  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill('WRITE_BEFORE_CRASH: read original-observation.txt, save the new observation in interrupted.txt, then create recovered-report.md from the actual observation and report the completed file to Home.');
   await page.getByRole('button', { name: 'Create page', exact: true }).click();
   await page.getByText('Your approval is needed', { exact: true }).waitFor();
   const work = new URL(page.url()).pathname.split('/').pop();
@@ -80,6 +82,7 @@ try {
   const file = join(home, 'workspace/interrupted.txt');
   assert.equal(await readFile(file, 'utf8'), 'Written once before the process died.\n');
   const fileStat = await stat(file);
+  await assert.rejects(stat(join(home, 'workspace/not-started.txt')), { code: 'ENOENT' });
   await stop(server, 'SIGKILL');
   checks.push('an approved native file write precedes physical process death without a receipt');
 
@@ -144,7 +147,8 @@ try {
   assert.equal((await stat(file)).mtimeMs, fileStat.mtimeMs);
   const resultPath = join(home, 'workspace/recovered-report.md');
   const resultBytes = await readFile(resultPath);
-  assert.equal(resultBytes.toString('utf8'), '# Recovered report\n\nWritten once before the process died.\n');
+  assert.equal(resultBytes.toString('utf8'), '# Recovered report\n\nOriginal project observation.\nWritten once before the process died.\n');
+  await assert.rejects(stat(join(home, 'workspace/not-started.txt')), { code: 'ENOENT' });
   const resultStat = await stat(resultPath);
   const view = async id => (await (await fetch(base + '/api/pages/' + id)).json());
   await wait(async () => {
@@ -166,7 +170,7 @@ try {
   await page.locator('#message-' + report.sourceMessageId).getByText('Continued the same Work after review. [Synthetic crash fixture]', { exact: true }).waitFor();
   assert.equal(new URL(page.url()).pathname.split('/').pop(), work);
   assert.deepEqual((await journal()).map(event => event.kind), ['request', 'effect', 'request', 'request', 'request', 'request', 'home_request']);
-  checks.push('original Work reads the uncertain file, finishes a different approved file, reports to Home, downloads it and returns to the exact source without replay');
+  checks.push('original Work retains the completed read, inspects the uncertain write, skips the unstarted write, finishes a different approved file, downloads it from Home and returns to the exact source');
 
   const retainedDraft = 'Keep this draft while the original Work continues across a native generation.';
   await page.locator('.composer textarea').fill(retainedDraft);
@@ -188,6 +192,7 @@ try {
   assert.equal((await stat(resultPath)).mtimeMs, resultStat.mtimeMs);
   assert.deepEqual(await readFile(resultPath), resultBytes);
   assert.equal((await stat(file)).mtimeMs, fileStat.mtimeMs);
+  await assert.rejects(stat(join(home, 'workspace/not-started.txt')), { code: 'ENOENT' });
   if (screenshots) await page.screenshot({ path: join(screenshots, 'crash-unconfirmed-after-succession.png') });
   checks.push('committed native succession retains the same Work uncertainty and draft without a new approval or repeated effect');
 
