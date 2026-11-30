@@ -216,7 +216,10 @@ def _recent_omitted_user_note(
     return current
 
 
-def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple[Mapping[str, Any], ...]:
+def fit_context(
+    messages: Sequence[Mapping[str, Any]], max_tokens: int, *,
+    source_costs: Mapping[str, tuple[str, int]] | None = None,
+) -> tuple[Mapping[str, Any], ...]:
     """Return ``messages`` or a shorter projection whose estimate fits ``max_tokens``.
 
     The opening user message is kept when it fits beside the latest complete
@@ -230,7 +233,18 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     if max_tokens < 1:
         raise ValueError("max_tokens must be positive")
     messages = tuple(messages)
-    total = sum(estimate_tokens(message) for message in messages)
+    # A native transcript cache supplies costs only for original, immutable
+    # content. A projector can change a message while keeping its item ID:
+    # use the cached cost only for the exact original string object.
+    def original_cost(message: Mapping[str, Any]) -> int:
+        item_id = message.get("item_id")
+        saved = source_costs.get(item_id) if source_costs is not None and isinstance(item_id, str) else None
+        if saved is not None and message.get("content") is saved[0]:
+            return saved[1]
+        return estimate_tokens(message)
+
+    costs = [original_cost(message) for message in messages]
+    total = sum(costs)
     if total <= max_tokens:
         return messages
     starts = _boundaries(messages)
@@ -243,17 +257,19 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # Neither the original transcript nor the action is touched or replayed.
     note = {"role": "system", "content": OMITTED_NOTE, "item_id": "context-window:omitted"}
     latest = starts[-1] if starts else 0
-    latest_cost = sum(estimate_tokens(message) for message in messages[latest:])
+    latest_cost = sum(costs[latest:])
     if latest_cost + estimate_tokens(note) > max_tokens:
         projected = list(messages)
         for index in sorted(range(latest, len(projected)),
-                            key=lambda i: estimate_tokens(projected[i]), reverse=True):
+                            key=lambda i: costs[i], reverse=True):
             replacement = _project_saved_tool_result(projected[index])
             if replacement is None and index == latest:
                 replacement = _project_saved_user_input(projected[index], max_tokens)
             if replacement is None:
                 continue
-            latest_cost += estimate_tokens(replacement) - estimate_tokens(projected[index])
+            replacement_cost = estimate_tokens(replacement)
+            latest_cost += replacement_cost - costs[index]
+            costs[index] = replacement_cost
             projected[index] = replacement
             if latest_cost + estimate_tokens(note) <= max_tokens:
                 break
@@ -262,7 +278,7 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
         # In the first tool exchange there is no earlier turn to omit.
         # The projected tool response already points to its source, so do not
         # invent an "earlier messages omitted" system note.
-        if messages != original and sum(map(estimate_tokens, messages)) <= max_tokens:
+        if messages != original and sum(costs) <= max_tokens:
             return messages
         return original
     # Keep earlier completed exchanges available for decisions, not just the
@@ -281,23 +297,24 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
         if remaining <= 0:
             break
         entry = older[index]
-        original_cost = estimate_tokens(entry)
+        entry_cost = costs[index]
         reference = None
         if (entry.get("role") == "tool" and entry.get("message_id")
-                and (original_cost >= historical_result_threshold or original_cost > remaining)):
+                and (entry_cost >= historical_result_threshold or entry_cost > remaining)):
             reference = _project_saved_tool_result(entry)
         candidate = reference if reference is not None else entry
-        cost = estimate_tokens(reference) if reference is not None else original_cost
+        cost = estimate_tokens(reference) if reference is not None else entry_cost
         if cost > remaining:
             break
         older[index] = candidate
+        costs[index] = cost
         remaining -= cost
     messages = tuple(older)
     pinned = (messages[0],) if messages[0].get("role") == "user" else ()
     fixed = sum(estimate_tokens(message) for message in pinned) + estimate_tokens(note)
     suffix = [0] * (len(messages) + 1)
     for index in range(len(messages) - 1, -1, -1):
-        suffix[index] = suffix[index + 1] + estimate_tokens(messages[index])
+        suffix[index] = suffix[index + 1] + costs[index]
     # A saved opening may be larger than the current model window. Keep an
     # addressable, bounded preview of its actual beginning and final request
     # beside the current exchange, rather than losing the page's original

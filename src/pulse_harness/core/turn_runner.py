@@ -127,6 +127,8 @@ class _TranscriptCache:
     validated_upto: int = 0
     # Only validated identities are cached, not mutable arguments or action outcomes.
     assistant_tool_identities: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    # Source strings already belong to this append-only transcript snapshot.
+    source_costs: dict[str, tuple[str, int]] = field(default_factory=dict)
 
 
 def _action_request_id(scope: HarnessScope, call: ToolCall) -> str:
@@ -1817,7 +1819,12 @@ class TurnRunner:
                 cache = _TranscriptCache(version)
                 self._transcripts[session.session_id] = cache
             for row in rows:
-                cache.messages.append(TranscriptStore._message(row))
+                message = TranscriptStore._message(row)
+                cache.messages.append(message)
+                if self.max_context_tokens is not None:
+                    cache.source_costs[message.item_id] = (
+                        message.content, estimate_tokens({"content": message.content}),
+                    )
             if cache.messages:
                 cache.upto = cache.messages[-1].transcript_seq
             return tuple(cache.messages)
@@ -2051,7 +2058,12 @@ class TurnRunner:
                 raise ProviderProtocolError("invalid or oversized auxiliary context")
         reserved = sum(estimate_tokens(message) for message in context_messages)
         if self.max_context_tokens is not None:
-            messages = fit_context(messages, self.max_context_tokens - reserved)
+            with self._transcript_lock:
+                cache = self._transcripts.get(scope.session_id)
+                source_costs = cache.source_costs if cache is not None else None
+            messages = fit_context(
+                messages, self.max_context_tokens - reserved, source_costs=source_costs,
+            )
         messages = (*messages, *context_messages)
         cursor = self.store.get_session(scope.session_scope()).cursor
         return ModelRequest(

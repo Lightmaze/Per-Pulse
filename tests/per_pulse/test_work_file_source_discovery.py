@@ -13,7 +13,7 @@ import statistics
 import time
 
 from per_pulse.service import PageService, PulseSettings
-from pulse_harness.core import session_store
+from pulse_harness.core import context_window, session_store, turn_runner
 from pulse_harness.core.turn_runner import TurnRunner
 from pulse_system.service.native_work import validate
 from test_internal_work_organization import WorkFixture, run_event
@@ -119,6 +119,17 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     baseline = os.environ.get("PER_PULSE_LONG_WORK_BASELINE") == "1"
     original_request = TurnRunner._request
     original_parse = TurnRunner._parse_assistant_message
+    original_fit = turn_runner.fit_context
+    fit_cache_sizes = []
+
+    def record_fit(messages, max_tokens, **kwargs):
+        if not baseline:
+            source_costs = kwargs.get("source_costs")
+            assert source_costs is not None
+            fit_cache_sizes.append(len(source_costs))
+        return original_fit(messages, max_tokens, **kwargs)
+
+    monkeypatch.setattr(turn_runner, "fit_context", record_fit)
 
     def record_request(self, scope, *args, **kwargs):
         nonlocal request_turn
@@ -226,6 +237,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         )
         legacy_cursor = recent_read.action_request_id
         assert authority_reads
+        if not baseline:
+            assert fit_cache_sizes and fit_cache_sizes[-1] > fit_cache_sizes[0]
+            print(f"Source token costs cached before reopen: {fit_cache_sizes[-1]}", flush=True)
         print(f"Historical tool batch reparses during requests: {historical_reparses}", flush=True)
         if not baseline:
             assert not historical_reparses, "Completed historical batches must not be decoded again to build requests"
@@ -259,11 +273,15 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         # A fresh process must be able to validate its durable terminal history.
         fixture.plan = []
         authority_reads.clear()
+        fit_cache_sizes.clear()
         started = time.perf_counter()
         resumed = second.send(source_id, "Continue reviewing the original evidence after reopening.")
         result = _activate(second, resumed["messageId"])
         assert "selected internal work is complete" in result.content
         assert authority_reads
+        if not baseline:
+            assert fit_cache_sizes and fit_cache_sizes[0] >= turn_count
+            print(f"Source token costs rebuilt on reopen: {fit_cache_sizes[0]}", flush=True)
         print(f"Historical tool batch reparses through reopen: {historical_reparses}", flush=True)
         if not baseline:
             assert not historical_reparses, "Cold validation must not be followed by redundant historical decoding"
@@ -754,3 +772,41 @@ def test_long_work_keeps_its_original_input_through_delivery(tmp_path, monkeypat
         assert home["inputArtifact"]["undone"] is False
     finally:
         third.runtime.close()
+
+
+def test_context_costs_match_uncached_projection_with_changed_content(monkeypatch):
+    """Source costs never override a dynamic projector or a saved result preview."""
+    messages = []
+    for index in range(20):
+        for role, content in (
+            ("user", f"Revision {index}: inspect the evidence. 证据"),
+            ("assistant", json.dumps({"text": "", "tool_calls": []})),
+            ("tool", json.dumps({"tool_call_id": f"call-{index}", "status": "succeeded",
+                                "output": {"content": "资料" * 1800}}, ensure_ascii=False)),
+            ("assistant", "Review complete."),
+        ):
+            item = f"source-{len(messages)}"
+            messages.append({"role": role, "content": content, "item_id": item,
+                             "message_id": item, "transcript_seq": len(messages) + 1,
+                             "tool_call_count": int(role == "assistant" and content.startswith("{"))})
+    source_costs = {message["item_id"]: (message["content"], context_window.estimate_tokens(message))
+                    for message in messages}
+    projected = [*messages]
+    projected[-4] = {**projected[-4], "content": "新任务" * 900}
+    projected.insert(-1, {"role": "system", "content": "Fresh scoped advice."})
+    for limit in (512, 4096, 100_000):
+        expected = context_window.fit_context(projected, limit)
+        assert context_window.fit_context(projected, limit, source_costs=source_costs) == expected
+
+    # For an unbounded-enough request only the changed and newly inserted
+    # content should be estimated; the original source strings are reused.
+    seen = []
+    estimate = context_window.estimate_tokens
+
+    def record(message):
+        seen.append(message["content"])
+        return estimate(message)
+
+    monkeypatch.setattr(context_window, "estimate_tokens", record)
+    assert context_window.fit_context(projected, 100_000, source_costs=source_costs) == tuple(projected)
+    assert seen == [projected[-5]["content"], "Fresh scoped advice."]
