@@ -21,6 +21,8 @@ jobs:
       P_PULSE_CONTEXT_TOKENS: '96000'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -36,7 +38,8 @@ jobs:
           python -m pip install -e '.[dev]'
           echo "Measurement source: $(git rev-parse HEAD)"
           echo "Production base: 704365ad606bafd7a679ba264c8370825c5b4307"
-          git diff HEAD^ HEAD --stat
+          git diff 704365ad606bafd7a679ba264c8370825c5b4307 HEAD --stat
+          git diff --exit-code 704365ad606bafd7a679ba264c8370825c5b4307 HEAD -- src web
       - name: Measure 2000 native follow-ups at the default context size
         run: |
           python -m pytest -s -q tests/per_pulse/test_work_file_source_discovery.py::test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart
