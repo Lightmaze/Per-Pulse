@@ -41,15 +41,14 @@ def _final_assistant(message: Mapping[str, Any]) -> bool:
     return not message.get("tool_call_count", 0)
 
 
-def _boundaries(messages: Sequence[Mapping[str, Any]]) -> list[int]:
-    """Indices where a window may start without splitting a tool exchange."""
-    starts = []
-    for index, message in enumerate(messages):
-        if index == 0 or message.get("role") == "tool":
-            continue
-        if message.get("role") == "user" or _final_assistant(messages[index - 1]):
-            starts.append(index)
-    return starts
+def _boundary_at(messages: Sequence[Mapping[str, Any]], index: int) -> bool:
+    """Whether the window may start here without splitting a tool exchange."""
+    if index == 0:
+        return False
+    role = messages[index].get("role")
+    return role != "tool" and (
+        role == "user" or _final_assistant(messages[index - 1])
+    )
 
 
 
@@ -239,7 +238,10 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
             break
     else:
         return messages
-    starts = _boundaries(messages)
+    # Find the active exchange from the tail. Older boundaries cannot affect
+    # the choice until their suffix has been shown to fit the budget.
+    latest = next((index for index in range(len(messages) - 1, 0, -1)
+                   if _boundary_at(messages, index)), 0)
     original = messages
     # A long tool result in the *current* exchange can by itself make every
     # subsequent provider request too large. Keep the tool-call/result pair
@@ -248,7 +250,6 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # a durable, page-readable reference.
     # Neither the original transcript nor the action is touched or replayed.
     note = {"role": "system", "content": OMITTED_NOTE, "item_id": "context-window:omitted"}
-    latest = starts[-1] if starts else 0
     latest_cost = sum(estimate_tokens(message) for message in messages[latest:])
     if latest_cost + estimate_tokens(note) > max_tokens:
         projected = list(messages)
@@ -264,7 +265,7 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
             if latest_cost + estimate_tokens(note) <= max_tokens:
                 break
         messages = tuple(projected)
-    if not starts:
+    if latest == 0:
         # In the first tool exchange there is no earlier turn to omit.
         # The projected tool response already points to its source, so do not
         # invent an "earlier messages omitted" system note.
@@ -277,7 +278,7 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # refer to its original saved output and let read_history page it on
     # demand. Do not alter the active turn (handled above only if necessary)
     # or invent a pointer to an unsaved tool result.
-    older = list(messages)
+    replacements: dict[int, Mapping[str, Any]] = {}
     historical_result_threshold = max(1024, max_tokens // 4)
     # Walk back only as far as the active exchange could admit, even with
     # all eligible saved outputs paged. A long-lived page must not reparse
@@ -287,34 +288,37 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # earlier start cannot fit even without the optional opening or reserve:
     # every omitted message has a positive cost.
     suffix = {latest: latest_cost}
+    starts = [latest]
     for index in range(latest - 1, -1, -1):
         if remaining <= 0:
             break
-        entry = older[index]
+        entry = messages[index]
         original_cost = estimate_tokens(entry)
         reference = None
         if (entry.get("role") == "tool" and entry.get("message_id")
                 and (original_cost >= historical_result_threshold or original_cost > remaining)):
             reference = _project_saved_tool_result(entry)
-        candidate = reference if reference is not None else entry
         cost = estimate_tokens(reference) if reference is not None else original_cost
         if cost > remaining:
             break
-        older[index] = candidate
+        if reference is not None:
+            replacements[index] = reference
         remaining -= cost
         suffix[index] = suffix[index + 1] + cost
-    messages = tuple(older)
+        if _boundary_at(messages, index):
+            starts.append(index)
+    # Earlier suffixes cannot fit even without the opening or the reserve.
+    # Keep the original ascending boundary order within the admissible tail.
+    starts.reverse()
     pinned = (messages[0],) if messages[0].get("role") == "user" else ()
     fixed = sum(estimate_tokens(message) for message in pinned) + estimate_tokens(note)
-    # A missing suffix cost is already too large to fit with the note.
-    outside_budget = max_tokens + 1
     # A saved opening may be larger than the current model window. Keep an
     # addressable, bounded preview of its actual beginning and final request
     # beside the current exchange, rather than losing the page's original
     # purpose merely because the full opening no longer fits. Never invent
     # a history pointer for an opening without a durable message identity.
-    if pinned and fixed + suffix[starts[-1]] > max_tokens:
-        opening_room = max_tokens - estimate_tokens(note) - suffix[starts[-1]]
+    if pinned and fixed + suffix[latest] > max_tokens:
+        opening_room = max_tokens - estimate_tokens(note) - suffix[latest]
         preview = (_project_saved_user_input(pinned[0], opening_room)
                    if opening_room > 0 else None)
         pinned = ((preview,) if preview is not None
@@ -323,17 +327,24 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # Reserve a small space for original, addressable user corrections that
     # would otherwise vanish from this request. Limit both scans to the nearby
     # history; a page with thousands of turns still has bounded lookup cost.
-    recent = messages[max(1, starts[-1] - 96):starts[-1]]
+    recent = messages[max(1, latest - 96):latest]
     reserve = (min(192, max_tokens // 10)
                if any(_saved_user_source(item) for item in recent) else 0)
     start = next((index for index in starts
-                  if fixed + suffix.get(index, outside_budget) + reserve <= max_tokens), None)
+                  if fixed + suffix[index] + reserve <= max_tokens), None)
     if start is None:
         start = next((index for index in starts
-                      if fixed + suffix.get(index, outside_budget) <= max_tokens), starts[-1])
+                      if fixed + suffix[index] <= max_tokens), starts[-1])
     if start <= len(pinned):
-        return messages
+        # Preserve the existing whole-projection behavior when nothing is
+        # omitted. Only materialize replacements if there actually are any.
+        return (tuple(replacements.get(index, message)
+                      for index, message in enumerate(messages))
+                if replacements else messages)
     available = max(0, max_tokens - fixed - suffix[start])
     if available:
         note = _recent_omitted_user_note(messages, start, note, available)
-    return (note, *pinned, *messages[start:])
+    retained = (tuple(replacements.get(index, messages[index])
+                      for index in range(start, len(messages)))
+                if replacements else messages[start:])
+    return (note, *pinned, *retained)
