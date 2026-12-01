@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from threading import Event, RLock
+from types import MappingProxyType
 from typing import Any, Mapping
 from uuid import uuid4
 
@@ -130,6 +131,45 @@ class _TranscriptCache:
     # Only validated identities are cached, not mutable arguments or action outcomes.
     assistant_tool_identities: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
 
+    # The prefix excludes turn-local advice and any unresolved tool batch.
+    # It shares the lifetime of the validated transcript snapshot.
+    projected_count: int = 0
+    projected_prefix: tuple[Mapping[str, Any], ...] = ()
+    projected_turns: set[str] = field(default_factory=set)
+
+    def stable_projection(
+        self, scope: HarnessScope, identities: Mapping[str, tuple[tuple[str, str], ...]],
+    ) -> tuple[tuple[Mapping[str, Any], ...], int]:
+        """Reuse settled historical records; leave gaps and current advice live."""
+        if scope.turn_id in self.projected_turns:
+            # A request for an older turn must recover that turn's own advice.
+            self.projected_count = 0
+            self.projected_prefix = ()
+            self.projected_turns.clear()
+        added: list[Mapping[str, Any]] = []
+        turns: set[str] = set()
+        index = self.projected_count
+        for message in self.messages[index:]:
+            if message.scope.turn_id == scope.turn_id:
+                break
+            if message.role == "assistant" and any(
+                f"tool-result:{action_id}" not in self.delivered
+                for _, action_id in identities[message.item_id]
+            ):
+                # Missing outcomes are reconstructed from live action state,
+                # not frozen in a request cache, even after a turn ends.
+                break
+            if not message.item_id.startswith((TURN_ADVICE_PREFIX, RESPONSE_REVIEW_PREFIX)):
+                added.append(MappingProxyType(_project_transcript_record(
+                    message, message.content, identities,
+                )))
+            turns.add(message.scope.turn_id)
+            index += 1
+        self.projected_prefix += tuple(added)
+        self.projected_turns.update(turns)
+        self.projected_count = index
+        return self.projected_prefix, index
+
     def append(self, rows: tuple[dict[str, Any], ...]) -> None:
         if not rows:
             return
@@ -144,6 +184,28 @@ class _TranscriptCache:
                 delivered.append(message.item_id)
         if delivered:
             self.delivered = self.delivered.union(delivered)
+
+
+def _valid_projected_message(message: Any) -> bool:
+    return (isinstance(message, Mapping)
+            and message.get("role") in {"system", "user", "assistant", "tool", "reasoning"}
+            and isinstance(message.get("content"), str))
+
+
+def _project_transcript_record(
+    message: TranscriptMessage, content: str,
+    identities: Mapping[str, tuple[tuple[str, str], ...]],
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "role": message.role, "content": content, "item_id": message.item_id,
+        "message_id": message.message_id, "transcript_seq": message.transcript_seq,
+    }
+    if message.role == "assistant":
+        # Host-only projection of validated durable terminal authority.
+        record["tool_call_count"] = len(identities[message.item_id])
+    if not _valid_projected_message(record):
+        raise ProviderProtocolError("invalid scoped model input projection")
+    return record
 
 
 def _action_request_id(scope: HarnessScope, call: ToolCall) -> str:
@@ -1946,7 +2008,8 @@ class TurnRunner:
         with self._transcript_lock:
             cache = self._session_transcript(scope)
             identities = self._validate_assistant_transcript_authority(scope.session_scope(), cache=cache)
-            history = cache.messages
+            prefix, offset = cache.stable_projection(scope, identities)
+            history = cache.messages[offset:]
             delivered = cache.delivered
         messages_list: list[dict[str, Any]] = []
         historical_tail: list[dict[str, Any]] = []
@@ -1974,17 +2037,7 @@ class TurnRunner:
                 if review["context"] is None:
                     continue
                 content = review["context"]
-            record: dict[str, Any] = {
-                "role": message.role,
-                "content": content,
-                "item_id": message.item_id,
-                "message_id": message.message_id,
-                "transcript_seq": message.transcript_seq,
-            }
-            if message.role == "assistant":
-                # Host-only projection of existing durable terminal authority.
-                # Adapters and context fitting must never infer calls from text.
-                record["tool_call_count"] = len(identities[message.item_id])
+            record = _project_transcript_record(message, content, identities)
             # A partially completed batch already has a durable prefix of
             # tool results in execution order. Append recovered suffix results
             # after that prefix, before the next non-tool message.
@@ -2037,21 +2090,31 @@ class TurnRunner:
                             }, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                         })
         messages_list.extend(historical_tail)
-        messages = tuple(messages_list)
-        # A native regime may narrow model input without replacing durable
-        # history. Advice, review and the adapter consume this same projection.
+        # The native read-only projection can return the identical immutable,
+        # already validated input in ordinary mode. Other projectors retain
+        # their mutable request-local mappings and full output validation.
+        readonly_projector = getattr(self.tool_provider, "project_readonly_model_messages", None)
         projector = getattr(self.tool_provider, "project_model_messages", None)
+        readonly = callable(readonly_projector)
+        if readonly:
+            messages = (*prefix, *(MappingProxyType(item) for item in messages_list))
+            projector = readonly_projector
+        elif callable(projector):
+            messages = (*(dict(item) for item in prefix), *messages_list)
+        else:
+            messages = (*prefix, *messages_list)
         if callable(projector):
             try:
-                messages = tuple(projector(scope, messages))
+                projected = tuple(projector(scope, messages))
             except HarnessError:
                 raise
             except Exception as exc:
                 raise ProviderProtocolError("scoped model input projection failed") from exc
-            if not all(isinstance(message, Mapping)
-                       and message.get("role") in {"system", "user", "assistant", "tool", "reasoning"}
-                       and isinstance(message.get("content"), str) for message in messages):
+            if (not readonly or projected is not messages) and not all(
+                _valid_projected_message(message) for message in projected
+            ):
                 raise ProviderProtocolError("invalid scoped model input projection")
+            messages = projected
         # Auxiliary memory has its own bounded allowance, outside the durable
         # transcript. Reserve it before fitting history, then append it after
         # the complete exchange, so neither a call/result pair nor the memory
@@ -2076,6 +2139,10 @@ class TurnRunner:
         reserved = sum(estimate_tokens(message) for message in context_messages)
         if self.max_context_tokens is not None:
             messages = fit_context(messages, self.max_context_tokens - reserved)
+        # Cached host records must not escape into mutable adapter or review
+        # inputs. Copy only the retained window on the read-only path.
+        if readonly or not callable(projector):
+            messages = tuple(dict(message) for message in messages)
         messages = (*messages, *context_messages)
         cursor = self.store.get_session(scope.session_scope()).cursor
         return ModelRequest(
