@@ -121,12 +121,29 @@ class LiveReply:
 class _TranscriptCache:
     """A session's transcript read so far. Rows are append-only."""
 
-    version: tuple[int, int, int]
+    version: tuple[int, int, int] | None
     upto: int = 0
-    messages: list[TranscriptMessage] = field(default_factory=list)
-    validated_upto: int = 0
+    messages: tuple[TranscriptMessage, ...] = ()
+    validated_count: int = 0
+    assistants_by_turn: dict[str, list[TranscriptMessage]] = field(default_factory=dict)
+    delivered: frozenset[str] = frozenset()
     # Only validated identities are cached, not mutable arguments or action outcomes.
     assistant_tool_identities: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+
+    def append(self, rows: tuple[dict[str, Any], ...]) -> None:
+        if not rows:
+            return
+        added = tuple(TranscriptStore._message(row) for row in rows)
+        self.messages += added
+        self.upto = added[-1].transcript_seq
+        delivered = []
+        for message in added:
+            if message.role == "assistant":
+                self.assistants_by_turn.setdefault(message.scope.turn_id, []).append(message)
+            elif message.role == "tool":
+                delivered.append(message.item_id)
+        if delivered:
+            self.delivered = self.delivered.union(delivered)
 
 
 def _action_request_id(scope: HarnessScope, call: ToolCall) -> str:
@@ -1795,55 +1812,57 @@ class TurnRunner:
             )
         return text, tuple(calls)
 
-    def _session_messages(self, scope: HarnessScope) -> tuple[TranscriptMessage, ...]:
-        """The session's transcript, reading only rows added since the last call.
+    def _session_transcript(self, scope: HarnessScope) -> _TranscriptCache:
+        """Refresh one native transcript snapshot and its append-only indices.
 
-        Starts over whenever another connection may have changed the database,
-        and never keeps rows read inside a write transaction.
+        Callers hold the transcript lock while taking a snapshot. A database
+        change invalidates the rows and every derived index together. Never
+        keep rows or validated identities read inside a write transaction.
         """
         session = scope.session_scope()
+        cache = self._transcripts.get(session.session_id)
+        version, rows = self.store.transcript_snapshot(
+            session, after_transcript_seq=cache.upto if cache is not None else 0,
+        )
+        if version is not None and cache is not None and cache.version != version:
+            cache = None
+            version, rows = self.store.transcript_snapshot(session)
+        if version is None:
+            self._transcripts.pop(session.session_id, None)
+            temporary = _TranscriptCache(None)
+            temporary.append(self.store.transcript_rows(session))
+            return temporary
+        if cache is None:
+            cache = _TranscriptCache(version)
+            self._transcripts[session.session_id] = cache
+        cache.append(rows)
+        return cache
+
+    def _session_messages(self, scope: HarnessScope) -> tuple[TranscriptMessage, ...]:
         with self._transcript_lock:
-            cache = self._transcripts.get(session.session_id)
-            version, rows = self.store.transcript_snapshot(
-                session, after_transcript_seq=cache.upto if cache is not None else 0,
-            )
-            if version is not None and cache is not None and cache.version != version:
-                cache = None
-                version, rows = self.store.transcript_snapshot(session)
-            if version is None:
-                self._transcripts.pop(session.session_id, None)
-                return tuple(TranscriptStore._message(row) for row in self.store.transcript_rows(session))
-            if cache is None:
-                cache = _TranscriptCache(version)
-                self._transcripts[session.session_id] = cache
-            for row in rows:
-                cache.messages.append(TranscriptStore._message(row))
-            if cache.messages:
-                cache.upto = cache.messages[-1].transcript_seq
-            return tuple(cache.messages)
+            return self._session_transcript(scope).messages
 
     def _validate_assistant_transcript_authority(
-        self, scope: HarnessScope,
+        self, scope: HarnessScope, *, cache: _TranscriptCache | None = None,
     ) -> dict[str, tuple[tuple[str, str], ...]]:
         """Every assistant message must match its completed model round.
 
-        Each message is checked once: transcript rows and completed rounds do
-        not change, and the cache starts over if the database changes outside
-        this store.
+        Only the appended suffix needs validation. A request can reuse the
+        same locked snapshot for validation, delivered identities and message
+        projection instead of refreshing and scanning the session again.
         """
         session = scope.session_scope()
-        messages = self._session_messages(session)
         with self._transcript_lock:
-            cache = self._transcripts.get(session.session_id)
-            validated = cache.validated_upto if cache is not None else 0
-            identities = cache.assistant_tool_identities if cache is not None else {}
-        pending = [m for m in messages if m.role == "assistant" and m.transcript_seq > validated]
-        new_identities = self._validate_assistant_messages(session, pending) if pending else {}
-        with self._transcript_lock:
-            identities.update(new_identities)
-            if cache is not None and self._transcripts.get(session.session_id) is cache and messages:
-                cache.validated_upto = max(cache.validated_upto, messages[-1].transcript_seq)
-        return identities
+            if cache is None:
+                cache = self._session_transcript(session)
+            messages = cache.messages
+            pending = [m for m in messages[cache.validated_count:] if m.role == "assistant"]
+            if pending:
+                cache.assistant_tool_identities.update(
+                    self._validate_assistant_messages(session, pending)
+                )
+            cache.validated_count = len(messages)
+            return cache.assistant_tool_identities
 
     def _validate_assistant_messages(
         self, scope: HarnessScope, messages: list[TranscriptMessage],
@@ -1899,19 +1918,22 @@ class TurnRunner:
         return identities
 
     def _known_tool_call_ids(self, scope: HarnessScope) -> set[str]:
-        identities = self._validate_assistant_transcript_authority(scope.session_scope())
-        known: set[str] = set()
-        for message in self._session_messages(scope):
-            if message.role != "assistant" or (scope.turn_id and message.scope.turn_id != scope.turn_id):
-                continue
-            for tool_call_id, _ in identities[message.item_id]:
-                if tool_call_id in known:
-                    raise ProviderProtocolError(
-                        "durable transcript repeats a tool_call_id",
-                        code="duplicate_tool_call_id",
-                    )
-                known.add(tool_call_id)
-        return known
+        with self._transcript_lock:
+            cache = self._session_transcript(scope)
+            identities = self._validate_assistant_transcript_authority(scope.session_scope(), cache=cache)
+            messages = (cache.assistants_by_turn.get(scope.turn_id, ())
+                        if scope.turn_id else
+                        (message for message in cache.messages if message.role == "assistant"))
+            known: set[str] = set()
+            for message in messages:
+                for tool_call_id, _ in identities[message.item_id]:
+                    if tool_call_id in known:
+                        raise ProviderProtocolError(
+                            "durable transcript repeats a tool_call_id",
+                            code="duplicate_tool_call_id",
+                        )
+                    known.add(tool_call_id)
+            return known
 
     def _request(
         self,
@@ -1921,10 +1943,12 @@ class TurnRunner:
         continuation_of: tuple[ToolCall, ...],
         tool_results: tuple[ToolResult, ...],
     ) -> ModelRequest:
-        identities = self._validate_assistant_transcript_authority(scope.session_scope())
+        with self._transcript_lock:
+            cache = self._session_transcript(scope)
+            identities = self._validate_assistant_transcript_authority(scope.session_scope(), cache=cache)
+            history = cache.messages
+            delivered = cache.delivered
         messages_list: list[dict[str, Any]] = []
-        history = self._session_messages(scope)
-        delivered = {message.item_id for message in history if message.role == "tool"}
         historical_tail: list[dict[str, Any]] = []
         for message in history:
             content = message.content
