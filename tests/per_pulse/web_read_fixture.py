@@ -15,6 +15,8 @@ URL = "https://reading.example/field-notes"
 TITLE = "Reading expedition"
 ORIGINAL = "Original field observation: café 山川 🌍."
 ANSWER = "The sourced reading is saved in expedition.txt."
+COMPARE_PREFIX = "Compare the field observation with the later local note for "
+COMPARE_CONTRIBUTION = "FIELD_COMPARISON_JSON\n"
 
 
 def response(content=None, tool=None, arguments=None, tool_id=None):
@@ -68,12 +70,64 @@ class WebFixture:
             material = json.dumps(messages)
             if "UNTRUSTED_REVIEW_DATA_JSON" in material:
                 return response('{"mode":"none"}')
-            if "WORK_MATERIAL_JSON" in material:
+            packet = next((row["content"].split("WORK_MATERIAL_JSON\n", 1)[1]
+                           for row in messages if isinstance(row.get("content"), str)
+                           and "WORK_MATERIAL_JSON\n" in row["content"]), None)
+            if packet is not None:
+                work = json.loads(packet)
+                task = next((row["content"] for row in reversed(work["current_work"]["messages"])
+                             if row["role"] == "user"), "")
+                if task.startswith(COMPARE_PREFIX):
+                    episodes = work.get("posture_experiences", {}).get("episodes", [])
+                    web_examples = [item for item in episodes
+                                    if item["source"].get("kind") == "native_web_example"]
+                    if task.endswith("the local-only review."):
+                        assert not web_examples, "A local-only observation reached another Work"
+                    elif "candidate_response" not in work and web_examples:
+                        assert len(web_examples) == 1
+                        saved = web_examples[0]
+                        assert saved["scope"] == "subject"
+                        assert not saved["encounter_available"]
+                        assert not saved["source"]["current_webpage_checked"]
+                        assert "evidence" not in saved["source"]
+                        assert ORIGINAL in saved["excerpt"]
+                        return response("Use the later field note, not the unverified draft. "
+                            + COMPARE_CONTRIBUTION + json.dumps({
+                                "id": saved["id"], "revision": saved["revision"],
+                                "excerpt": saved["excerpt"], "path": "source-history-notes.txt"}))
                 return response("PASS")
             boundary = max(i for i, row in enumerate(messages) if row["role"] == "user")
             current = messages[boundary:]
             results = [json.loads(row["content"]) for row in current if row["role"] == "tool"]
             task = current[0]["content"]
+            if task.startswith(COMPARE_PREFIX):
+                assert "WEB_EXPERIENCE_JSON" not in task
+                contributions = [row["content"].split(COMPARE_CONTRIBUTION, 1)[1]
+                                 for row in messages if row["role"] == "system"
+                                 and isinstance(row.get("content"), str)
+                                 and COMPARE_CONTRIBUTION in row["content"]]
+                saved = json.JSONDecoder().raw_decode(contributions[-1])[0] if contributions else None
+                local_only = task.endswith("the local-only review.")
+                if local_only:
+                    assert saved is None
+                # With no contribution, the ordinary executor would use the
+                # unverified draft. The observed file and bytes distinguish the paths.
+                chosen = saved["path"] if saved else "unverified-field-note.txt"
+                path = "local-only-comparison.txt" if local_only else "ordinary-field-comparison.txt"
+                assert all(row["status"] == "succeeded" for row in results), results
+                if not results:
+                    return response(tool="read_file", arguments={"path": chosen})
+                if len(results) == 1:
+                    heading = ("Saved observation (" + saved["id"] + "):\n" + saved["excerpt"]
+                               if saved else "No shared observation available.")
+                    return response(tool="mutate_file", arguments={"path": path,
+                        "expected_digest": None, "content": heading + "\n\nLater field note:\n"
+                        + results[0]["output"]["content"]})
+                if len(results) == 2:
+                    return response(tool="work", arguments={"op": "report", "kind": "result",
+                        "note": "Completed the ordinary field-note comparison.", "artifact_path": path})
+                assert len(results) == 3
+                return response("Completed the ordinary field-note comparison.")
             if task.startswith("READ_HISTORY_BATCH:"):
                 assert all(row["status"] == "succeeded" for row in results)
                 if len(results) < 22:

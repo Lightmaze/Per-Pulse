@@ -31,6 +31,9 @@ if __name__ == "__main__":
     notes = workspace / "source-history-notes.txt"
     if not notes.exists():
         notes.write_text("A later field note.\n", encoding="utf-8")
+    draft = workspace / "unverified-field-note.txt"
+    if not draft.exists():
+        draft.write_text("An unverified draft field note.\n", encoding="utf-8")
     fixture = WebFixture(pytest.MonkeyPatch())
     fixture.body += "<p>" + "Further original field observations. " * 1000 + "</p>"
     app = create_app(args.data_dir, model_factory=fixture.factory, posture=True,
