@@ -408,6 +408,67 @@ try {
   const continued = await sendAndSettle('Recall the original webpage from saved history.', recallReply);
   assert.equal(continued.messages.filter(m => m.content === recallReply).length, 2);
   checks.push('an unreadable URL has a useful visible reason; the existing source survives and the next message can continue');
+  // Ordinary Home-created Work: no selected experience or quoted passage in
+  // the user's request. The native pre-action contribution must change the
+  // fixture executor's actual source selection, not merely its final reply.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const ordinaryComparison = async (title, task, path, expectedBytes) => {
+    await page.goto(base + '/');
+    await page.getByRole('button', { name: 'Create a page', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Page name', exact: true }).fill(title);
+    await page.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill(task);
+    await page.getByRole('button', { name: 'Create page', exact: true }).click();
+    await page.getByRole('heading', { name: title, exact: true }).waitFor();
+    const id = decodeURIComponent(new URL(page.url()).pathname.split('/').pop());
+    const settled = await wait(() => get('/api/pages/' + id), value =>
+      value.execution.status === 'idle' && value.messages.some(m =>
+        m.role === 'assistant' && m.status === 'settled'
+          && m.content === 'Completed the ordinary field-note comparison.'),
+      'ordinary comparison settles: ' + title);
+    const input = settled.messages.find(m => m.role === 'user');
+    assert.equal(input.content, task);
+    assert.ok(!input.content.includes(retained.id) && !input.content.includes('WEB_EXPERIENCE_JSON'));
+    const delivered = await wait(() => get('/api/pages/home'), value => value.messages.some(
+      m => m.sourcePageId === id && m.reportedArtifact?.path === path), 'ordinary comparison report');
+    const result = delivered.messages.find(m => m.sourcePageId === id && m.reportedArtifact?.path === path);
+    await page.goto(base + '/');
+    const article = page.locator('#message-' + result.id);
+    await article.getByRole('button', { name: 'Open verified file' }).click();
+    const downloading = page.waitForEvent('download');
+    await article.getByRole('button', { name: 'Download file', exact: true }).click();
+    const download = await downloading;
+    assert.equal(download.suggestedFilename(), path);
+    const bytes = await readFile(await download.path());
+    assert.equal(bytes.toString('utf8'), expectedBytes);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), result.reportedArtifact.sha256);
+    assert.equal((await get('/__web/status')).webRequests, 0);
+    assert.equal((await get('/api/pulse/weekly-usage')).usage.enabled, false);
+    assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, usage.usage.consumed);
+    return id;
+  };
+  const sharedId = await ordinaryComparison('Ordinary field comparison',
+    'Compare the field observation with the later local note for the shared review.',
+    'ordinary-field-comparison.txt', expectedComparison);
+  assert.ok((await get('/api/pages/' + sharedId + '/posture')).experiences.some(
+    item => item.id === retained.id));
+  checks.push('ordinary Work uses a shared web passage through pre-action computation, chooses the later file, and delivers exact bytes while Pulse remains paused');
+  // Change only the native experience's transfer scope, keeping the original
+  // observation and prior output. A new Work must not receive that passage.
+  const currentRetained = (await get('/api/pages/' + work + '/posture')).experiences.find(
+    item => item.id === retained.id);
+  const restrict = await fetch(base + '/api/pages/' + work + '/posture/experiences/' + retained.id, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expectedRevision: currentRetained.revision, changes: { scope: 'context' } }),
+  });
+  assert.equal(restrict.status, 200);
+  const localId = await ordinaryComparison('Local-only field comparison',
+    'Compare the field observation with the later local note for the local-only review.',
+    'local-only-comparison.txt', 'No shared observation available.\n\nLater field note:\nAn unverified draft field note.\n');
+  assert.ok(!(await get('/api/pages/' + localId + '/posture')).experiences.some(
+    item => item.id === retained.id));
+  assert.ok((await get('/api/pages/' + work + '/posture')).experiences.some(
+    item => item.id === retained.id && item.scope === 'context' && item.excerpt === searchedPassage));
+  checks.push('local-only transfer scope preserves the original observation but excludes it from a later Work and its actual file');
   // A second, real native Work follows a public PDF source rather than making
   // the person download and reattach it. Only model and website HTTP are fixtures.
   const pdfFixtureResponse = await fetch(base + '/__web/read-pdf', { method: 'POST' });
