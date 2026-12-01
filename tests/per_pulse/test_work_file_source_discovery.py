@@ -70,6 +70,10 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     """
     turn_count = int(os.environ.get("PER_PULSE_LONG_WORK_TURNS", "132"))
     assert turn_count >= 2
+    observe_window = os.environ.get("PER_PULSE_LONG_WORK_SATURATION") == "1"
+    wire_samples = []
+    from pulse_harness.core.context_window import OMITTED_NOTE
+
     class PagedWorkFixture(WorkFixture):
         scan_file_history = False
         inspect_pages = 1
@@ -99,7 +103,21 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                             "include_files": True, "file_before_action_id": cursor,
                         }))
                         self.inspect_pages += 1
-            return super().handler(request)
+            response = super().handler(request)
+            if observe_window:
+                messages = self.requests[-1]["messages"]
+                omitted = any(
+                    item["role"] == "system"
+                    and OMITTED_NOTE in str(item.get("content", ""))
+                    for item in messages
+                )
+                first_revision_visible = any(
+                    item["role"] == "user"
+                    and "Review the evidence again. Revision 1." in str(item.get("content", ""))
+                    for item in messages
+                )
+                wire_samples.append((len(messages), len(request.content), omitted, first_revision_visible))
+            return response
 
     fixture = PagedWorkFixture(monkeypatch.setenv)
     authority_reads = []
@@ -200,6 +218,10 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             import cProfile
             profiles = (cProfile.Profile(), cProfile.Profile())
         sample = min(20, max(1, turn_count // 4))
+        first_omission = None
+        late_wire_samples = []
+        wire_samples.clear()
+        fixture.requests.clear()
         for index in range(turn_count):
             profile = None
             if profiles is not None:
@@ -222,9 +244,33 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             assert "Verified original source" in fixture.outcomes[0]["output"]["content"]
             durations.append(time.perf_counter() - started)
             request_samples.append(sum(request_durations[request_start:]))
+            if observe_window:
+                assert wire_samples
+                if first_omission is None and any(row[2] for row in wire_samples):
+                    first_omission = index + 1
+                    print(f"First wire context omission: follow-up {first_omission}", flush=True)
+                if index >= turn_count - sample:
+                    late_wire_samples.extend(wire_samples)
+                if (index + 1) % 100 == 0:
+                    print(f"Wire at follow-up {index + 1}: "
+                          f"messages={wire_samples[-1][0]}, bytes={wire_samples[-1][1]}, "
+                          f"omitted={wire_samples[-1][2]}", flush=True)
+                # The mock must not retain thousands of complete decoded
+                # requests and turn a runtime benchmark into fixture memory growth.
+                wire_samples.clear()
+                fixture.requests.clear()
             if (index + 1) % 20 == 0:
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
+        if observe_window:
+            assert first_omission is not None and first_omission <= turn_count - sample, (
+                "The run did not reach a sustained context window")
+            assert late_wire_samples and all(row[2] and not row[3] for row in late_wire_samples)
+            print(f"Saturated wire window: first omitted follow-up={first_omission}; "
+                  f"late messages={min(row[0] for row in late_wire_samples)}"
+                  f"..{max(row[0] for row in late_wire_samples)}; "
+                  f"late bytes={min(row[1] for row in late_wire_samples)}"
+                  f"..{max(row[1] for row in late_wire_samples)}", flush=True)
         # A cursor issued by an older version could point to a successful read.
         # Keep its real identity to check compatibility after reopening.
         recent_read, = first.runtime.kernel_service.store.actions_for_session(
