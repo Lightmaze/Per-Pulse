@@ -17,6 +17,7 @@ import httpx
 from per_pulse.app import create_app
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
 from pulse_harness.core.session_store import HarnessStore
+from pulse_harness.core.turn_runner import TurnRunner
 
 
 def _client(tmp_path, monkeypatch):
@@ -64,6 +65,16 @@ def test_rounds_read_only_new_transcript_rows_and_start_over_after_an_outside_ch
         return original(self, scope, after_transcript_seq=after_transcript_seq)
 
     monkeypatch.setattr(HarnessStore, "transcript_snapshot", recording)
+    request_reads = []
+    original_request = TurnRunner._request
+
+    def record_request(self, scope, *args, **kwargs):
+        before = len(reads)
+        request = original_request(self, scope, *args, **kwargs)
+        request_reads.append(reads[before:])
+        return request
+
+    monkeypatch.setattr(TurnRunner, "_request", record_request)
     with _client(tmp_path, monkeypatch) as client:
         page_id = client.post("/api/pages", json={"title": "Notes", "instruction": "Read the notes."}).json()["page"]["id"]
         _replies(client, page_id, 1)
@@ -72,6 +83,10 @@ def test_rounds_read_only_new_transcript_rows_and_start_over_after_an_outside_ch
             _replies(client, page_id, count)
         # Session reads after the first start from the rows already held.
         assert reads[0] == 0 and reads[1:] and all(after > 0 for after in reads[1:])
+        # Authority, tool delivery membership and projection share the same
+        # snapshot, even when a file result has just been appended.
+        assert len(request_reads) >= 6
+        assert all(len(batch) == 1 for batch in request_reads)
 
         # Another connection commits: the next read starts over from the beginning.
         # Change a value and put it back: the content is the same, but the

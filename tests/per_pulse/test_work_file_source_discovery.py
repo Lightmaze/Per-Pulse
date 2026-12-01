@@ -115,6 +115,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     pending_turns = None
     request_turn = None
     historical_reparses = 0
+    request_durations = []
     # Only the comparative baseline run permits the old redundant parsing.
     baseline = os.environ.get("PER_PULSE_LONG_WORK_BASELINE") == "1"
     original_request = TurnRunner._request
@@ -123,9 +124,11 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
     def record_request(self, scope, *args, **kwargs):
         nonlocal request_turn
         request_turn = scope.turn_id
+        started = time.perf_counter()
         try:
             return original_request(self, scope, *args, **kwargs)
         finally:
+            request_durations.append(time.perf_counter() - started)
             request_turn = None
 
     def record_parse(self, scope, content, *, tool_call_count):
@@ -191,6 +194,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         fixture.plan = [("read_file", {"path": "source-approved.md",
                                       "expected_digest": originals["source-approved.md"]["sha256"]})]
         durations = []
+        request_samples = []
         profiles = None
         if os.environ.get("PER_PULSE_LONG_WORK_PROFILE") == "1":
             import cProfile
@@ -204,6 +208,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 elif index >= turn_count - sample:
                     profile = profiles[1]
             started = time.perf_counter()
+            request_start = len(request_durations)
             if profile is not None:
                 profile.enable()
             try:
@@ -216,6 +221,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             assert fixture.outcomes[0]["status"] == "succeeded"
             assert "Verified original source" in fixture.outcomes[0]["output"]["content"]
             durations.append(time.perf_counter() - started)
+            request_samples.append(sum(request_durations[request_start:]))
             if (index + 1) % 20 == 0:
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
@@ -242,6 +248,10 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
                 stats.sort_stats("cumulative").print_stats(30)
                 stats.print_stats(r"session_store\.py|turn_runner\.py|context_window\.py|chat_http\.py", 60)
                 stats.sort_stats("tottime").print_stats(30)
+        print(f"Model request construction per complete follow-up: "
+              f"first {sample} median={statistics.median(request_samples[:sample])*1000:.3f}ms; "
+              f"last {sample} median={statistics.median(request_samples[-sample:])*1000:.3f}ms; "
+              f"total={sum(request_samples):.3f}s", flush=True)
         print(f"Native Work follow-ups: {turn_count}; "
               f"first {sample} median={statistics.median(durations[:sample]):.3f}s; "
               f"last {sample} median={statistics.median(durations[-sample:]):.3f}s; "
@@ -259,6 +269,7 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         # A fresh process must be able to validate its durable terminal history.
         fixture.plan = []
         authority_reads.clear()
+        request_start = len(request_durations)
         started = time.perf_counter()
         resumed = second.send(source_id, "Continue reviewing the original evidence after reopening.")
         result = _activate(second, resumed["messageId"])
@@ -267,6 +278,9 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
         print(f"Historical tool batch reparses through reopen: {historical_reparses}", flush=True)
         if not baseline:
             assert not historical_reparses, "Cold validation must not be followed by redundant historical decoding"
+        print(f"Cold reopened Work model request construction: "
+              f"{sum(request_durations[request_start:])*1000:.3f}ms; "
+              f"requests={len(request_durations)-request_start}", flush=True)
         print(f"Reopened original Work: {time.perf_counter() - started:.3f}s; "
               f"authority batches={[len(batch) for _, batch, _ in authority_reads]}", flush=True)
         fixture.plan = [
