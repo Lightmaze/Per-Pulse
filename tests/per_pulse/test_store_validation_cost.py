@@ -8,7 +8,10 @@ import sqlite3
 
 import pytest
 
-from pulse_harness.core import HarnessScope, HarnessStore, TurnStatus
+from pulse_harness.core import (
+    ActionClassification, ActionStatus, HarnessScope, HarnessStore,
+    TerminalOutcome, TurnStatus,
+)
 from pulse_harness.core.errors import StoreUnavailable
 
 
@@ -226,5 +229,72 @@ def test_turn_transcript_index_upgrades_long_work_without_changing_history(tmp_p
             ).fetchall()
             assert any("transcript_turn_seq" in row[3] and "turn_id=?" in row[3]
                        for row in plan), plan
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_action_claim_reuses_validated_snapshot_but_rechecks_other_work(
+    tmp_path, monkeypatch, external
+):
+    path = tmp_path / "kernel.db"
+    old_work = HarnessScope("world", "subject", "old-session", 0, "owner",
+                            context_id="old-work", turn_id="history")
+    current = _scope("current")
+    store = HarnessStore(path)
+    try:
+        store.create_session(old_work)
+        store.create_turn(old_work, "Previous work")
+        store.get_turn(old_work)
+        # Populate another Work using the original durable action lifecycle.
+        for index in range(200):
+            action_id = f"old-{index}"
+            store.create_action(
+                old_work, action_request_id=action_id, tool_name="read_file",
+                arguments={"path": "source.txt"}, requires_approval=False,
+                classification=ActionClassification.READ_ONLY_NOT_REQUIRED,
+            )
+            store.claim_action_start(old_work, action_id)
+            store.mark_action_running(old_work, action_id)
+            store.terminal_action(
+                old_work, action_id, TerminalOutcome.SUCCEEDED,
+                result={"text": "Original source"},
+            )
+
+        store.create_session(current)
+        store.create_turn(current, "Read the next source")
+        for action_id in ("first", "next"):
+            store.create_action(
+                current, action_request_id=action_id, tool_name="read_file",
+                arguments={"path": "next.txt"}, requires_approval=False,
+                classification=ActionClassification.READ_ONLY_NOT_REQUIRED,
+            )
+        store.get_action(current, "first")
+        calls = [0]
+        original = store._validate_action_classification_rows_locked
+
+        def counted():
+            calls[0] += 1
+            return original()
+
+        monkeypatch.setattr(store, "_validate_action_classification_rows_locked", counted)
+        assert store.claim_action_start(current, "first").status is ActionStatus.STARTING
+        assert calls == [0], "a validated World must not scan 200 unrelated actions"
+
+        # Both outside commits and unexpected local DML invalidate the proof.
+        sql = "DELETE FROM action_classifications WHERE action_request_id = 'old-0'"
+        if external:
+            with sqlite3.connect(path) as other:
+                other.execute(sql)
+        else:
+            store._db.execute(sql)
+            store._db.commit()
+        with pytest.raises(StoreUnavailable, match="action classification cardinality"):
+            store.claim_action_start(current, "next")
+        assert calls == [1]
+        with sqlite3.connect(path) as reader:
+            assert reader.execute(
+                "SELECT status FROM actions WHERE action_request_id = 'next'"
+            ).fetchone()[0] == ActionStatus.INTENT.value
     finally:
         store.close()
