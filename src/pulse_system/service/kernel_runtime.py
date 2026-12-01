@@ -202,6 +202,10 @@ class _WorldWorkspace(CommandWorkspaceToolProvider):
     def project_model_messages(self, scope, messages):
         return native_replay.project_model_messages(self.store, scope, messages)
 
+    def project_readonly_model_messages(self, scope, messages):
+        """Native replay reads host records and creates new mappings when needed."""
+        return self.project_model_messages(scope, messages)
+
     def model_context_messages(self, scope, max_tokens):
         if native_replay.mode(self.store, scope):
             return ()

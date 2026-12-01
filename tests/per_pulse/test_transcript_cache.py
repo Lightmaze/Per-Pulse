@@ -102,3 +102,88 @@ def test_rounds_read_only_new_transcript_rows_and_start_over_after_an_outside_ch
         assert 0 in reads[:2]
         replies = [m["content"] for m in client.get(f"/api/pages/{page_id}").json()["messages"] if m["role"] == "assistant"]
         assert replies == ["Synthetic fixture reply."] * 4
+
+def test_warm_native_projection_matches_cold_after_real_file_reads(tmp_path, monkeypatch):
+    from pulse_harness.core import turn_runner
+
+    builds = []
+    original_build = turn_runner._project_transcript_record
+
+    def record_build(message, content, identities):
+        builds.append(message.item_id)
+        return original_build(message, content, identities)
+
+    monkeypatch.setattr(turn_runner, "_project_transcript_record", record_build)
+    original_request = TurnRunner._request
+    comparisons = []
+
+    def compare(self, scope, *args, **kwargs):
+        request = original_request(self, scope, *args, **kwargs)
+        builds.clear()
+        warm = original_request(self, scope, *args, **kwargs)
+        warm_count = len(builds)
+        # Mutating a request-local record cannot poison the historical prefix.
+        assert isinstance(warm.messages[0], dict)
+        warm.messages[0]["content"] = "Request-local edit"
+        with self._transcript_lock:
+            self._transcripts.pop(scope.session_id, None)
+        builds.clear()
+        cold = original_request(self, scope, *args, **kwargs)
+        assert request.as_dict() == cold.as_dict()
+        comparisons.append((warm_count, len(builds)))
+        return request
+
+    monkeypatch.setattr(TurnRunner, "_request", compare)
+    with _client(tmp_path, monkeypatch) as client:
+        page_id = client.post("/api/pages", json={
+            "title": "Notes", "instruction": "Read the notes.",
+        }).json()["page"]["id"]
+        _replies(client, page_id, 1)
+        for count in range(2, 13):
+            assert client.post(f"/api/pages/{page_id}/messages", json={
+                "content": "Read the notes again.", "references": [],
+            }).status_code == 202
+            _replies(client, page_id, count)
+        assert len(comparisons) >= 24
+        assert any(warm <= 4 and cold >= 40 for warm, cold in comparisons)
+        replies = [m["content"] for m in client.get(
+            f"/api/pages/{page_id}"
+        ).json()["messages"] if m["role"] == "assistant"]
+        assert replies == ["Synthetic fixture reply."] * 12
+
+
+def test_projection_prefix_stops_at_undelivered_calls_and_restores_older_turn_advice():
+    from pulse_harness.core.scope import HarnessScope
+    from pulse_harness.core.transcript import TranscriptMessage
+    from pulse_harness.core.turn_advice import TURN_ADVICE_PREFIX
+    from pulse_harness.core.turn_runner import _TranscriptCache
+
+    session = HarnessScope("world", "engram", "session", 1, "owner")
+    old = session.for_turn("old")
+    current = session.for_turn("current")
+
+    def message(scope, role, item_id, seq):
+        return TranscriptMessage(
+            item_id, scope, role, "Saved content", item_id, item_id, seq, seq,
+        )
+
+    advice = message(old, "system", TURN_ADVICE_PREFIX + "old", 2)
+    cache = _TranscriptCache(None, messages=(
+        message(old, "user", "opening", 1), advice,
+        message(old, "assistant", "call", 3),
+        message(current, "user", "followup", 4),
+    ))
+    identities = {"call": (("provider-call", "native-action"),)}
+    prefix, offset = cache.stable_projection(current, identities)
+    assert offset == 2
+    assert [m["item_id"] for m in prefix] == ["opening"]
+
+    # A receipt delivered later makes this historical call safe to reuse;
+    # until then the live request path must reconstruct its outcome.
+    cache.delivered = frozenset({"tool-result:native-action"})
+    prefix, offset = cache.stable_projection(current, identities)
+    assert offset == 3
+    assert [m["item_id"] for m in prefix] == ["opening", "call"]
+    assert prefix[-1]["tool_call_count"] == 1
+    prefix, offset = cache.stable_projection(old, identities)
+    assert prefix == () and offset == 0
