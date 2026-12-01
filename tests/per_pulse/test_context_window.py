@@ -405,6 +405,18 @@ def test_long_work_fitting_does_not_reencode_omitted_source_bodies(monkeypatch):
     opening = _user("Compare the source records and deliver a finished file.")
     initial = [opening, _answer("Starting the comparison.")]
     old = _turns(2000, size=2048)
+    old_role_reads = 0
+
+    class OmittedMessage(dict):
+        def get(self, key, default=None):
+            nonlocal old_role_reads
+            if key == "role":
+                old_role_reads += 1
+            return super().get(key, default)
+
+    # Leave room for the bounded look-back that supplies the omitted-user
+    # notice. Even the role of distant history must not be read each round.
+    old[:-120] = [OmittedMessage(message) for message in old[:-120]]
     recent = _turns(12, size=500)
     for index, message in enumerate(recent, 9001):
         message["message_id"] = f"recent-{index}"
@@ -431,6 +443,7 @@ def test_long_work_fitting_does_not_reencode_omitted_source_bodies(monkeypatch):
     monkeypatch.setattr(context_window, "estimate_tokens", estimate)
     fitted = fit_context([*initial, *old, *recent, *current], budget)
     assert estimated_old == 0
+    assert old_role_reads == 0
     assert fitted == expected
     assert sum(map(original_estimate, fitted)) <= budget
     assert opening in fitted
