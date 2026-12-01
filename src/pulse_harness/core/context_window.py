@@ -298,7 +298,6 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
         if (entry.get("role") == "tool" and entry.get("message_id")
                 and (original_cost >= historical_result_threshold or original_cost > remaining)):
             reference = _project_saved_tool_result(entry)
-        candidate = reference if reference is not None else entry
         cost = estimate_tokens(reference) if reference is not None else original_cost
         if cost > remaining:
             break
