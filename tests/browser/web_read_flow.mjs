@@ -4,7 +4,8 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -313,17 +314,99 @@ try {
     item => item.id === retained.id).length, 1, 'continuation does not save a duplicate experience');
   assert.equal((await get('/__web/status')).webRequests, 0, 'restart continuation does not refetch webpage');
   checks.push('saved web experiences can start a new native Work after restart without resaving or refetching');
+  // Verify the post-restart Work produces a new file using the exact retained
+  // passage and a real later read, then returns it via the native report path.
+  const comparisonPath = 'retained-field-comparison.txt';
+  const comparison = await wait(() => get('/api/pages/home'), value => value.messages.some(
+    m => m.sourcePageId === resumedId && m.reportedArtifact?.path === comparisonPath),
+    'post-restart comparison file reported to Home');
+  const comparisonReport = comparison.messages.find(
+    m => m.sourcePageId === resumedId && m.reportedArtifact?.path === comparisonPath);
+  const expectedComparison = 'Saved observation (' + retained.id + '):\n' + searchedPassage
+    + '\n\nLater field note:\nA later field note.\n';
+  await page.goto(base + '/');
+  const comparisonArticle = page.locator('#message-' + comparisonReport.id);
+  await comparisonArticle.getByRole('button', { name: 'Open verified file' }).click();
+  const comparisonDownloadEvent = page.waitForEvent('download');
+  await comparisonArticle.getByRole('button', { name: 'Download file', exact: true }).click();
+  const comparisonDownload = await comparisonDownloadEvent;
+  assert.equal(comparisonDownload.suggestedFilename(), comparisonPath);
+  const comparisonBytes = await readFile(await comparisonDownload.path());
+  assert.equal(comparisonBytes.toString('utf8'), expectedComparison);
+  assert.equal(createHash('sha256').update(comparisonBytes).digest('hex'),
+    comparisonReport.reportedArtifact.sha256);
+  assert.equal((await get('/__web/status')).webRequests, 0);
+  checks.push('a restarted Work reads a later note, writes a comparison from the retained passage, and returns verified bytes to Home without refetch');
   await page.goto(base + '/page/' + work);
   await page.getByRole('heading', { name: 'Reading expedition', exact: true }).waitFor();
-  await composer.fill('Read an unsupported webpage.');
-  await page.getByRole('button', { name: 'Send message', exact: true }).click();
-  await page.getByText('This URL uses HTTP. Try a public HTTPS text page.', { exact: true }).waitFor();
-  assert.equal((await get('/__web/status')).webRequests, 0);
-  assert.deepEqual((await get('/api/pages/' + work)).execution.webSources.items, [source]);
-  await composer.fill('Recall the original webpage from saved history.');
-  await page.getByRole('button', { name: 'Send message', exact: true }).click();
-  await wait(() => get('/api/pages/' + work), value => value.page.status === 'idle'
-    && value.messages.filter(m => m.content === 'Recovered the original saved webpage observation.').length === 2, 'continue after unreadable URL');
+  // Page status summarizes every visible causal event, including unrelated
+  // queued inputs; it is not the settlement contract of this exact Send.
+  // Bind each browser submission to its native message and a new Kernel turn.
+  const sendAndSettle = async (task, reply) => {
+    const before = await get('/api/pages/' + work);
+    const previousIds = new Set(before.messages.map(m => m.id));
+    const previousTurn = before.execution.turnId;
+    let latest = before, messageId, admissionStatus;
+    try {
+      await composer.fill(task);
+      const send = page.getByRole('button', { name: 'Send message', exact: true });
+      await send.waitFor({ state: 'visible' });
+      const admitted = page.waitForResponse(response => response.request().method() === 'POST'
+        && response.url() === base + '/api/pages/' + work + '/messages');
+      await send.click();
+      const admission = await admitted;
+      admissionStatus = admission.status();
+      assert.equal(admissionStatus, 202, 'the original Work must admit this exact Send');
+      const receipt = await admission.json();
+      messageId = receipt.messageId;
+      assert.ok(messageId && !previousIds.has(messageId), 'Send must create a new native input');
+      const settled = await wait(async () => {
+        latest = await get('/api/pages/' + work);
+        return latest;
+      }, value => value.execution.status === 'idle'
+        && value.execution.turnId && value.execution.turnId !== previousTurn
+        && !value.execution.recoveryRequired && value.execution.pendingActions.length === 0
+        && value.messages.some(m => m.id === messageId && m.role === 'user'
+          && m.status === 'settled' && m.content === task)
+        && value.messages.some(m => !previousIds.has(m.id) && m.role === 'assistant'
+          && m.status === 'settled' && m.content === reply), 'settle exact original Work input: ' + task);
+      assert.equal(settled.messages.filter(m => m.id === messageId).length, 1);
+      assert.equal(settled.messages.filter(m => !previousIds.has(m.id) && m.role === 'assistant'
+        && m.content === reply).length, 1);
+      assert.deepEqual(settled.execution.webSources.items, [source]);
+      assert.equal((await get('/__web/status')).webRequests, 0);
+      // The durable reply must also be visible to the person, not just the API.
+      const result = settled.messages.find(m => !previousIds.has(m.id) && m.role === 'assistant'
+        && m.content === reply);
+      await page.locator('#message-' + result.id).getByText(reply, { exact: true }).waitFor();
+      return settled;
+    } catch (error) {
+      // Capture the first failed Send, even if the second Send is never reached.
+      // Do not retry or replay the user's message.
+      try { latest = await get('/api/pages/' + work); } catch {}
+      console.error('Original Work Send observation:', JSON.stringify({
+        task, messageId, admissionStatus, previousTurn, page: latest?.page,
+        execution: latest?.execution && {
+          turnId: latest.execution.turnId, status: latest.execution.status,
+          failureCode: latest.execution.failureCode, recoveryRequired: latest.execution.recoveryRequired,
+          pendingActions: latest.execution.pendingActions.map(a => ({ actionId: a.actionId, toolName: a.toolName }))
+        },
+        unsettledMessages: latest?.messages.filter(m => m.status !== 'settled').map(m => ({
+          id: m.id, role: m.role, status: m.status, content: m.content.slice(0, 200)
+        })),
+        recentMessages: latest?.messages.slice(-8).map(m => ({
+          id: m.id, role: m.role, status: m.status, content: m.content.slice(0, 300)
+        })), fixture: await get('/__web/status')
+      }));
+      throw error;
+    }
+  };
+  const recallReply = 'Recovered the original saved webpage observation.';
+  const settledInvalid = await sendAndSettle('Read an unsupported webpage.',
+    'This URL uses HTTP. Try a public HTTPS text page.');
+  assert.equal(settledInvalid.messages.filter(m => m.content === recallReply).length, 1);
+  const continued = await sendAndSettle('Recall the original webpage from saved history.', recallReply);
+  assert.equal(continued.messages.filter(m => m.content === recallReply).length, 2);
   checks.push('an unreadable URL has a useful visible reason; the existing source survives and the next message can continue');
   // A second, real native Work follows a public PDF source rather than making
   // the person download and reattach it. Only model and website HTTP are fixtures.
