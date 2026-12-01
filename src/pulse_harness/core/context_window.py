@@ -230,8 +230,14 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     if max_tokens < 1:
         raise ValueError("max_tokens must be positive")
     messages = tuple(messages)
-    total = sum(estimate_tokens(message) for message in messages)
-    if total <= max_tokens:
+    # Token estimates are positive. Once the recent suffix alone exceeds
+    # the budget, encoding older content cannot change the fit decision.
+    total = 0
+    for message in reversed(messages):
+        total += estimate_tokens(message)
+        if total > max_tokens:
+            break
+    else:
         return messages
     starts = _boundaries(messages)
     original = messages
@@ -277,6 +283,10 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # all eligible saved outputs paged. A long-lived page must not reparse
     # tool results from thousands of already-omitted turns every round.
     remaining = max_tokens - latest_cost - estimate_tokens(note)
+    # Reuse the exact costs of the admissible, possibly paged suffix. Any
+    # earlier start cannot fit even without the optional opening or reserve:
+    # every omitted message has a positive cost.
+    suffix = {latest: latest_cost}
     for index in range(latest - 1, -1, -1):
         if remaining <= 0:
             break
@@ -292,12 +302,12 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
             break
         older[index] = candidate
         remaining -= cost
+        suffix[index] = suffix[index + 1] + cost
     messages = tuple(older)
     pinned = (messages[0],) if messages[0].get("role") == "user" else ()
     fixed = sum(estimate_tokens(message) for message in pinned) + estimate_tokens(note)
-    suffix = [0] * (len(messages) + 1)
-    for index in range(len(messages) - 1, -1, -1):
-        suffix[index] = suffix[index + 1] + estimate_tokens(messages[index])
+    # A missing suffix cost is already too large to fit with the note.
+    outside_budget = max_tokens + 1
     # A saved opening may be larger than the current model window. Keep an
     # addressable, bounded preview of its actual beginning and final request
     # beside the current exchange, rather than losing the page's original
@@ -317,10 +327,10 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     reserve = (min(192, max_tokens // 10)
                if any(_saved_user_source(item) for item in recent) else 0)
     start = next((index for index in starts
-                  if fixed + suffix[index] + reserve <= max_tokens), None)
+                  if fixed + suffix.get(index, outside_budget) + reserve <= max_tokens), None)
     if start is None:
         start = next((index for index in starts
-                      if fixed + suffix[index] <= max_tokens), starts[-1])
+                      if fixed + suffix.get(index, outside_budget) <= max_tokens), starts[-1])
     if start <= len(pinned):
         return messages
     available = max(0, max_tokens - fixed - suffix[start])
