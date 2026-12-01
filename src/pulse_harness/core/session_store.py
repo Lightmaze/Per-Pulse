@@ -5799,7 +5799,18 @@ class HarnessStore:
                 row = self._action_row(action_request_id)
                 self._assert_action_scope(row, scope)
                 status = ActionStatus(row["status"])
-                self._validate_action_classification_rows_locked()
+                # BEGIN IMMEDIATE protects the same committed snapshot that
+                # the full database validator already checked. Reuse that
+                # proof only before any transaction-local write, and only
+                # if every external/schema/policy cookie still agrees.
+                # An untrusted snapshot keeps the original global scan.
+                base = self._transaction_base
+                if (
+                    base is None
+                    or self._db.total_changes != base[1]
+                    or self._transaction_cookies_locked() != base[2:]
+                ):
+                    self._validate_action_classification_rows_locked()
                 classification_row = self._action_classification_row(action_request_id)
                 if classification_row is None:
                     raise StoreUnavailable(
