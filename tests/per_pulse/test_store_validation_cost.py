@@ -167,3 +167,64 @@ def test_unsettled_turns_survive_recent_history_and_additive_index_upgrade(tmp_p
         assert indexes["turns_session_unsettled"] == 1
     finally:
         store.close()
+
+
+def test_turn_transcript_index_upgrades_long_work_without_changing_history(tmp_path):
+    path = tmp_path / "kernel.db"
+    first = _scope("first")
+    current = _scope("current")
+    session = _scope("")
+    foreign = HarnessScope("world", "subject", "other-session", 0, "owner",
+                           context_id="other-work", turn_id="current")
+    store = HarnessStore(path, max_events_per_session=16)
+    try:
+        store.create_session(first)
+        store.create_turn(first, "Original source")
+        source = store.append_transcript(first, role="user", content="Original source",
+                                         item_id="old-source")
+        store.set_turn_status(first, TurnStatus.CANCELLED)
+        for index in range(200):
+            scope = _scope(f"later-{index:03d}")
+            store.create_turn(scope, "Later work")
+            store.append_transcript(scope, role="user", content=f"Later work {index}",
+                                    item_id=f"later-{index}")
+            store.set_turn_status(scope, TurnStatus.CANCELLED)
+        store.create_turn(current, "Continue the work")
+        request = store.append_transcript(current, role="user", content="Continue the work",
+                                          item_id="current-request")
+        store.create_session(foreign)
+        store.create_turn(foreign, "Separate work")
+        unrelated = store.append_transcript(foreign, role="user", content="Separate work",
+                                            item_id="foreign-request")
+        history = store.transcript_rows(session)
+        assert len(history) == 202
+        assert store.transcript_rows(current) == (request,)
+    finally:
+        store.close()
+
+    # Opening an existing World upgrades its query index, not its transcript.
+    with sqlite3.connect(path) as old:
+        old.execute("DROP INDEX transcript_turn_seq")
+
+    store = HarnessStore(path, max_events_per_session=16)
+    try:
+        assert store.transcript_rows(session) == history
+        assert store.transcript_rows(first) == (source,)
+        assert store.transcript_rows(current) == (request,)
+        assert store.transcript_rows(foreign) == (unrelated,)
+        reply = store.append_transcript(current, role="assistant", content="Finished the work.",
+                                        item_id="current-reply")
+        assert store.transcript_rows(current, after_transcript_seq=request["transcript_seq"]) == (reply,)
+        assert store.transcript_rows(session) == (*history, reply)
+        with sqlite3.connect(path) as db:
+            # The exact native turn query must constrain both session and turn
+            # in the index, not filter 200 older turns after a session scan.
+            plan = db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM transcript_messages "
+                "WHERE session_id = ? AND transcript_seq > ? AND turn_id = ? "
+                "ORDER BY transcript_seq ASC", (current.session_id, 0, current.turn_id)
+            ).fetchall()
+            assert any("transcript_turn_seq" in row[3] and "turn_id=?" in row[3]
+                       for row in plan), plan
+    finally:
+        store.close()

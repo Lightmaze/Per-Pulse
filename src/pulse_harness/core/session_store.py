@@ -150,6 +150,11 @@ CREATE TABLE IF NOT EXISTS transcript_messages (
 CREATE INDEX IF NOT EXISTS transcript_session_seq
     ON transcript_messages(session_id, transcript_seq);
 
+-- Advice, review, accounting and result provenance read a single native turn.
+-- Do not walk the entire Work transcript to recover those receipts.
+CREATE INDEX IF NOT EXISTS transcript_turn_seq
+    ON transcript_messages(session_id, turn_id, transcript_seq);
+
 CREATE TABLE IF NOT EXISTS events (
     event_id TEXT PRIMARY KEY,
     item_id TEXT NOT NULL,
