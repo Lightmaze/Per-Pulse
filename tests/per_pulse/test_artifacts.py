@@ -176,11 +176,10 @@ def test_successful_file_result_has_native_source_and_survives_restart(tmp_path,
 
 
 def test_existing_world_reindexes_action_history_and_still_delivers_old_file(tmp_path, monkeypatch):
-    """An a37 World opens its Work results without sorting its lifetime of actions.
+    """An existing World finds old file effects amid later read-only work.
 
-    Remove only the new index after a real file effect, simulating a World
-    created before this schema optimization. Startup must rebuild the index;
-    the original Kernel action and file bytes remain the authority.
+    Drop the additive indexes after real file effects and native reads.
+    Startup must rebuild them; the original action and bytes remain authoritative.
     """
     import sqlite3
 
@@ -195,8 +194,28 @@ def test_existing_world_reindexes_action_history_and_still_delivers_old_file(tmp
         artifact_id = _approve(execution, work)
         db_path = client.app.state.pages.runtime.kernel_service.store.path
 
+    # Continue the very same Work with real reads of its original artifact.
+    # The provider choices are scripted, but every read passes through the Kernel.
+    read_factory = _factory(monkeypatch, {"READ_SOURCE": {"path": "report.txt"}}, requests,
+                            tool_name="read_file", tool_call_id="fixture-source-read")
+    with _client(tmp_path, model_factory=read_factory, allow_workspace_actions=True) as client:
+        execution = client.app.state.pages.execution
+        store = client.app.state.pages.runtime.kernel_service.store
+        scope = execution._scope(work)
+        for index in range(24):
+            previous = execution.snapshot(work)["turnId"]
+            response = client.post(f"/api/pages/{work}/messages",
+                                   json={"content": f"READ_SOURCE {index}"})
+            assert response.status_code in {200, 201, 202}, response.text
+            _wait(execution, work, lambda view: view["turnId"] != previous
+                  and view["status"] == "idle")
+        reads = store.actions_for_session(scope, tool_name="read_file")
+        assert len(reads) == 24
+        assert all(action.status.value == "succeeded" and action.result_delivered for action in reads)
+
     with sqlite3.connect(db_path) as connection:
         connection.execute("DROP INDEX IF EXISTS actions_session_status_recent")
+        connection.execute("DROP INDEX IF EXISTS actions_session_status_tool_recent")
 
     request_count = len(requests)
     with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
@@ -213,10 +232,28 @@ def test_existing_world_reindexes_action_history_and_still_delivers_old_file(tmp
                 "ORDER BY updated_at DESC, action_request_id DESC LIMIT ?",
                 (scope.session_id, "succeeded", "z", "z", "z", 257),
             )]
+            tool_columns = [row[2] for row in store._db.execute(
+                "PRAGMA index_info(actions_session_status_tool_recent)"
+            )]
+            for tool in ("mutate_file", "run_command", "web_read"):
+                tool_plan = [row[3] for row in store._db.execute(
+                    "EXPLAIN QUERY PLAN SELECT * FROM actions "
+                    "WHERE session_id = ? AND status = ? AND tool_name = ? "
+                    "AND (updated_at, action_request_id) < (?, ?) "
+                    "ORDER BY updated_at DESC, action_request_id DESC LIMIT ?",
+                    (scope.session_id, "succeeded", tool, "z", "z", 257),
+                )]
+                assert any("actions_session_status_tool_recent" in detail
+                           and "tool_name=?" in detail for detail in tool_plan), tool_plan
+                assert not any("TEMP B-TREE" in detail for detail in tool_plan), tool_plan
         assert columns == ["session_id", "status", "updated_at", "action_request_id"]
+        assert tool_columns == ["session_id", "status", "tool_name", "updated_at", "action_request_id"]
         assert any("actions_session_status_recent" in detail for detail in plan), plan
         assert not any("TEMP B-TREE FOR ORDER BY" in detail for detail in plan), plan
 
+        page = client.get(f"/api/pages/{work}")
+        assert page.status_code == 200
+        assert [item["id"] for item in page.json()["artifacts"]] == [artifact_id]
         listed = client.get(f"/api/pages/{work}/artifacts")
         assert listed.status_code == 200
         assert [item["id"] for item in listed.json()["artifacts"]] == [artifact_id]

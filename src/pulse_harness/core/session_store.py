@@ -227,6 +227,10 @@ CREATE INDEX IF NOT EXISTS actions_status ON actions(status);
 -- by (updated_at, id). Keep that keyset scan bounded as a World grows.
 CREATE INDEX IF NOT EXISTS actions_session_status_recent
     ON actions(session_id, status, updated_at DESC, action_request_id DESC);
+-- A Work may read thousands of files after its last write or web observation.
+-- Seek the requested tool before walking its receipt history.
+CREATE INDEX IF NOT EXISTS actions_session_status_tool_recent
+    ON actions(session_id, status, tool_name, updated_at DESC, action_request_id DESC);
 
 CREATE TABLE IF NOT EXISTS action_terminals (
     action_request_id TEXT PRIMARY KEY REFERENCES actions(action_request_id),
@@ -6977,8 +6981,8 @@ class HarnessStore:
                 )
                 parameters.extend((f"$.{key}", f"$.output.{key}", value))
             if before is not None:
-                query += " AND (updated_at < ? OR (updated_at = ? AND action_request_id < ?))"
-                parameters.extend((before[0], before[0], before[1]))
+                query += " AND (updated_at, action_request_id) < (?, ?)"
+                parameters.extend(before)
             query += " ORDER BY updated_at DESC, action_request_id DESC"
             if limit is not None:
                 query += " LIMIT ?"
