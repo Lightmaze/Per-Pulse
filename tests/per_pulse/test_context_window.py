@@ -396,3 +396,45 @@ def test_omitted_user_previews_never_create_addresses_for_unsaved_messages():
     result = fit_context(messages, 1_600)
     assert result[0]["content"] == OMITTED_NOTE
     assert sum(estimate_tokens(item) for item in result) <= 1_600
+
+
+def test_long_work_fitting_does_not_reencode_omitted_source_bodies(monkeypatch):
+    """A continuing Work retains its exact projected decisions as history grows."""
+    from pulse_harness.core import context_window
+
+    opening = _user("Compare the source records and deliver a finished file.")
+    initial = [opening, _answer("Starting the comparison.")]
+    old = _turns(2000, size=2048)
+    recent = _turns(12, size=500)
+    for index, message in enumerate(recent, 9001):
+        message["message_id"] = f"recent-{index}"
+        message["transcript_seq"] = index
+    current = [
+        _user("Use the corrected figures and finish the report."),
+        _call("active-read"),
+        {**_result("active-read", 18000), "message_id": "saved-active-read",
+         "transcript_seq": 9100},
+    ]
+    budget = 1600
+    expected = fit_context([*initial, *recent, *current], budget)
+    original = tuple(dict(item) for item in current)
+    older_ids = {id(message) for message in old}
+    estimated_old = 0
+    original_estimate = context_window.estimate_tokens
+
+    def estimate(message):
+        nonlocal estimated_old
+        if id(message) in older_ids:
+            estimated_old += 1
+        return original_estimate(message)
+
+    monkeypatch.setattr(context_window, "estimate_tokens", estimate)
+    fitted = fit_context([*initial, *old, *recent, *current], budget)
+    assert estimated_old == 0
+    assert fitted == expected
+    assert sum(map(original_estimate, fitted)) <= budget
+    assert opening in fitted
+    assert current[0] in fitted
+    assert current[1] in fitted
+    assert json.loads(fitted[-1]["content"])["output"]["context_window"]["message_id"] == "saved-active-read"
+    assert tuple(current) == original
