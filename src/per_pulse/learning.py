@@ -7,6 +7,7 @@ source message, user correction, or evidence of improved model behavior.
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pulse_harness.core.errors import RedactionRequired, ScopeConflict
 from pulse_system.service.posture import experience_content_fields
 
@@ -115,6 +116,53 @@ class PageLearning:
             "excerpt": selected["excerpt"], "instruction": selected["instruction"],
         }
 
+    def _saved_opening_in_predecessor(self, scope, front, origin):
+        """Recognize the actual opening of a saved-source Work across succession.
+
+        Older Worlds have no initialMessageId for saved experiences. Their
+        first user input is still in the native causal ledger. Read at most
+        one input per committed predecessor, never the rest of the history.
+        """
+        subject = getattr(scope, "engram_id", None)
+        if subject is None:
+            return False
+        runtime = self.pages.runtime
+        ledger = runtime.causal_ledger
+        predecessors = ledger.committed_history_lineage(runtime.world_id, subject)[1:]
+        if not predecessors:
+            return False
+        initial_id = origin.get("initialMessageId")
+        if isinstance(initial_id, str):
+            opening = ledger.get_event(initial_id)
+            return bool(opening is not None
+                        and opening.world_id == runtime.world_id
+                        and opening.center_id == front.center_id
+                        and opening.engram_id in predecessors)
+        # Compatibility with saved-source Works created before the opening
+        # pointer was recorded. The first input must contain the exact
+        # selected experience envelope, not a later mention of its ID.
+        for predecessor in reversed(predecessors):
+            events = ledger.list_events(
+                world_id=runtime.world_id, engram_id=predecessor,
+                center_id=front.center_id, kind="stimulus", source="user", limit=1,
+            )
+            if not events:
+                continue
+            _, _, envelope = (events[0].content or "").partition("\n")
+            marker, _, payload = envelope.partition("\n")
+            if marker not in {"WEB_EXPERIENCE_JSON", "READING_EXPERIENCE_JSON",
+                              "COMMAND_EXPERIENCE_JSON", "LESSON_EXPERIENCE_JSON",
+                              "RESULT_EXPERIENCE_JSON"}:
+                return False
+            try:
+                packet, _ = json.JSONDecoder().raw_decode(payload)
+            except ValueError:
+                return False
+            return (isinstance(packet, dict)
+                    and packet.get("id") == origin["experienceId"]
+                    and packet.get("revision") == origin["experienceRevision"])
+        return False
+
     def decision_source(self, scope):
         """Get host-verified source status for the next native Work decision.
 
@@ -159,6 +207,9 @@ class PageLearning:
             else:
                 if current["revision"] == status["currentRevision"]:
                     status["selected"] = current
+                    if (status["status"] == "current"
+                            and self._saved_opening_in_predecessor(scope, front, origin)):
+                        status["openingInPredecessor"] = True
                 else:
                     status["status"] = "unavailable"
         return status

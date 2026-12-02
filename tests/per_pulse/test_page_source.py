@@ -3,6 +3,7 @@
 Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 import json
+import pytest
 from per_pulse.page_source import source_content, source_presentation, PREFIX, DIVIDER
 from test_pages import client_for, new_page, send, http_factory, wait_for
 
@@ -223,5 +224,146 @@ def test_selected_opening_guides_native_work_after_succession_and_restart(tmp_pa
         assert returned["sourcePageId"] == work_id
         assert returned["sourceMessageId"] == result.result_event_id
         assert returned["reportedArtifact"]["artifactId"] == artifact["id"]
+    finally:
+        pages.runtime.close()
+
+
+@pytest.mark.parametrize("legacy_origin", [False, True], ids=["opening-pointer", "legacy-ledger"])
+def test_saved_experience_guides_native_work_after_succession_and_restart(tmp_path, monkeypatch, legacy_origin):
+    """Restore a still-current shared correction, including older World origins."""
+    import httpx
+    from per_pulse.service import PageService
+    from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+    from test_native_report_sources import activate
+
+    monkeypatch.setenv("SAVED_SUCCESSION_FIXTURE_KEY", "explicit-synthetic")
+    lesson = "Use the playable amber preview instead of the intake form."
+    correction = "PRIVATE_SOURCE_CORRECTION: let visitors try the preview."
+    private_reply = "PRIVATE_SOURCE_REPLY: the first view is an intake form."
+    continuation = "Finish the deliverable and return the file."
+    stage = {"value": "opening"}
+    decision_requests = []
+    work_context = None
+
+    def factory(scope):
+        def respond(request):
+            messages = json.loads(request.content)["messages"]
+            text = json.dumps(messages)
+            latest = max(i for i, row in enumerate(messages) if row["role"] == "user")
+            current = messages[latest:]
+            results = [json.loads(row["content"]) for row in current if row["role"] == "tool"]
+            delta, reason = {"content": private_reply if stage["value"] == "opening"
+                             else "A completed synthetic reply."}, "stop"
+            if "WORK_MATERIAL_JSON" in text:
+                delta = {"content": "PASS"}
+            elif stage["value"] in {"current", "withdrawn"} and scope.context_id == work_context:
+                if not results:
+                    decision_requests.append(messages)
+                    available = ("SELECTED_SOURCE_STATUS_JSON" in text
+                                 and "currentSelection" in text and lesson in text)
+                    withheld = ("SELECTED_SOURCE_STATUS_JSON" in text
+                                and "withdrawn" in text and "currentSelection" not in text
+                                 )
+                    content = ("Playable amber preview.\n" if available else
+                               "Shared guidance withdrawn.\n" if withheld else "Intake form.\n")
+                    name, args = "mutate_file", {
+                        "path": stage["value"] + "-deliverable.txt",
+                        "expected_digest": None, "content": content,
+                    }
+                elif len(results) == 1:
+                    assert results[0]["status"] == "succeeded", results
+                    name, args = "work", {"op": "report", "kind": "result",
+                        "note": "The deliverable is finished.",
+                        "artifact_id": results[0]["output"]["action_request_id"]}
+                else:
+                    assert results[-1]["status"] == "succeeded", results
+                    name = None
+                if name is not None:
+                    delta = {"tool_calls": [{"index": 0, "id": f"saved-{stage['value']}-{len(results)}",
+                        "type": "function", "function": {"name": name,
+                        "arguments": json.dumps(args)}}]}
+                    reason = "tool_calls"
+            payload = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://fixture.invalid/chat/completions", "saved-succession-fixture",
+            credential_env="SAVED_SUCCESSION_FIXTURE_KEY"), transport=httpx.MockTransport(respond))
+
+    def open_pages():
+        return PageService(tmp_path, model_factory=factory, posture=True,
+                           allow_workspace_actions=True, auto_apply_edits=True)
+
+    pages = open_pages()
+    try:
+        original = pages.create_page("Original design", "Design the first screen.")
+        source_page = original["page"]["id"]
+        outcome = activate(pages, source_page, original["initialMessageId"])
+        followup = pages.send(source_page, correction)
+        activate(pages, source_page, followup["messageId"])
+        record = pages.learning.create(source_page, {
+            "sourceMessageId": outcome.result_event_id,
+            "feedbackMessageId": followup["messageId"],
+            "title": "Playable preview", "lesson": lesson,
+            "conditions": {"all": ["The central experience is available."]},
+            "counterexamples": ["Mandatory registration."],
+            "shift": {"understanding": "Identify the visitor\'s first useful interaction.",
+                      "candidates": "Prefer the playable preview.",
+                      "delivery": "Return a preview the visitor can try."},
+            "scope": "subject",
+        })["experience"]
+        stage["value"] = "selected"
+        created = pages.create_page("Later deliverable", "Prepare the selected deliverable.",
+            source_page_id=source_page, source_experience_id=record["id"])
+        work_id = created["page"]["id"]
+        work_context = "work:" + pages._front(work_id).center_id
+        activate(pages, work_id, created["initialMessageId"])
+        assert pages._state["origins"][work_id]["initialMessageId"] == created["initialMessageId"]
+        # Reproduce a previously shipped origin without this pointer. Keep
+        # the real opening event and its selected revision in the World.
+        if legacy_origin:
+            pages._state["origins"][work_id].pop("initialMessageId")
+            pages._save()
+        home = activate(pages, "home", pages.send("home", "Home checkpoint.")["messageId"])
+        runtime = pages.runtime
+        predecessor = runtime.continuity_engram_id
+        prepared = runtime._mgr.prepare_succession(
+            predecessor, parent_event_id=home.result_event_id,
+            runtime_fence=runtime._current_runtime_fence())
+        successor = runtime._mgr.commit_succession(
+            prepared, runtime_fence=runtime._current_runtime_fence()).new_id
+        assert successor != predecessor
+    finally:
+        pages.runtime.close()
+
+    pages = open_pages()
+    try:
+        assert pages.runtime.continuity_engram_id == successor
+        for state, expected in (("current", "Playable amber preview.\n"),
+                                ("withdrawn", "Shared guidance withdrawn.\n")):
+            if state == "withdrawn":
+                pages.learning.revise(source_page, record["id"], record["revision"], {"active": False})
+            stage["value"] = state
+            result = activate(pages, work_id, pages.send(work_id, continuation)["messageId"])
+            pages.runtime._native_work.drain()
+            sent = json.dumps(decision_requests[-1])
+            assert "SELECTED_SOURCE_STATUS_JSON" in sent
+            assert "context-window:omitted" not in sent
+            assert correction not in sent and private_reply not in sent
+            if state == "current":
+                assert "currentSelection" in sent and lesson in sent
+            else:
+                assert "withdrawn" in sent and "currentSelection" not in sent
+            artifact = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                            if row["path"] == state + "-deliverable.txt")
+            assert pages.artifacts.read(work_id, artifact["id"])["content"] == expected
+            report = next(row for row in pages.runtime.storage.native_work_requests(limit=32)
+                          if row["arguments"].get("artifact_id") == artifact["id"])
+            assert report["status"] == "delivered"
+            returned = next(row for row in pages.view("home")["messages"] if row["id"] == report["event_id"])
+            assert returned["sourcePageId"] == work_id
+            assert returned["sourceMessageId"] == result.result_event_id
+            assert returned["reportedArtifact"]["artifactId"] == artifact["id"]
+        assert len(decision_requests) == 2
     finally:
         pages.runtime.close()
