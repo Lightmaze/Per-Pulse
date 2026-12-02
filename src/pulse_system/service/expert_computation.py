@@ -73,7 +73,7 @@ def _literal_task_terms(text: str) -> tuple[str, ...]:
     return tuple((first + latin + chinese[3:])[:6])
 
 
-def _task_terms(request, *, previous_task=None) -> tuple[str, ...]:
+def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, ...]:
     """Offer cues for the current purpose, with limited continuity for revisions.
 
     A long user message can contain source material followed by the actual
@@ -82,8 +82,9 @@ def _task_terms(request, *, previous_task=None) -> tuple[str, ...]:
     user task; borrow a few missing cues from that task only. These are
     retrieval candidates, not a resolution of intent or authority.
     """
-    tasks = (row.get("content", "") for row in reversed(request.messages)
-             if row.get("role") == "user")
+    tasks = (iter(user_tasks) if user_tasks is not None else
+             (row.get("content", "") for row in reversed(request.messages)
+              if row.get("role") == "user"))
     latest = next(tasks, "")
     if not isinstance(latest, str):
         return ()
@@ -172,10 +173,17 @@ class ExpertRuntime:
         histories. The original text stays in its native transcript; only
         bounded literal cues select eligible experience materials.
         """
+        scopes = None
+
+        def own_scopes():
+            nonlocal scopes
+            if scopes is None:
+                scopes = (self.history_scopes(request.scope)[:256]
+                          if self.history_scopes is not None else ())
+            return scopes
+
         def previous_task():
-            if self.history_scopes is None:
-                return ""
-            for ancestor in self.history_scopes(request.scope)[1:256]:
+            for ancestor in own_scopes()[1:]:
                 try:
                     rows = main_store.search_transcript(
                         ancestor, "", role="user", limit=1, newest_first=True)
@@ -187,7 +195,21 @@ class ExpertRuntime:
                     return rows[0]["content"]
             return ""
 
-        return _task_terms(request, previous_task=previous_task)
+        # A content-free native reentry does not append a user message.
+        # Compaction can retain an old opening while dropping the most recent
+        # real user task. Use the last two durable user inputs in this same
+        # history center for retrieval cues, without injecting their text into
+        # the model request or treating an internal notice as user authority.
+        user_tasks = None
+        item_ids = {row.get("item_id") for row in request.messages}
+        if ("context-window:omitted" in item_ids
+                and "internal-input:" + request.scope.turn_id in item_ids
+                and own_scopes()):
+            rows = main_store.search_transcript(
+                own_scopes()[0], "", role="user", limit=2, newest_first=True,
+                exclude_turn_id=request.scope.turn_id)
+            user_tasks = tuple(row["content"] for row in rows)
+        return _task_terms(request, previous_task=previous_task, user_tasks=user_tasks)
 
     def posture_materials(self, scope, *, task_terms=()):
         if self.posture_memory is None:
