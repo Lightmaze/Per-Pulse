@@ -2323,33 +2323,7 @@ class TurnRunner:
             },
             "tool result",
         )
-        content = json.dumps(
-            result_payload,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        TranscriptStore(self.store).append(
-            scope,
-            role="tool",
-            content=content,
-            item_id=f"tool-result:{persisted.action_request_id}",
-        )
-        self.store.deliver_action_result(scope, persisted.action_request_id)
-        self._append_event(
-            scope,
-            event_type="turn.tool_result",
-            phase="tool",
-            status=result.status,
-            payload={
-                **result_payload,
-            },
-            event_id=f"tool-result-event:{persisted.action_request_id}",
-            item_id=f"tool-result-event-item:{persisted.action_request_id}",
-            action_request_id=persisted.action_request_id,
-            approval_id=result.approval_id,
-            operation_id=result.operation_id,
-        )
+        self.store.publish_tool_result(scope, persisted.action_request_id, result_payload)
 
     def _load_continuation_calls(self, scope: HarnessScope) -> tuple[_PersistedToolCall, ...]:
         self._validate_assistant_transcript_authority(scope.session_scope())

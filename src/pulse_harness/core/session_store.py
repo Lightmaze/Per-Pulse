@@ -6207,6 +6207,15 @@ class HarnessStore:
                 )
                 return self._action_from_row(updated)
 
+    def _mark_action_result_delivered_locked(self, row: sqlite3.Row) -> bool:
+        if bool(row["result_delivered"]):
+            return False
+        self._db.execute(
+            "UPDATE actions SET result_delivered = 1, revision = revision + 1, updated_at = ? WHERE action_request_id = ?",
+            (utc_now(), row["action_request_id"]),
+        )
+        return True
+
     def deliver_action_result(self, scope: HarnessScope, action_request_id: str) -> bool:
         """Mark a result as delivered exactly once to the model transcript."""
 
@@ -6216,13 +6225,55 @@ class HarnessStore:
                 self._assert_action_scope(row, scope)
                 if not ActionStatus(row["status"]).terminal:
                     raise InvalidTransition("cannot deliver a non-terminal action")
-                if bool(row["result_delivered"]):
-                    return False
-                self._db.execute(
-                    "UPDATE actions SET result_delivered = 1, revision = revision + 1, updated_at = ? WHERE action_request_id = ?",
-                    (utc_now(), action_request_id),
+                return self._mark_action_result_delivered_locked(row)
+
+    def publish_tool_result(
+        self, scope: HarnessScope, action_request_id: str, payload: Mapping[str, Any],
+    ) -> None:
+        """Publish a terminal receipt, delivery marker and observer event atomically.
+
+        The terminal action has already been persisted; this does not execute
+        or settle an effect. A retry uses the same transcript and event IDs.
+        """
+        content = json.dumps(
+            dict(payload), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+        clean_content, redacted, truncated = bound_text(content, self.max_payload_bytes)
+        with self._lock:
+            with self._transaction():
+                row = self._action_row(action_request_id)
+                self._assert_action_scope(row, scope)
+                if not ActionStatus(row["status"]).terminal:
+                    raise InvalidTransition("cannot deliver a non-terminal action")
+                if (payload.get("action_request_id") != action_request_id
+                        or payload.get("status") != row["status"]):
+                    raise IdempotencyConflict("tool result does not match its terminal action")
+                self._append_transcript_locked(
+                    scope,
+                    role="tool",
+                    clean_content=clean_content,
+                    redacted=redacted,
+                    truncated=truncated,
+                    message_id=f"tool-result:{action_request_id}",
+                    parent_item_id=None,
+                    content_digest=digest_json(clean_content),
                 )
-                return True
+                self._mark_action_result_delivered_locked(row)
+                self._append_event_locked(
+                    EventDraft(
+                        scope=scope,
+                        event_type="turn.tool_result",
+                        source="harness",
+                        phase="tool",
+                        status=row["status"],
+                        payload=dict(payload),
+                        event_id=f"tool-result-event:{action_request_id}",
+                        item_id=f"tool-result-event-item:{action_request_id}",
+                        action_request_id=action_request_id,
+                        approval_id=row["approval_id"],
+                        operation_id=row["operation_id"],
+                    )
+                )
 
     def _approval_from_row(self, row: sqlite3.Row) -> ApprovalRecord:
         decision = row["decision"]
