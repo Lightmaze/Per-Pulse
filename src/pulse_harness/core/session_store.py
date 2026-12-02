@@ -4500,7 +4500,9 @@ class HarnessStore:
         status: TurnStatus,
         *,
         expected_revision: int | None = None,
+        record_event: bool = False,
     ) -> HarnessTurn:
+        """Change a turn's status, optionally publishing its native event atomically."""
         with self._lock:
             with self._transaction():
                 row = self._assert_turn_scope(scope)
@@ -4534,6 +4536,21 @@ class HarnessStore:
                         scope.turn_id,
                     ),
                 )
+                if record_event:
+                    next_revision = revision + 1
+                    self._append_event_locked(
+                        EventDraft(
+                            scope=scope,
+                            event_type="turn.status",
+                            source="harness",
+                            phase="turn",
+                            status=status.value,
+                            payload={"status": status.value, "revision": next_revision},
+                            event_id=f"turn-status:{scope.turn_id}:{next_revision}",
+                            item_id=f"turn-status-item:{scope.turn_id}:{next_revision}",
+                            created_at=now,
+                        )
+                    )
                 return self._turn_from_row(self._turn_row(scope.session_id, scope.turn_id))
 
     @staticmethod
