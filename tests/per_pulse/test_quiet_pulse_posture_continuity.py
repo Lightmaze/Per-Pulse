@@ -192,3 +192,50 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch)
         time.sleep(0.15)
         assert len(decisions) == 1
         assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == 1
+
+
+def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
+    from types import SimpleNamespace
+
+    from pulse_harness.core import HarnessScope, HarnessStore
+    from pulse_system.service.expert_computation import ExpertRuntime
+
+    scope = HarnessScope("world", "subject", "session", 0, "owner",
+                         context_id="work:current")
+    store = HarnessStore(tmp_path / "history.db")
+    expert = ExpertRuntime(tmp_path / "expert.db", guard=lambda: None,
+                           history_scopes=lambda current: (scope,))
+    try:
+        store.create_session(scope)
+
+        def saved(turn_id, prompt):
+            turn = scope.for_turn(turn_id)
+            store.create_turn(turn, prompt)
+            store.append_transcript(turn, role="user", content=prompt,
+                                    item_id="user-prompt:" + turn_id)
+            return turn
+
+        saved("actual-task", "Prepare the interactive onboarding prototype for delivery.")
+        for index in range(12):
+            saved("legacy-pulse-" + str(index), "")
+        quiet = saved("quiet-current", "")
+        raw = store.search_transcript(scope, "", role="user", limit=2,
+                                      newest_first=True, exclude_turn_id=quiet.turn_id)
+        assert [row["content"] for row in raw] == ["", ""]
+        for messages in (
+            [{"role": "user", "content": "", "item_id": "user-prompt:quiet-current"}],
+            [{"role": "system", "content": "Omitted history",
+              "item_id": "context-window:omitted"}],
+        ):
+            request = SimpleNamespace(scope=quiet, messages=messages)
+            assert "onboarding" in expert.task_terms(request, store)
+
+        fresh = saved("fresh", "Check the quarterly inventory totals.")
+        request = SimpleNamespace(scope=fresh, messages=[
+            {"role": "user", "content": "Check the quarterly inventory totals.",
+             "item_id": "user-prompt:fresh"}])
+        cues = expert.task_terms(request, store)
+        assert "inventory" in cues and "onboarding" not in cues
+    finally:
+        expert.close()
+        store.close()

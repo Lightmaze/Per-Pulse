@@ -186,7 +186,8 @@ class ExpertRuntime:
             for ancestor in own_scopes()[1:]:
                 try:
                     rows = main_store.search_transcript(
-                        ancestor, "", role="user", limit=1, newest_first=True)
+                        ancestor, "", role="user", limit=1, newest_first=True,
+                        nonempty_only=True)
                 except ScopeConflict as exc:
                     if not str(exc).startswith("unknown session:"):
                         raise
@@ -195,20 +196,28 @@ class ExpertRuntime:
                     return rows[0]["content"]
             return ""
 
-        # A content-free native reentry does not append a user message.
-        # Compaction can retain an old opening while dropping the most recent
-        # real user task. Use the last two durable user inputs in this same
-        # history center for retrieval cues, without injecting their text into
-        # the model request or treating an internal notice as user authority.
+        # Ordinary quiet Pulse is admitted with an empty native turn prompt.
+        # Its legacy user-prompt row is not a new user purpose. Compacted
+        # internal reentry can likewise lose the actual task. Retrieve bounded
+        # cues from this history center, never historical instruction text.
         user_tasks = None
-        item_ids = {row.get("item_id") for row in request.messages}
-        if ("context-window:omitted" in item_ids
-                and "internal-input:" + request.scope.turn_id in item_ids
-                and own_scopes()):
-            rows = main_store.search_transcript(
-                own_scopes()[0], "", role="user", limit=2, newest_first=True,
-                exclude_turn_id=request.scope.turn_id)
-            user_tasks = tuple(row["content"] for row in rows)
+        if self.history_scopes is not None and request.scope.turn_id:
+            turn_id = request.scope.turn_id
+            prompt_id = "user-prompt:" + turn_id
+            item_ids = {row.get("item_id") for row in request.messages}
+            compacted = "context-window:omitted" in item_ids
+            internal = compacted and "internal-input:" + turn_id in item_ids
+            blank_input = any(
+                row.get("item_id") == prompt_id and row.get("role") == "user"
+                and row.get("content") == "" for row in request.messages)
+            if compacted and not internal and prompt_id not in item_ids:
+                blank_input = main_store.get_turn(request.scope).prompt == ""
+            if (blank_input or internal) and own_scopes():
+                rows = main_store.search_transcript(
+                    own_scopes()[0], "", role="user", limit=2,
+                    newest_first=True, exclude_turn_id=turn_id,
+                    nonempty_only=True)
+                user_tasks = tuple(row["content"] for row in rows)
         return _task_terms(request, previous_task=previous_task, user_tasks=user_tasks)
 
     def posture_materials(self, scope, *, task_terms=()):
