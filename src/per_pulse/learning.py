@@ -136,7 +136,18 @@ class PageLearning:
         origin = state.get("origins", {}).get(front.id, {})
         status = self.source_status(front.id, origin=origin)
         if status is None:
-            return self._selected_message_source(front.id, origin, state)
+            selected = self._selected_message_source(front.id, origin, state)
+            if selected is not None:
+                opening = runtime.causal_ledger.get_event(selected["id"])
+                subject = getattr(scope, "engram_id", None)
+                if (opening is not None and subject is not None
+                        and opening.engram_id != subject
+                        and opening.engram_id in runtime.causal_ledger.committed_history_lineage(
+                            runtime.world_id, subject)):
+                    # A successor has a fresh native transcript. It may never
+                    # emit a window-omission marker for this original opening.
+                    selected["openingInPredecessor"] = True
+            return selected
         if status["status"] in {"current", "revised"}:
             try:
                 current = self.selected_saved_observation(
