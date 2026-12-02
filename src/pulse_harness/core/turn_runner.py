@@ -2479,15 +2479,9 @@ class TurnRunner:
         current = self.store.get_turn(scope)
         if current.status is status:
             return
-        updated = self.store.set_turn_status(scope, status, expected_revision=current.revision)
-        self._append_event(
-            scope,
-            event_type="turn.status",
-            phase="turn",
-            status=status.value,
-            payload={"status": status.value, "revision": updated.revision},
-            event_id=f"turn-status:{scope.turn_id}:{updated.revision}",
-            item_id=f"turn-status-item:{scope.turn_id}:{updated.revision}",
+        # Keep the status and its replay event in one durable transaction.
+        self.store.set_turn_status(
+            scope, status, expected_revision=current.revision, record_event=True,
         )
 
     def _append_delta(
