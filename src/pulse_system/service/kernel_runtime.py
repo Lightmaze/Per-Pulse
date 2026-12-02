@@ -696,7 +696,7 @@ class KernelHarnessRuntime:
                 self.expert = ExpertRuntime(
                     ":memory:" if self.db_path == ":memory:" else self.db_path + ".expert.sqlite3",
                     guard=self._check, posture_memory=self.posture_memory,
-                    expert_active=self._expert_enabled,
+                    expert_active=self._expert_enabled, history_scopes=self._own_history_scopes,
                 )
             self.kernel = _WorldKernelService(
                 self.db_path, self.workspace, self.checkpoint_root, guard=self._check,

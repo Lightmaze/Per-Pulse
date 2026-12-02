@@ -73,7 +73,7 @@ def _literal_task_terms(text: str) -> tuple[str, ...]:
     return tuple((first + latin + chinese[3:])[:6])
 
 
-def _task_terms(request) -> tuple[str, ...]:
+def _task_terms(request, *, previous_task=None) -> tuple[str, ...]:
     """Offer cues for the current purpose, with limited continuity for revisions.
 
     A long user message can contain source material followed by the actual
@@ -102,7 +102,11 @@ def _task_terms(request) -> tuple[str, ...]:
         if isinstance(previous, str):
             # The new request gets the first slots; previous task cues can
             # recover its object without making historical text a directive.
-            return tuple(dict.fromkeys(current + bounded_terms(previous)[:3]))[:6]
+            current = tuple(dict.fromkeys(current + bounded_terms(previous)[:3]))[:6]
+        if len(current) < 3 and previous_task is not None:
+            inherited = previous_task()
+            if isinstance(inherited, str):
+                current = tuple(dict.fromkeys(current + bounded_terms(inherited)[:3]))[:6]
     return current
 
 
@@ -119,7 +123,8 @@ def _fork_scope(source, identity):
 
 
 class ExpertRuntime:
-    def __init__(self, path, *, guard, posture_memory=None, expert_active=True):
+    def __init__(self, path, *, guard, posture_memory=None, expert_active=True,
+                 history_scopes=None):
         self.mode = os.environ.get("P_PULSE_EXPERT_MODE", "semantic")
         if self.mode not in {"semantic", "retrieval_baseline"}:
             raise ValueError("P_PULSE_EXPERT_MODE must be semantic or retrieval_baseline")
@@ -127,6 +132,7 @@ class ExpertRuntime:
             raise ValueError("posture experience requires P_PULSE_EXPERT_MODE=semantic")
         self.posture_memory = posture_memory
         self.expert_active = expert_active
+        self.history_scopes = history_scopes
         self.store = ExpertStore(path)
         self.guard, self.trace = guard, None
         self.selected_source_material = None
@@ -158,6 +164,30 @@ class ExpertRuntime:
         self.selected_source_projections = (
             projections if projections is not None else lambda scope: (reader(scope),)
         )
+
+    def task_terms(self, request, main_store):
+        """Recover cues when a short follow-up has lost its preceding Work task.
+
+        Use the host-owned committed history, never delegated or sibling
+        histories. The original text stays in its native transcript; only
+        bounded literal cues select eligible experience materials.
+        """
+        def previous_task():
+            if self.history_scopes is None:
+                return ""
+            for ancestor in self.history_scopes(request.scope)[1:256]:
+                try:
+                    rows = main_store.search_transcript(
+                        ancestor, "", role="user", limit=1, newest_first=True)
+                except ScopeConflict as exc:
+                    if not str(exc).startswith("unknown session:"):
+                        raise
+                    continue
+                if rows:
+                    return rows[0]["content"]
+            return ""
+
+        return _task_terms(request, previous_task=previous_task)
 
     def posture_materials(self, scope, *, task_terms=()):
         if self.posture_memory is None:
@@ -348,7 +378,7 @@ class _Advisor:
             if len(admitted) >= 2:
                 return None
         posture_packet = self.runtime.posture_materials(
-            scope, task_terms=_task_terms(request))
+            scope, task_terms=self.runtime.task_terms(request, self.main_store))
         has_posture = bool(posture_packet and posture_packet["episodes"])
         if not self.runtime.expert_active and not has_posture:
             if posture_packet and posture_packet["eligible_count"]:
@@ -498,7 +528,7 @@ class _PostureReviewer:
         # informed the pre-action decision. A cue-free recent shortlist can
         # evict an older, relevant lesson before the deliverable is reviewed.
         posture_packet = self.runtime.posture_materials(
-            request.scope, task_terms=_task_terms(request))
+            request.scope, task_terms=self.runtime.task_terms(request, self.main_store))
         if not posture_packet or not posture_packet["episodes"]:
             return ResponseReview(receipt={"plugin": "expert_computation", "mode": "semantic",
                                            "checkpoint": "delivery",
