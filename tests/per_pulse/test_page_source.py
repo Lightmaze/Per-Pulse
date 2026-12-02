@@ -3,6 +3,7 @@
 Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 import json
+import pytest
 from per_pulse.page_source import source_content, source_presentation, PREFIX, DIVIDER
 from test_pages import client_for, new_page, send, http_factory, wait_for
 
@@ -227,7 +228,8 @@ def test_selected_opening_guides_native_work_after_succession_and_restart(tmp_pa
         pages.runtime.close()
 
 
-def test_saved_experience_guides_native_work_after_succession_and_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_origin", [False, True], ids=["opening-pointer", "legacy-ledger"])
+def test_saved_experience_guides_native_work_after_succession_and_restart(tmp_path, monkeypatch, legacy_origin):
     """Restore a still-current shared correction, including older World origins."""
     import httpx
     from per_pulse.service import PageService
@@ -305,7 +307,9 @@ def test_saved_experience_guides_native_work_after_succession_and_restart(tmp_pa
             "title": "Playable preview", "lesson": lesson,
             "conditions": {"all": ["The central experience is available."]},
             "counterexamples": ["Mandatory registration."],
-            "shift": {"candidates": "Prefer the playable preview."},
+            "shift": {"understanding": "Identify the visitor\'s first useful interaction.",
+                      "candidates": "Prefer the playable preview.",
+                      "delivery": "Return a preview the visitor can try."},
             "scope": "subject",
         })["experience"]
         stage["value"] = "selected"
@@ -317,8 +321,9 @@ def test_saved_experience_guides_native_work_after_succession_and_restart(tmp_pa
         assert pages._state["origins"][work_id]["initialMessageId"] == created["initialMessageId"]
         # Reproduce a previously shipped origin without this pointer. Keep
         # the real opening event and its selected revision in the World.
-        pages._state["origins"][work_id].pop("initialMessageId")
-        pages._save()
+        if legacy_origin:
+            pages._state["origins"][work_id].pop("initialMessageId")
+            pages._save()
         home = activate(pages, "home", pages.send("home", "Home checkpoint.")["messageId"])
         runtime = pages.runtime
         predecessor = runtime.continuity_engram_id
