@@ -203,7 +203,11 @@ class SelectedSourceTurnAdvisor:
             and message["content"].startswith(OMITTED_NOTE)
             for message in request.messages
         )
-        context = source_context(source, include_current=history_omitted)
+        def project(selected):
+            return source_context(selected, include_current=(
+                history_omitted or bool(selected and selected.get("openingInPredecessor"))))
+
+        context = project(source)
         previous_invoked = False
         try:
             previous = None
@@ -236,7 +240,7 @@ class SelectedSourceTurnAdvisor:
             latest = self._read_source(request.scope)
             if latest != source:
                 source = latest
-                context = source_context(source, include_current=history_omitted)
+                context = project(source)
                 if previous is not None:
                     previous = TurnAdvice(receipt={
                         **previous.receipt,

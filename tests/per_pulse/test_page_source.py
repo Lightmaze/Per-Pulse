@@ -126,3 +126,102 @@ def test_selected_result_source_survives_compaction_and_world_restart(tmp_path):
         pages._state["messageOrigins"].pop(created["initialMessageId"])
         pages._save()
         assert pages.learning.decision_source(scope) is None
+
+
+def test_selected_opening_guides_native_work_after_succession_and_restart(tmp_path, monkeypatch):
+    """A fresh successor transcript must not drop the user's selected task source."""
+    import httpx
+    from per_pulse.service import PageService
+    from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+    from test_native_report_sources import activate
+
+    monkeypatch.setenv("SELECTED_SUCCESSION_FIXTURE_KEY", "explicit-synthetic")
+    excerpt = "Use the amber variant rather than the blue variant."
+    private = "PRIVATE_HOME_UNSELECTED_TEXT"
+    continuation = "Finish the comparison and return the file."
+    finished = "Selected amber variant.\n"
+    decision_requests = []
+    stage = {"value": "opening"}
+
+    def factory(scope):
+        def respond(request):
+            messages = json.loads(request.content)["messages"]
+            latest = max(i for i, row in enumerate(messages) if row["role"] == "user")
+            current = messages[latest:]
+            results = [json.loads(row["content"]) for row in current if row["role"] == "tool"]
+            delta, reason = {"content": "A brief synthetic reply without the selected details."}, "stop"
+            if stage["value"] == "continuation" and scope.context_id == work_context:
+                if not results:
+                    decision_requests.append(messages)
+                    text = json.dumps(messages)
+                    available = ("SELECTED_MESSAGE_SOURCE_JSON" in text and excerpt in text
+                                 and "Prepare the selected comparison." in text)
+                    name, args = "mutate_file", {
+                        "path": "selected-comparison.txt", "expected_digest": None,
+                        "content": finished if available else "Unselected blue variant.\n",
+                    }
+                elif len(results) == 1:
+                    assert results[0]["status"] == "succeeded", results
+                    name, args = "work", {"op": "report", "kind": "result",
+                        "note": "The selected comparison is finished.",
+                        "artifact_id": results[0]["output"]["action_request_id"]}
+                else:
+                    assert results[-1]["status"] == "succeeded", results
+                    name = None
+                if name is not None:
+                    delta = {"tool_calls": [{"index": 0, "id": f"selection-{len(results)}",
+                        "type": "function", "function": {"name": name,
+                        "arguments": json.dumps(args)}}]}
+                    reason = "tool_calls"
+            payload = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://fixture.invalid/chat/completions", "selected-succession-fixture",
+            credential_env="SELECTED_SUCCESSION_FIXTURE_KEY"), transport=httpx.MockTransport(respond))
+
+    pages = PageService(tmp_path, model_factory=factory,
+                        allow_workspace_actions=True, auto_apply_edits=True)
+    try:
+        original = pages.send("home", private)
+        home_result = activate(pages, "home", original["messageId"])
+        created = pages.create_page("Selected comparison", "Prepare the selected comparison.",
+            source_page_id="home", source_message_id=original["messageId"], source_excerpt=excerpt)
+        work_id = created["page"]["id"]
+        work_context = "work:" + pages._front(work_id).center_id
+        activate(pages, work_id, created["initialMessageId"])
+        runtime = pages.runtime
+        predecessor = runtime.continuity_engram_id
+        # Summarize Home, deliberately not the selected Work.
+        prepared = runtime._mgr.prepare_succession(
+            predecessor, parent_event_id=home_result.result_event_id,
+            runtime_fence=runtime._current_runtime_fence())
+        successor = runtime._mgr.commit_succession(
+            prepared, runtime_fence=runtime._current_runtime_fence()).new_id
+        assert successor != predecessor
+    finally:
+        pages.runtime.close()
+
+    pages = PageService(tmp_path, model_factory=factory,
+                        allow_workspace_actions=True, auto_apply_edits=True)
+    try:
+        assert pages.runtime.continuity_engram_id == successor
+        stage["value"] = "continuation"
+        result = activate(pages, work_id, pages.send(work_id, continuation)["messageId"])
+        pages.runtime._native_work.drain()
+        assert len(decision_requests) == 1
+        sent = json.dumps(decision_requests[0])
+        assert "SELECTED_MESSAGE_SOURCE_JSON" in sent and excerpt in sent
+        assert "context-window:omitted" not in sent
+        assert private not in sent
+        artifact, = pages.artifacts.snapshot(work_id)["artifacts"]
+        assert pages.artifacts.read(work_id, artifact["id"])["content"] == finished
+        report, = [row for row in pages.runtime.storage.native_work_requests(limit=32)
+                   if row["arguments"]["op"] == "report"]
+        assert report["status"] == "delivered"
+        returned = next(row for row in pages.view("home")["messages"] if row["id"] == report["event_id"])
+        assert returned["sourcePageId"] == work_id
+        assert returned["sourceMessageId"] == result.result_event_id
+        assert returned["reportedArtifact"]["artifactId"] == artifact["id"]
+    finally:
+        pages.runtime.close()
