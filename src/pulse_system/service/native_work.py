@@ -468,11 +468,24 @@ class NativeWork:
             if output_action is None:
                 raise ScopeConflict('reported file action is unavailable for source ordering')
 
+        # Both observation and output may precede a committed succession.
+        # Read only the same Work's native sessions, never delegated history.
+        history_scopes = tuple(
+            scope if subject == scope.engram_id
+            else r.harness.scope_for(subject, scope.context_id)
+            for subject in lineage
+        )
+        generations = {subject: index for index, subject in enumerate(lineage)}
+
         def read_precedes_output(read) -> bool:
             if output_action is None:
                 return True
             if not read.terminal_at:
                 return False
+            if read.scope.engram_id != output_action.scope.engram_id:
+                # Committed succession fences the predecessor before the
+                # successor admits work. Use that order even at equal clocks.
+                return generations[read.scope.engram_id] > generations[output_action.scope.engram_id]
             if read.terminal_at < output_action.created_at:
                 return True
             if read.terminal_at > output_action.created_at:
@@ -517,23 +530,34 @@ class NativeWork:
         if read_action_id is not None:
             # Delivery revalidates the exact observation selected during
             # preparation, rather than substituting a later matching read.
-            read_scope = store.action_scope_for_session(scope, read_action_id)
-            read = store.get_action(read_scope, read_action_id)
-            if verified(read):
-                return receipt(read)
+            for session in history_scopes:
+                try:
+                    read_scope = store.action_scope_for_session(session, read_action_id)
+                    read = store.get_action(read_scope, read_action_id)
+                except ScopeConflict:
+                    continue
+                if verified(read):
+                    return receipt(read)
+                break
         else:
-            before = None
-            while True:
-                reads = store.actions_for_session(
-                    scope, status=ActionStatus.SUCCEEDED, limit=64, before=before,
-                    tool_name='read_file',
-                    argument_matches={'path': source['path'], 'expected_digest': source['sha256']})
-                for read in reversed(reads):
-                    if verified(read):
-                        return receipt(read)
-                if len(reads) < 64:
-                    break
-                before = (reads[0].updated_at, reads[0].action_request_id)
+            for session in history_scopes:
+                before = None
+                while True:
+                    try:
+                        reads = store.actions_for_session(
+                            session, status=ActionStatus.SUCCEEDED, limit=64, before=before,
+                            tool_name='read_file',
+                            argument_matches={'path': source['path'], 'expected_digest': source['sha256']})
+                    except ScopeConflict as error:
+                        if str(error).startswith('unknown session:'):
+                            break
+                        raise
+                    for read in reversed(reads):
+                        if verified(read):
+                            return receipt(read)
+                    if len(reads) < 64:
+                        break
+                    before = (reads[0].updated_at, reads[0].action_request_id)
         raise ScopeConflict('read the original file with its expected digest before attributing it')
 
     def _owned_file_history(self, subject: str, front,

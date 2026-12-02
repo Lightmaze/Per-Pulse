@@ -12,6 +12,8 @@ import os
 import statistics
 import time
 
+import pytest
+
 from per_pulse.service import PageService, PulseSettings
 from pulse_harness.core import session_store
 from pulse_harness.core.turn_runner import TurnRunner
@@ -763,6 +765,127 @@ def test_long_work_keeps_its_original_input_through_delivery(tmp_path, monkeypat
         home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
         assert home["inputArtifact"]["artifactId"] == original["id"]
         third.artifacts.undo(target_id, result["id"])
+        home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
+        assert home["reportedArtifact"]["undone"] is True
+        assert home["inputArtifact"]["undone"] is False
+    finally:
+        third.runtime.close()
+
+
+@pytest.mark.parametrize("output_before_succession", [False, True])
+def test_work_reports_original_input_across_committed_succession(
+        tmp_path, monkeypatch, output_before_succession):
+    """A completed Work can deliver its actual source after subject rotation."""
+    fixture = WorkFixture(monkeypatch.setenv)
+
+    def open_world():
+        return PageService(
+            tmp_path, model_factory=fixture.factory, posture=False,
+            allow_workspace_actions=True, auto_apply_edits=True,
+            pulse=PulseSettings(enabled=False),
+        )
+
+    first = open_world()
+    try:
+        fixture.plan = [
+            ("mutate_file", {"path": "original.md", "expected_digest": None,
+                             "content": "Use the north entrance.\n"}),
+            ("mutate_file", {"path": "later.md", "expected_digest": None,
+                             "content": "Unrelated later reading.\n"}),
+        ]
+        source = first.create_page("Original source Work", "Save the two source files.")
+        source_id = source["page"]["id"]
+        _activate(first, source["initialMessageId"])
+        originals = {a["path"]: a for a in first.artifacts.snapshot(source_id)["artifacts"]}
+        original, later = originals["original.md"], originals["later.md"]
+
+        write = ("mutate_file", {"path": "deliverable.md", "expected_digest": None,
+                                 "content": "Enter through the north entrance.\n"})
+        fixture.plan = [("read_file", {"path": original["path"],
+                                      "expected_digest": original["sha256"]})]
+        if output_before_succession:
+            fixture.plan.append(write)
+        target = first.create_page("Continuing Work", "Read the original source and continue.")
+        target_id = target["page"]["id"]
+        result = _activate(first, target["initialMessageId"])
+        assert fixture.outcomes[0]["output"]["content"] == "Use the north entrance.\n"
+        assert all(row["status"] == "succeeded" for row in fixture.outcomes)
+        runtime = first.runtime
+        predecessor = runtime.continuity_engram_id
+        scope = first.execution._scope(target_id).session_scope()
+        read, = runtime.kernel_service.store.actions_for_session(scope, tool_name="read_file")
+        assert read.result_delivered
+        read_id = read.action_request_id
+        # Succession itself makes a model call for the generation summary.
+        # Do not let the previous Work's tool plan run again in that turn.
+        fixture.plan = []
+        prepared = runtime._mgr.prepare_succession(
+            predecessor, parent_event_id=result.id,
+            runtime_fence=runtime._current_runtime_fence())
+        successor = runtime._mgr.commit_succession(
+            prepared, runtime_fence=runtime._current_runtime_fence()).new_id
+        assert runtime.world.get_task_front(target_id).focal_engram_id == successor
+        assert fixture.outcomes == [], "The summary must not repeat the source read"
+        original_reads = runtime.kernel_service.store.actions_for_session(
+            scope, tool_name="read_file")
+        assert [row.action_request_id for row in original_reads] == [read_id]
+    finally:
+        first.runtime.close()
+
+    second = open_world()
+    try:
+        assert second.runtime.continuity_engram_id == successor
+        if not output_before_succession:
+            fixture.plan = [write]
+            sent = second.send(target_id, "Finish the file from the original source.")
+            _activate(second, sent["messageId"])
+            assert fixture.outcomes[0]["status"] == "succeeded"
+        output, = second.artifacts.snapshot(target_id)["artifacts"]
+        fixture.plan = [
+            ("read_file", {"path": later["path"], "expected_digest": later["sha256"]}),
+            ("work", {"op": "report", "kind": "result", "note": "Incorrect later source.",
+                      "artifact_path": output["path"], "input_file_work_id": source_id,
+                      "input_file_artifact_id": later["id"]}),
+            ("work", {"op": "report", "kind": "result", "note": "Completed sourced file.",
+                      "artifact_path": output["path"], "input_file_work_id": source_id,
+                      "input_file_artifact_id": original["id"]}),
+        ]
+        sent = second.send(target_id, "Deliver the existing file and its actual source.")
+        _activate(second, sent["messageId"])
+        assert fixture.outcomes[0]["status"] == "succeeded"
+        assert fixture.outcomes[1]["status"] != "succeeded"
+        assert fixture.outcomes[2]["status"] == "succeeded", fixture.outcomes
+        second.runtime._native_work.drain()
+        report, = [r for r in second.runtime.storage.native_work_requests(limit=32)
+                   if r["arguments"]["op"] == "report"]
+        assert report["status"] == "delivered"
+        # Prove that only the unrelated late read occurred in the successor,
+        # and that the report identifies the one original predecessor read.
+        successor_scope = second.execution._scope(target_id).session_scope()
+        successor_reads = second.runtime.kernel_service.store.actions_for_session(
+            successor_scope, tool_name="read_file")
+        assert [row.arguments["path"] for row in successor_reads] == [later["path"]]
+        predecessor_reads = second.runtime.kernel_service.store.actions_for_session(
+            scope, tool_name="read_file")
+        assert [row.action_request_id for row in predecessor_reads] == [read_id]
+        assert report["input_file_source"]["read_action_id"] == read_id
+        home = next(row for row in second.view("home")["messages"] if row["id"] == report["event_id"])
+        assert home["inputArtifact"]["artifactId"] == original["id"]
+        assert home["reportedArtifact"]["artifactId"] == output["id"]
+        assert second.artifacts.download(target_id, output["id"])["content"] == (
+            b"Enter through the north entrance.\n")
+    finally:
+        second.runtime.close()
+
+    third = open_world()
+    try:
+        home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
+        assert home["inputArtifact"]["artifactId"] == original["id"]
+        assert third.artifacts.download(source_id, original["id"])["content"] == (
+            b"Use the north entrance.\n")
+        assert third.artifacts.download(target_id, output["id"])["content"] == (
+            b"Enter through the north entrance.\n")
+        third.artifacts.undo(target_id, output["id"])
         home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
         assert home["reportedArtifact"]["undone"] is True
         assert home["inputArtifact"]["undone"] is False
