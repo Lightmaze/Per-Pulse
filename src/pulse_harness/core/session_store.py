@@ -4977,14 +4977,17 @@ class HarnessStore:
     def search_transcript(
         self, scope: HarnessScope, query: str, *, after_seq: int = 0,
         limit: int = 6, exclude_turn_id: str = "", role: str | None = None,
-        excluded_tool_names: tuple[str, ...] = (),
+        excluded_tool_names: tuple[str, ...] = (), newest_first: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """Read saved discussion or explicitly selected tool results.
 
         Literal, case-sensitive substring search. The caller authorizes each
         source session; this method never performs a global/cross-scope search.
         Current-turn exclusion prevents recall results from searching themselves.
+        The host can ask for the latest saved row without walking the history.
         """
+        if type(newest_first) is not bool:
+            raise ValueError("history ordering must be boolean")
         if not isinstance(query, str) or len(query) > 256:
             raise ValueError("history query must be text of at most 256 characters")
         if type(after_seq) is not int or not 0 <= after_seq < 2**63:
@@ -4999,8 +5002,9 @@ class HarnessStore:
             rows = self._db.execute(
                 "SELECT m.* FROM transcript_messages m " + join +
                 " WHERE m.session_id = ? AND " + selection +
-                " AND m.transcript_seq > ? AND m.turn_id != ? AND instr(m.content, ?) > 0 "
-                "ORDER BY m.transcript_seq LIMIT ?",
+                " AND m.transcript_seq > ? AND m.turn_id != ? AND instr(m.content, ?) > 0 " +
+                ("ORDER BY m.transcript_seq DESC LIMIT ?" if newest_first else
+                 "ORDER BY m.transcript_seq LIMIT ?"),
                 (scope.session_id, *selected, after_seq, exclude_turn_id, query, limit),
             ).fetchall()
             result = []
