@@ -816,12 +816,19 @@ def test_work_reports_original_input_across_committed_succession(
         read, = runtime.kernel_service.store.actions_for_session(scope, tool_name="read_file")
         assert read.result_delivered
         read_id = read.action_request_id
+        # Succession itself makes a model call for the generation summary.
+        # Do not let the previous Work's tool plan run again in that turn.
+        fixture.plan = []
         prepared = runtime._mgr.prepare_succession(
             predecessor, parent_event_id=result.id,
             runtime_fence=runtime._current_runtime_fence())
         successor = runtime._mgr.commit_succession(
             prepared, runtime_fence=runtime._current_runtime_fence()).new_id
         assert runtime.world.get_task_front(target_id).focal_engram_id == successor
+        assert fixture.outcomes == [], "The summary must not repeat the source read"
+        original_reads = runtime.kernel_service.store.actions_for_session(
+            scope, tool_name="read_file")
+        assert [row.action_request_id for row in original_reads] == [read_id]
     finally:
         first.runtime.close()
 
@@ -852,6 +859,15 @@ def test_work_reports_original_input_across_committed_succession(
         report, = [r for r in second.runtime.storage.native_work_requests(limit=32)
                    if r["arguments"]["op"] == "report"]
         assert report["status"] == "delivered"
+        # Prove that only the unrelated late read occurred in the successor,
+        # and that the report identifies the one original predecessor read.
+        successor_scope = second.execution._scope(target_id).session_scope()
+        successor_reads = second.runtime.kernel_service.store.actions_for_session(
+            successor_scope, tool_name="read_file")
+        assert [row.arguments["path"] for row in successor_reads] == [later["path"]]
+        predecessor_reads = second.runtime.kernel_service.store.actions_for_session(
+            scope, tool_name="read_file")
+        assert [row.action_request_id for row in predecessor_reads] == [read_id]
         assert report["input_file_source"]["read_action_id"] == read_id
         home = next(row for row in second.view("home")["messages"] if row["id"] == report["event_id"])
         assert home["inputArtifact"]["artifactId"] == original["id"]
