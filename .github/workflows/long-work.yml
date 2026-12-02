@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'fix/long-work-434-atomic-status'
+      - 'fix/long-work-435-atomic-status'
     paths:
       - '.github/workflows/long-work.yml'
 
