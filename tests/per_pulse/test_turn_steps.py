@@ -15,7 +15,9 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from pulse_harness.core import HarnessScope, HarnessStore, TurnStatus
+from pulse_harness.core import (
+    ActionClassification, ActionStatus, HarnessScope, HarnessStore, TerminalOutcome, TurnStatus,
+)
 from per_pulse.app import create_app
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
 
@@ -60,6 +62,14 @@ def test_steps_are_listed_while_the_turn_works_and_cleared_after(tmp_path, monke
             started = [event for event in store.replay(scope, limit=128).events
                        if event.event_type == "turn.status"]
             assert [event.payload["status"] for event in started] == ["model_streaming"]
+            action, = store.actions_for_turn(scope)
+            assert action.status is ActionStatus.SUCCEEDED and action.result_delivered
+            receipt, = [row for row in store.transcript_rows(scope)
+                        if row["item_id"] == f"tool-result:{action.action_request_id}"]
+            result_event, = [event for event in store.replay(scope, limit=128).events
+                             if event.event_type == "turn.tool_result"]
+            assert json.loads(receipt["content"]) == dict(result_event.payload)
+            assert result_event.action_request_id == action.action_request_id
             execution = client.get(f"/api/pages/{page_id}/execution").json()
             assert execution["status"] == "working"
             assert execution["steps"] == [{
@@ -120,3 +130,65 @@ def test_status_and_replay_event_commit_together_across_restart(tmp_path, monkey
         events = [event for event in store.replay(scope).events if event.event_type == "turn.status"]
         assert len(events) == 1
         assert events[0].payload == {"status": "model_streaming", "revision": updated.revision}
+
+
+def test_tool_receipt_publication_rolls_back_and_retries_without_repeating_effect(tmp_path, monkeypatch):
+    path = tmp_path / "kernel.db"
+    scope = HarnessScope("world", "subject", "session", 0, "owner",
+                         context_id="work", turn_id="turn")
+    action_id = "read-source"
+    payload = {
+        "tool_call_id": "read-call", "action_request_id": action_id,
+        "status": "succeeded", "output": {"text": "Original source"},
+        "error_code": None,
+    }
+
+    def assert_publication(store, published):
+        action = store.get_action(scope, action_id)
+        assert action.status is ActionStatus.SUCCEEDED
+        assert action.result_delivered is published
+        rows = [row for row in store.transcript_rows(scope)
+                if row["item_id"] == f"tool-result:{action_id}"]
+        events = [event for event in store.replay(scope).events
+                  if event.event_type == "turn.tool_result"]
+        assert len(rows) == len(events) == int(published)
+        if published:
+            assert json.loads(rows[0]["content"]) == payload == dict(events[0].payload)
+            assert events[0].action_request_id == action_id
+
+    with HarnessStore(path) as store:
+        store.create_session(scope)
+        store.create_turn(scope, "Read the source.")
+        store.create_action(
+            scope, action_request_id=action_id, tool_name="read_file",
+            arguments={"path": "source.txt"}, requires_approval=False,
+            classification=ActionClassification.READ_ONLY_NOT_REQUIRED,
+        )
+        store.claim_action_start(scope, action_id)
+        store.mark_action_running(scope, action_id)
+        store.terminal_action(scope, action_id, TerminalOutcome.SUCCEEDED,
+                              result={"text": "Original source"})
+        append = store._append_event_locked
+
+        def fail_after_receipt_event(draft):
+            event = append(draft)
+            if draft.event_type == "turn.tool_result":
+                raise RuntimeError("injected receipt publication failure")
+            return event
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_append_event_locked", fail_after_receipt_event)
+            with pytest.raises(RuntimeError, match="injected receipt publication failure"):
+                store.publish_tool_result(scope, action_id, payload)
+        assert_publication(store, False)
+
+    with HarnessStore(path) as store:
+        assert_publication(store, False)
+        store.publish_tool_result(scope, action_id, payload)
+        revision = store.get_action(scope, action_id).revision
+        store.publish_tool_result(scope, action_id, payload)
+        assert store.get_action(scope, action_id).revision == revision
+        assert_publication(store, True)
+
+    with HarnessStore(path) as store:
+        assert_publication(store, True)
