@@ -73,7 +73,7 @@ def _literal_task_terms(text: str) -> tuple[str, ...]:
     return tuple((first + latin + chinese[3:])[:6])
 
 
-def _task_terms(request, *, previous_task=None) -> tuple[str, ...]:
+def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, ...]:
     """Offer cues for the current purpose, with limited continuity for revisions.
 
     A long user message can contain source material followed by the actual
@@ -82,8 +82,9 @@ def _task_terms(request, *, previous_task=None) -> tuple[str, ...]:
     user task; borrow a few missing cues from that task only. These are
     retrieval candidates, not a resolution of intent or authority.
     """
-    tasks = (row.get("content", "") for row in reversed(request.messages)
-             if row.get("role") == "user")
+    tasks = (iter(user_tasks) if user_tasks is not None else
+             (row.get("content", "") for row in reversed(request.messages)
+              if row.get("role") == "user"))
     latest = next(tasks, "")
     if not isinstance(latest, str):
         return ()
@@ -172,13 +173,21 @@ class ExpertRuntime:
         histories. The original text stays in its native transcript; only
         bounded literal cues select eligible experience materials.
         """
+        scopes = None
+
+        def own_scopes():
+            nonlocal scopes
+            if scopes is None:
+                scopes = (self.history_scopes(request.scope)[:256]
+                          if self.history_scopes is not None else ())
+            return scopes
+
         def previous_task():
-            if self.history_scopes is None:
-                return ""
-            for ancestor in self.history_scopes(request.scope)[1:256]:
+            for ancestor in own_scopes()[1:]:
                 try:
                     rows = main_store.search_transcript(
-                        ancestor, "", role="user", limit=1, newest_first=True)
+                        ancestor, "", role="user", limit=1, newest_first=True,
+                        nonempty_only=True)
                 except ScopeConflict as exc:
                     if not str(exc).startswith("unknown session:"):
                         raise
@@ -187,7 +196,29 @@ class ExpertRuntime:
                     return rows[0]["content"]
             return ""
 
-        return _task_terms(request, previous_task=previous_task)
+        # Ordinary quiet Pulse is admitted with an empty native turn prompt.
+        # Its legacy user-prompt row is not a new user purpose. Compacted
+        # internal reentry can likewise lose the actual task. Retrieve bounded
+        # cues from this history center, never historical instruction text.
+        user_tasks = None
+        if self.history_scopes is not None and request.scope.turn_id:
+            turn_id = request.scope.turn_id
+            prompt_id = "user-prompt:" + turn_id
+            item_ids = {row.get("item_id") for row in request.messages}
+            compacted = "context-window:omitted" in item_ids
+            internal = compacted and "internal-input:" + turn_id in item_ids
+            blank_input = any(
+                row.get("item_id") == prompt_id and row.get("role") == "user"
+                and row.get("content") == "" for row in request.messages)
+            if compacted and not internal and prompt_id not in item_ids:
+                blank_input = main_store.get_turn(request.scope).prompt == ""
+            if (blank_input or internal) and own_scopes():
+                rows = main_store.search_transcript(
+                    own_scopes()[0], "", role="user", limit=2,
+                    newest_first=True, exclude_turn_id=turn_id,
+                    nonempty_only=True)
+                user_tasks = tuple(row["content"] for row in rows)
+        return _task_terms(request, previous_task=previous_task, user_tasks=user_tasks)
 
     def posture_materials(self, scope, *, task_terms=()):
         if self.posture_memory is None:

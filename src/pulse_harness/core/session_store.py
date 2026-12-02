@@ -4978,6 +4978,7 @@ class HarnessStore:
         self, scope: HarnessScope, query: str, *, after_seq: int = 0,
         limit: int = 6, exclude_turn_id: str = "", role: str | None = None,
         excluded_tool_names: tuple[str, ...] = (), newest_first: bool = False,
+        nonempty_only: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """Read saved discussion or explicitly selected tool results.
 
@@ -4985,9 +4986,12 @@ class HarnessStore:
         source session; this method never performs a global/cross-scope search.
         Current-turn exclusion prevents recall results from searching themselves.
         The host can ask for the latest saved row without walking the history.
+        Empty legacy pulse prompts can be excluded before applying the limit.
         """
         if type(newest_first) is not bool:
             raise ValueError("history ordering must be boolean")
+        if type(nonempty_only) is not bool:
+            raise ValueError("nonempty_only must be boolean")
         if not isinstance(query, str) or len(query) > 256:
             raise ValueError("history query must be text of at most 256 characters")
         if type(after_seq) is not int or not 0 <= after_seq < 2**63:
@@ -5003,6 +5007,7 @@ class HarnessStore:
                 "SELECT m.* FROM transcript_messages m " + join +
                 " WHERE m.session_id = ? AND " + selection +
                 " AND m.transcript_seq > ? AND m.turn_id != ? AND instr(m.content, ?) > 0 " +
+                ("AND m.content != '' " if nonempty_only else "") +
                 ("ORDER BY m.transcript_seq DESC LIMIT ?" if newest_first else
                  "ORDER BY m.transcript_seq LIMIT ?"),
                 (scope.session_id, *selected, after_seq, exclude_turn_id, query, limit),
