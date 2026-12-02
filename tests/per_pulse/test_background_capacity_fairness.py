@@ -75,15 +75,17 @@ def test_background_budget_rejection_does_not_hide_same_context_user(scheduler_w
     complete(plan)
 
 
-def test_admitted_background_still_excludes_same_context_user(scheduler_world):
+@pytest.mark.parametrize("user_priority", [0.7, 0.8, 1.0])
+def test_ready_user_takes_same_context_slot_and_background_resumes(scheduler_world, user_priority):
     scheduler, enqueue, complete, work, _other, _life = scheduler_world
     background = enqueue(work, 0.8)
-    user = enqueue(work, 0.7, user=True)
+    user = enqueue(work, user_priority, user=True)
     plan = scheduler.plan([background, user], budget=2, tick=1, background_budget=1)
-    assert plan.admitted_event_ids == (background.event_id,)
+    assert plan.admitted_event_ids == (user.event_id,)
+    assert plan.eligible_count == 2 and plan.deferred_count == 1
     complete(plan)
-    next_plan = scheduler.plan([user], budget=2, tick=2, background_budget=1)
-    assert next_plan.admitted_event_ids == (user.event_id,)
+    next_plan = scheduler.plan([background], budget=2, tick=2, background_budget=1)
+    assert next_plan.admitted_event_ids == (background.event_id,)
     complete(next_plan)
 
 

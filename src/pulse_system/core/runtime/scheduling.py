@@ -567,6 +567,17 @@ class DurableCenterScheduler:
         budget: int,
         background_budget: int | None = None,
     ) -> tuple[tuple[_ScoredCandidate, CenterScheduleReason], ...]:
+        # A ready user-owned turn takes the next free slot in its own history
+        # center. Keep the autonomous candidate queued; an already dispatched
+        # turn is excluded by the engine before planning, never interrupted.
+        # Other contexts keep the existing score, lane and debt policy.
+        foreground_keys = {
+            row.candidate.execution_key for row in candidates if row.candidate.foreground
+        }
+        candidates = tuple(
+            row for row in candidates
+            if row.candidate.foreground or row.candidate.execution_key not in foreground_keys
+        )
         selected: list[tuple[_ScoredCandidate, CenterScheduleReason]] = []
         selected_events: set[str] = set()
         selected_execution_keys: set[tuple[str, str]] = set()
