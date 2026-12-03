@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from functools import partial
 import hashlib
 import ipaddress
 import json
@@ -15,8 +16,11 @@ import tempfile
 import time
 from typing import Any, TYPE_CHECKING
 from urllib.request import getproxies, proxy_bypass_environment
+from weakref import WeakValueDictionary
 
 import httpx
+
+from .domain import ActionCancelledBeforeStart
 
 if TYPE_CHECKING:
     from .python_sandbox import PythonSandbox
@@ -44,6 +48,7 @@ class ActionExecutor:
         if not self.root.is_dir():
             raise ValueError("The action root must be a directory")
         self.python_sandbox = python_sandbox
+        self._write_lanes: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
     def tool_definitions(self) -> list[dict[str, Any]]:
         def tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -103,8 +108,9 @@ class ActionExecutor:
     async def execute(self, name: str, arguments: dict) -> dict:
         if not isinstance(arguments, dict):
             raise ValueError("Action arguments must be an object")
-        file_actions = {"list_files": self._list_files, "read_file": self._read_file,
-                        "write_file": self._write_file}
+        if name == "write_file":
+            return await self._ordered_write(**arguments)
+        file_actions = {"list_files": self._list_files, "read_file": self._read_file}
         if name in file_actions:
             return await asyncio.to_thread(file_actions[name], **arguments)
         if name == "fetch_url":
@@ -112,6 +118,30 @@ class ActionExecutor:
         if name == "alarm":
             return await self._alarm(**arguments)
         raise ValueError(f"Unknown action: {name}")
+
+    async def _ordered_write(self, path: str, content: str) -> dict:
+        target = self._path(path)
+        lane = self._write_lanes.get(target)
+        if lane is None:
+            lane = self._write_lanes[target] = asyncio.Lock()
+        try:
+            await lane.acquire()
+        except asyncio.CancelledError:
+            raise ActionCancelledBeforeStart("Stopped before the file write was submitted") from None
+        try:
+            # Submission is the effect boundary. After it, cancellation cannot
+            # stop the thread: retain both the worker and this target's lane
+            # until the physical write returns its actual receipt or failure.
+            operation = asyncio.get_running_loop().run_in_executor(
+                None, partial(self._write_file, target.relative_to(self.root).as_posix(), content))
+            while not operation.done():
+                try:
+                    await asyncio.shield(operation)
+                except asyncio.CancelledError:
+                    continue
+            return operation.result()
+        finally:
+            lane.release()
 
     def _path(self, path: str) -> Path:
         if not isinstance(path, str) or not path or "\x00" in path:

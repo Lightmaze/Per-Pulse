@@ -12,7 +12,7 @@ import time
 import uuid
 from typing import Any
 
-from .domain import ActionOutcomeUnknown, sample_activity, validate_policy
+from .domain import ActionCancelledBeforeStart, ActionOutcomeUnknown, sample_activity, validate_policy
 from .store import Store
 
 
@@ -389,6 +389,8 @@ class Runtime:
             else:
                 try:
                     result = task.result()
+                except ActionCancelledBeforeStart as exc:
+                    self.store.transition_action(action_id, "cancelled", {"reason": str(exc)})
                 except ActionOutcomeUnknown as exc:
                     result = exc.result if exc.result is not None else {"reason": str(exc)}
                     try:

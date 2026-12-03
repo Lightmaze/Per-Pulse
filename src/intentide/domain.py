@@ -24,6 +24,10 @@ class ActionOutcomeUnknown(RuntimeError):
         self.result = result
 
 
+class ActionCancelledBeforeStart(RuntimeError):
+    """The executor confirms cancellation before submitting any side effect."""
+
+
 def validate_policy(options: Any) -> list[dict[str, Any]]:
     """Return independent, normalized activity choices or reject bad input."""
     if not isinstance(options, list) or not 1 <= len(options) <= 64:

@@ -370,3 +370,45 @@ def test_execution_identity_survives_unknown_outcome_and_cleanup_is_indexed(tmp_
             reopened.record_execution("python", execution)
     finally:
         reopened.close()
+
+
+def test_migration_reopens_only_old_unconfirmed_create_cleanup_and_preserves_outcome(tmp_path):
+    path = tmp_path / "life.db"
+    base = {
+        "backend": "docker-runsc", "version": 1, "owner": "synthetic-owner",
+        "name": "intentide-python-synthetic", "image_ref": "python@sha256:" + "a" * 64,
+        "image_id": "sha256:" + "b" * 64, "container_id": None,
+        "input_sha256": {"test.py": "c" * 64}, "phase": "cleaned", "cleanup_pending": False,
+    }
+    variants = {"legacy": {}, "known-id": {"container_id": "d" * 64},
+                "explicit-rejection": {"create_rejected": True},
+                "current-protocol": {"version": 2, "create_rejected": True}}
+    store = Store(path)
+    for identity, changes in variants.items():
+        store.commit(store.load(), actions=[{**action(identity), "name": "run_python"}])
+        store.transition_action(identity, "running")
+        store.record_execution(identity, {**base, **changes})
+        store.transition_action(identity, "outcome_unknown", {"reason": "Original interrupted request"})
+    original = {item["id"]: item for item in store.actions()}
+    original_events = store.events(limit=100)
+    revision = store.load()["revision"]
+    # Model a database written before this migration existed.
+    store._conn.execute("PRAGMA user_version = 0")
+    store.close()
+    for _ in range(2):
+        reopened = Store(path)
+        try:
+            assert [item["id"] for item in reopened.pending_execution_cleanup()] == ["legacy"]
+            for identity in variants:
+                current = reopened.action(identity)
+                assert current["status"] == original[identity]["status"]
+                assert current["result"] == original[identity]["result"]
+                if identity != "legacy":
+                    assert current == original[identity]
+            assert reopened.action("legacy")["execution"]["phase"] == "cleanup_unknown"
+            assert reopened.events(limit=len(original_events)) == original_events
+            assert reopened.load()["revision"] == revision + 1
+            assert len(reopened.events(limit=100)) == len(original_events) + 1
+            assert next(item for item in reopened.action_views() if item["id"] == "legacy")["execution"]["cleanup_pending"]
+        finally:
+            reopened.close()

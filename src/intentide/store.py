@@ -159,6 +159,7 @@ class Store:
         self._conn.execute("INSERT OR IGNORE INTO subject(singleton, data) VALUES (1, ?)",
                            (_encode(initial_state()),))
         self._backfill_read_models()
+        self._repair_unacknowledged_creates()
 
     @contextmanager
     def _transaction(self) -> Iterator[None]:
@@ -220,6 +221,46 @@ class Store:
                 for row in rows:
                     self._action_read_model(self._action_record(row), row["position"])
                 after = rows[-1]["position"]
+
+    def _repair_unacknowledged_creates(self) -> None:
+        """Reopen version-one cleanup claims made without a create identity.
+
+        This one-time migration changes cleanup eligibility only. The original
+        action outcome and historical receipt remain intact.
+        """
+        with self._transaction():
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+                return
+            after, repaired = 0, False
+            now = time.time()
+            while rows := self._conn.execute(
+                "SELECT rowid AS position, id, execution FROM actions WHERE rowid > ? "
+                "AND name = 'run_python' AND execution IS NOT NULL AND cleanup_pending = 0 "
+                "ORDER BY rowid LIMIT 100", (after,),
+            ).fetchall():
+                for row in rows:
+                    execution = json.loads(row["execution"])
+                    if (execution.get("backend") != "docker-runsc" or execution.get("version") != 1
+                            or execution.get("phase") != "cleaned" or execution.get("container_id") is not None
+                            or execution.get("create_rejected") is True):
+                        continue
+                    execution.update(phase="cleanup_unknown", cleanup_pending=True)
+                    self._conn.execute(
+                        "UPDATE actions SET execution = ?, cleanup_pending = 1, updated_at = ? WHERE id = ?",
+                        (_encode(execution), now, row["id"]),
+                    )
+                    self._action_read_model(self.action(row["id"]), row["position"])
+                    self._event("action.execution", {
+                        "id": row["id"], "execution": execution,
+                        "reason": "An older cleanup record had no confirmed create identity; retain the name for later reconciliation.",
+                    }, now)
+                    repaired = True
+                after = rows[-1]["position"]
+            if repaired:
+                state = self._load()
+                state["revision"] += 1
+                self._save(state)
+            self._conn.execute("PRAGMA user_version = 1")
 
     def commit(self, state: dict[str, Any], *, events: list[tuple[str, dict]] | None = None,
                actions: list[dict] | None = None) -> dict[str, Any]:

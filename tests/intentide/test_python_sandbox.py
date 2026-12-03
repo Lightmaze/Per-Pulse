@@ -151,7 +151,163 @@ async def test_lost_create_acknowledgement_retains_cleanup_pending(local_boundar
     assert records[-1]["phase"] == "cleanup_unknown"
     assert records[-1]["cleanup_pending"]
     assert caught.value.result["termination_reason"] == "cleanup_unknown"
-    assert not local_boundary.available
+    # With no admitted container ID, only an inert late create is possible.
+    # Keep watching its name without preventing independent experiments.
+    assert local_boundary.available
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "body", "rejected"), [
+    (500, {}, False), (201, {}, False), (201, {"Id": 7}, False), (201, [], False),
+    (400, {}, True), (404, {}, True), (409, {}, True),
+])
+async def test_create_response_only_settles_definite_rejection(local_boundary, tmp_path, monkeypatch,
+                                                            status, body, rejected):
+    (tmp_path / "main.py").write_text("print('synthetic')\n")
+
+    def handler(request):
+        return httpx.Response(status, json=body) if request.method == "POST" else httpx.Response(404)
+
+    monkeypatch.setattr(local_boundary, "_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://docker"))
+    records = []
+    with pytest.raises(ValueError if rejected else ActionOutcomeUnknown):
+        await local_boundary.run(action(), lambda identity, value: records.append(value))
+    assert records[-1]["container_id"] is None
+    assert records[-1]["create_rejected"] is rejected
+    assert records[-1]["cleanup_pending"] is not rejected
+    assert records[-1]["phase"] == ("cleaned" if rejected else "cleanup_unknown")
+    assert local_boundary.available
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["next-run", "restart", "cancelled-maintenance"])
+async def test_delayed_create_survives_absent_recovery_and_is_cleaned_before_new_work(
+        local_boundary, tmp_path, monkeypatch, recovery):
+    """Real SQLite reopen with an explicitly delayed Docker protocol fixture."""
+    (tmp_path / "main.py").write_text("print('next experiment')\n")
+    old, new = action(), action()
+    old_metadata = local_boundary._identity(old)
+    old_metadata.update(version=1, phase="cleanup_unknown", input_sha256={"main.py": "d" * 64})
+    path = tmp_path / "subject.sqlite3"
+    store = Store(path)
+    store.commit(store.load(), actions=[{key: value for key, value in old.items()
+                                       if key not in {"status", "execution"}}])
+    store.transition_action(old["id"], "running")
+    store.record_execution(old["id"], old_metadata)
+    old_result = {"reason": "The create response was lost"}
+    store.transition_action(old["id"], "outcome_unknown", old_result)
+    store.close()
+    store = Store(path)
+    containers, requests, starts = {}, [], []
+    old_id, new_id = "b" * 64, "c" * 64
+    maintenance_started = asyncio.Event()
+    hold_maintenance = False
+
+    def info(identity, name, labels):
+        return {"Id": identity, "Name": "/" + name, "Image": local_boundary.image_id,
+                "Config": {"Labels": labels},
+                "State": {"Status": "created", "Running": False, "StartedAt": "0001-01-01T00:00:00Z", "ExitCode": 0}}
+
+    async def handler(request):
+        requests.append((request.method, request.url.path))
+        if hold_maintenance and request.method == "GET" and request.url.path == "/containers/" + old_metadata["name"] + "/json":
+            maintenance_started.set()
+            await asyncio.Event().wait()
+        if request.method == "POST" and request.url.path == "/containers/create":
+            config = json.loads(request.content)
+            containers[new_id] = info(new_id, request.url.params["name"], config["Labels"])
+            return httpx.Response(201, json={"Id": new_id})
+        key = request.url.path.split("/")[2]
+        found = next((value for value in containers.values()
+                      if key in {value["Id"], value["Name"][1:]}), None)
+        if request.method == "DELETE":
+            if found:
+                del containers[found["Id"]]
+            return httpx.Response(204)
+        return httpx.Response(200, json=found) if found else httpx.Response(404)
+
+    def client():
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://docker")
+
+    class FinishedProcess:
+        returncode = 0
+
+        def __init__(self):
+            self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
+            self.stdout.feed_data(b"next experiment\n")
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            return 0
+
+    async def spawn(*argv, **kwargs):
+        identity = argv[-1]
+        starts.append(identity)
+        containers[identity]["State"].update(Status="exited", StartedAt="2026-12-03T00:00:00Z")
+        return FinishedProcess()
+
+    monkeypatch.setattr(local_boundary, "_client", client)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    try:
+        await local_boundary.reconcile(store.pending_execution_cleanup(), store.record_execution)
+        assert requests == [("GET", "/containers/" + old_metadata["name"] + "/json")]
+        assert store.pending_execution_cleanup()[0]["id"] == old["id"]
+        assert store.action(old["id"])["execution"]["phase"] == "cleanup_unknown"
+        assert local_boundary.available
+        if recovery == "cancelled-maintenance":
+            interrupted = action()
+            store.commit(store.load(), actions=[{key: value for key, value in interrupted.items()
+                                               if key not in {"status", "execution"}}])
+            store.transition_action(interrupted["id"], "running")
+            hold_maintenance = True
+            task = asyncio.create_task(local_boundary.run(interrupted, store.record_execution))
+            try:
+                async with asyncio.timeout(3):
+                    await maintenance_started.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                hold_maintenance = False
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            store.transition_action(interrupted["id"], "outcome_unknown", {"reason": "Cancelled during maintenance"})
+            assert store.action(interrupted["id"])["execution"] is None
+            assert starts == []
+            assert store.pending_execution_cleanup()[0]["id"] == old["id"]
+        # The daemon finishes the old create only after recovery observed 404.
+        containers[old_id] = info(old_id, old_metadata["name"], {
+            "intentide.owner": old_metadata["owner"], "intentide.action": uuid.UUID(old["id"]).hex,
+            "intentide.backend": "docker-runsc",
+        })
+        sandbox = local_boundary
+        if recovery == "restart":
+            store.close()
+            store = Store(path)
+            sandbox = PythonSandbox(tmp_path)
+            sandbox.available, sandbox.image_id, sandbox.docker = True, local_boundary.image_id, local_boundary.docker
+            monkeypatch.setattr(sandbox, "_client", client)
+            await sandbox.reconcile(store.pending_execution_cleanup(), store.record_execution)
+        store.commit(store.load(), actions=[{key: value for key, value in new.items()
+                                           if key not in {"status", "execution"}}])
+        store.transition_action(new["id"], "running")
+        result = await sandbox.run(new, store.record_execution)
+        store.transition_action(new["id"], "succeeded", result)
+        assert result["stdout"] == "next experiment\n"
+        assert result["exit_code"] == 0
+        assert starts == [new_id]
+        assert containers == {}
+        assert requests.index(("DELETE", "/containers/" + old_id)) < requests.index(("POST", "/containers/create"))
+        assert store.action(old["id"])["status"] == "outcome_unknown"
+        assert store.action(old["id"])["result"] == old_result
+        assert store.action(old["id"])["execution"]["container_id"] == old_id
+        assert store.pending_execution_cleanup() == []
+        assert sandbox.available
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio

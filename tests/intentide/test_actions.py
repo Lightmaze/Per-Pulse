@@ -2,8 +2,10 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
+import threading
 
 import httpx
 import pytest
@@ -212,6 +214,55 @@ def test_failed_atomic_replace_preserves_existing_file_and_cleans_temporary(tmp_
         run(executor.execute("write_file", {"path": "artifact.txt", "content": "Replacement"}))
     assert (tmp_path / "artifact.txt").read_text() == "Original"
     assert sorted(item.name for item in tmp_path.iterdir()) == ["artifact.txt"]
+
+
+@pytest.mark.asyncio
+async def test_submitted_write_retains_its_lane_after_repeated_cancellation(tmp_path, monkeypatch):
+    executor = ActionExecutor(tmp_path)
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "notes", target_is_directory=True)
+    at_replace, release = threading.Event(), threading.Event()
+    replaced = []
+    real_replace = os.replace
+
+    def blocked_replace(source, destination):
+        content = Path(source).read_text()
+        if content == "Earlier write":
+            at_replace.set()
+            if not release.wait(5):
+                raise TimeoutError("The test did not release the physical write")
+        real_replace(source, destination)
+        replaced.append(content)
+
+    monkeypatch.setattr("intentide.actions.os.replace", blocked_replace)
+    earlier = asyncio.create_task(executor.execute("write_file", {
+        "path": "notes/./artifact.txt", "content": "Earlier write"}))
+    later = None
+    try:
+        assert await asyncio.to_thread(at_replace.wait, 2)
+        earlier.cancel()
+        await asyncio.sleep(0)
+        earlier.cancel()
+        await asyncio.sleep(0)
+        assert not earlier.done()
+        later = asyncio.create_task(executor.execute("write_file", {
+            "path": "alias/artifact.txt", "content": "Later write"}))
+        # A different target remains usable while the first target is blocked.
+        other = await asyncio.wait_for(executor.execute("write_file", {
+            "path": "independent.txt", "content": "Independent write"}), 2)
+        assert Path(other["path"]).read_text() == "Independent write"
+        assert not later.done()
+        assert replaced == ["Independent write"]
+        release.set()
+        first_receipt, last_receipt = await asyncio.wait_for(asyncio.gather(earlier, later), 2)
+        assert first_receipt["sha256"] == hashlib.sha256(b"Earlier write").hexdigest()
+        assert last_receipt["sha256"] == hashlib.sha256(b"Later write").hexdigest()
+        assert Path(last_receipt["path"]).read_text() == "Later write"
+        assert replaced == ["Independent write", "Earlier write", "Later write"]
+        assert not executor._write_lanes
+    finally:
+        release.set()
+        await asyncio.gather(earlier, *([later] if later else []), return_exceptions=True)
 
 
 def test_pending_alarm_does_not_block_other_actions_and_can_be_cancelled(tmp_path):

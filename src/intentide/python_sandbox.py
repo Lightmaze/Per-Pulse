@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from collections.abc import Callable
 import hashlib
 import json
@@ -62,6 +63,7 @@ class PythonSandbox:
         self.image_id: str | None = None
         self.docker: str | None = None
         self._lane = asyncio.Lock()
+        self._deferred_creates: OrderedDict[str, dict] = OrderedDict()
         self._preflight()
 
     def _preflight(self) -> None:
@@ -155,10 +157,11 @@ class PythonSandbox:
 
     def _identity(self, action: dict) -> dict:
         identity = str(uuid.UUID(action["id"]))
-        return {"backend": BACKEND, "version": 1, "owner": self.owner,
+        return {"backend": BACKEND, "version": 2, "owner": self.owner,
                 "name": "intentide-python-" + self.owner[:16] + "-" + uuid.UUID(identity).hex,
                 "image_ref": IMAGE, "image_id": self.image_id, "input_sha256": {},
-                "container_id": None, "cleanup_pending": True, "phase": "intent"}
+                "container_id": None, "create_rejected": False,
+                "cleanup_pending": True, "phase": "intent"}
 
     def _config(self, metadata: dict, payload: str) -> dict:
         return {
@@ -202,12 +205,13 @@ class PythonSandbox:
             raise ValueError("The sandbox container identity could not be verified")
         return info
 
-    async def _cleanup(self, client: httpx.AsyncClient, metadata: dict) -> bool:
+    async def _cleanup(self, client: httpx.AsyncClient, metadata: dict) -> bool | None:
+        """None means a possibly delayed, never-started create is still absent."""
         try:
             async with asyncio.timeout(CLEANUP_SECONDS):
                 info = await self._inspect(client, metadata)
                 if info is None:
-                    return True
+                    return True if metadata["container_id"] or metadata.get("create_rejected") is True else None
                 identity = info["Id"]
                 metadata["container_id"] = identity
                 response = await client.delete("/containers/" + identity, params={"force": "true", "v": "true"})
@@ -223,26 +227,59 @@ class PythonSandbox:
 
     async def reconcile(self, actions: list[dict], record_execution: Callable[[str, dict], dict]) -> None:
         async with self._lane, self._client() as client:
-            for action in actions:
-                metadata = action.get("execution")
-                if (action.get("name") != "run_python" or not metadata
-                        or metadata.get("phase") == "cleaned" and not metadata.get("cleanup_pending")):
-                    continue
-                expected = self._identity(action)
-                if (metadata.get("backend") != BACKEND or metadata.get("version") != 1 or metadata.get("owner") != self.owner
-                        or metadata.get("name") != expected["name"]
-                        or metadata.get("image_ref") != IMAGE or not _IMAGE_ID.fullmatch(metadata.get("image_id", ""))
-                        or metadata.get("container_id") is not None and not _CONTAINER_ID.fullmatch(metadata["container_id"])):
-                    self._block()
-                    continue
-                cleaned = await self._cleanup(client, metadata)
-                try:
-                    record_execution(action["id"], {**metadata, "cleanup_pending": not cleaned,
-                                                    "phase": "cleaned" if cleaned else "cleanup_unknown"})
-                except Exception:
-                    cleaned = False
-                if not cleaned:
-                    self._block()
+            await self._reconcile_locked(client, actions, record_execution)
+
+    async def _reconcile_locked(self, client: httpx.AsyncClient, actions: list[dict],
+                                record_execution: Callable[[str, dict], dict]) -> None:
+        for action in actions:
+            metadata = action.get("execution")
+            if (action.get("name") != "run_python" or not metadata
+                    or metadata.get("phase") == "cleaned" and not metadata.get("cleanup_pending")):
+                continue
+            metadata = dict(metadata)
+            expected = self._identity(action)
+            if (metadata.get("backend") != BACKEND or metadata.get("version") not in {1, 2}
+                    or metadata.get("owner") != self.owner or metadata.get("name") != expected["name"]
+                    or metadata.get("image_ref") != IMAGE or not _IMAGE_ID.fullmatch(metadata.get("image_id", ""))
+                    or metadata.get("container_id") is not None and not _CONTAINER_ID.fullmatch(metadata["container_id"])):
+                self._block()
+                continue
+            cleaned = await self._cleanup(client, metadata)
+            metadata.update(cleanup_pending=cleaned is not True,
+                            phase="cleaned" if cleaned is True else "cleanup_unknown")
+            try:
+                record_execution(action["id"], metadata)
+            except Exception:
+                cleaned = False
+            self._remember_cleanup(action, metadata, cleaned)
+
+    def _remember_cleanup(self, action: dict, metadata: dict, cleaned: bool | None) -> None:
+        if cleaned is None:
+            # No ID was ever admitted to start. Retain the unresolved create
+            # without preventing independent experiments from running.
+            self._deferred_creates[action["id"]] = {
+                "id": action["id"], "name": action["name"], "execution": dict(metadata),
+            }
+        else:
+            self._deferred_creates.pop(action["id"], None)
+            if not cleaned:
+                self._block()
+
+    @staticmethod
+    def _create_response(response: httpx.Response, metadata: dict) -> None:
+        # Only Docker's explicit parameter/image/name-conflict rejections prove
+        # this request did not create a container. A 500 or malformed success
+        # leaves the deterministic name eligible for later reconciliation.
+        if response.status_code in {400, 404, 409}:
+            metadata["create_rejected"] = True
+        if response.status_code == 201:
+            try:
+                body = response.json()
+            except ValueError:
+                return
+            identity = body.get("Id") if isinstance(body, dict) else None
+            if isinstance(identity, str) and _CONTAINER_ID.fullmatch(identity):
+                metadata.update(container_id=identity, phase="created")
 
     async def _collect(self, client: httpx.AsyncClient, metadata: dict, process: asyncio.subprocess.Process,
                        partial: dict) -> dict:
@@ -298,6 +335,16 @@ class PythonSandbox:
 
     async def run(self, action: dict, record_execution: Callable[[str, dict], dict]) -> dict:
         async with self._lane:
+            if self._deferred_creates:
+                # Rotate a bounded maintenance batch before new work; the full
+                # pending set remains durable and is also checked at restart.
+                deferred = []
+                for _ in range(min(8, len(self._deferred_creates))):
+                    identity = next(iter(self._deferred_creates))
+                    deferred.append(self._deferred_creates[identity])
+                    self._deferred_creates.move_to_end(identity)
+                async with self._client() as client:
+                    await self._reconcile_locked(client, deferred, record_execution)
             if not self.available:
                 raise ValueError(self.unavailable_reason or "Python execution is unavailable")
             if action.get("execution"):
@@ -309,7 +356,7 @@ class PythonSandbox:
             process = None
             spawning = None
             creating = None
-            create_acknowledged = False
+            create_response_received = False
             cancelled = False
             error = None
             cleaned = False
@@ -318,24 +365,20 @@ class PythonSandbox:
             started = time.monotonic()
             async with self._client() as client:
                 async def finalize() -> None:
-                    nonlocal process, create_acknowledged, cleaned
+                    nonlocal process, create_response_received, cleaned
                     # A lost create response can leave an inert container later.
                     # Await this request before resolving the deterministic name.
-                    if creating is not None and not create_acknowledged:
+                    if creating is not None and not create_response_received:
                         try:
                             async with asyncio.timeout(16):
                                 response = await asyncio.shield(creating)
-                            create_acknowledged = True
-                            if response.status_code == 201:
-                                identity = response.json().get("Id", "")
-                                if _CONTAINER_ID.fullmatch(identity):
-                                    metadata.update(container_id=identity, phase="created")
+                            create_response_received = True
+                            self._create_response(response, metadata)
                         except (OSError, ValueError, httpx.HTTPError, TimeoutError, asyncio.CancelledError):
                             creating.cancel()
                             await asyncio.gather(creating, return_exceptions=True)
-                    cleaned = await self._cleanup(client, metadata)
-                    if not create_acknowledged and metadata["container_id"] is None:
-                        cleaned = False
+                    cleanup_outcome = await self._cleanup(client, metadata)
+                    cleaned = cleanup_outcome is True
                     if spawning is not None:
                         try:
                             async with asyncio.timeout(3):
@@ -346,6 +389,7 @@ class PythonSandbox:
                                 await process.wait()
                         except (OSError, TimeoutError):
                             cleaned = False
+                            cleanup_outcome = False
                     metadata["phase"] = "cleaned" if cleaned else "cleanup_unknown"
                     metadata["cleanup_pending"] = not cleaned
                     if cancelled or error is not None or not cleaned:
@@ -358,22 +402,22 @@ class PythonSandbox:
                         record_execution(action["id"], dict(metadata))
                     except Exception:
                         cleaned = False
+                        cleanup_outcome = False
                         metadata["partial_result"] = {**result, "termination_reason": "recording_error",
                                                       "duration_seconds": time.monotonic() - started}
-                    if not cleaned:
-                        self._block()
+                    self._remember_cleanup(action, metadata, cleanup_outcome)
 
                 try:
                     creating = asyncio.create_task(client.post("/containers/create", params={"name": metadata["name"]},
                                                                json=self._config(metadata, payload),
                                                                timeout=httpx.Timeout(15, connect=5)))
                     response = await asyncio.shield(creating)
-                    create_acknowledged = True
+                    create_response_received = True
+                    self._create_response(response, metadata)
                     response.raise_for_status()
-                    identity = response.json().get("Id", "")
-                    if not _CONTAINER_ID.fullmatch(identity):
+                    identity = metadata["container_id"]
+                    if identity is None:
                         raise ValueError("Docker did not return an immutable container identity")
-                    metadata.update(container_id=identity, phase="created")
                     record_execution(action["id"], dict(metadata))
                     # Preserve the configured Docker credentials/configuration, but
                     # never inherit unrelated host environment into the CLI.

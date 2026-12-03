@@ -62,8 +62,11 @@ subject database. Use the secure key setup flow for provisioning.
   the process preserves that time. Human messages can wake a sleeping subject.
 - **Paused:** dispatch no new model calls or actions. Existing actions settle.
   Incoming messages remain durable and do not override the human control.
-- **Stopped:** cancel running work and queued actions. An interrupted external
-  effect becomes `outcome_unknown`; it is never automatically replayed.
+- **Stopped:** prevent new work and cancel queued actions. Request cancellation
+  of running work. An already submitted file write finishes and records its real
+  result; another write to the same target waits for it. An interrupted external
+  effect with no confirmed result becomes `outcome_unknown` and is never
+  automatically replayed.
 
 The same SQLite transaction saves the subject decision, observations and
 prepared actions. Dispatch follows commit. A crash between an external effect
@@ -133,11 +136,20 @@ files remain within the execution; stdout and stderr return to the subject.
 
 Container identity is saved before execution starts. Cancellation cleans up the
 identified container, and restarting the host reconciles unfinished cleanup
-before new Python work. If cleanup cannot be confirmed, Python execution stays
-unavailable while the subject's other activities can continue. The host deadline
+before new Python work. If a create response was lost, a missing name remains
+pending for later reconciliation: the daemon may still create that container.
+Such a container has not been started, so independent Python work remains
+available; each new execution rechecks a bounded batch of these pending names.
+Unconfirmed cleanup of a known container keeps Python unavailable while other
+activities continue. The host deadline
 requires the host to remain running; a host crash is recovered through the saved
 container identity. Guest address-space limits do not bound gVisor's aggregate
 host memory usage.
+
+File writes to the same resolved target run in order. Stop and host shutdown
+retain a submitted write until the filesystem returns its result, including
+when cancellation is requested more than once. A stalled filesystem can therefore
+delay shutdown; releasing that write early would allow it to overwrite later work.
 
 ## Verification
 

@@ -7,12 +7,17 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
+import os
+from pathlib import Path
 import random
+import threading
 import time
 
 import pytest
 
 from intentide.runtime import Runtime
+from intentide.actions import ActionExecutor
 from intentide.store import Store
 from intentide.domain import ActionOutcomeUnknown
 
@@ -341,6 +346,123 @@ async def test_stop_cancels_running_action_and_prevents_queued_dispatch(tmp_path
         assert executor.started == ["first"]
         assert store.load()["mode"] == "stopped"
         assert store.load()["cycles"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_actions", [1, 2])
+async def test_stop_resume_waits_for_physical_write_before_replacing_same_target(tmp_path, monkeypatch, max_actions):
+    materials = tmp_path / "materials"
+    executor = ActionExecutor(materials)
+    at_replace, release = threading.Event(), threading.Event()
+    replaced = []
+    real_replace = os.replace
+
+    def blocked_replace(source, destination):
+        content = Path(source).read_text()
+        if content == "Earlier write":
+            at_replace.set()
+            if not release.wait(5):
+                raise TimeoutError("The test did not release the physical write")
+        real_replace(source, destination)
+        replaced.append(content)
+
+    monkeypatch.setattr("intentide.actions.os.replace", blocked_replace)
+    provider = QueueProvider(Reply(calls=[Call("earlier", "write_file", {
+        "path": "shared.txt", "content": "Earlier write"})]))
+    async with running(tmp_path, provider, executor=executor, max_actions=max_actions) as (runtime, store, _):
+        try:
+            await eventually(at_replace.is_set)
+            await runtime.control("stop")
+            await eventually(lambda: runtime._model is None)
+            earlier = store.actions()[0]
+            assert earlier["status"] == "running"
+            assert not runtime._workers[earlier["id"]].done()
+            assert replaced == []
+            provider.replies.put_nowait(Reply(calls=[Call("later", "write_file", {
+                "path": "./shared.txt", "content": "Later write"})]))
+            await runtime.control("resume")
+            await eventually(lambda: len(store.actions()) == 2)
+            expected = "prepared" if max_actions == 1 else "running"
+            await eventually(lambda: store.actions()[1]["status"] == expected)
+            # Let a dispatched second worker reach the target lane, if it has a slot.
+            await asyncio.sleep(0)
+            assert store.actions()[0]["status"] == "running"
+            assert replaced == []
+            release.set()
+            await eventually(lambda: len(store.actions(statuses=["succeeded"])) == 2)
+            earlier, later = store.actions()
+            assert earlier["result"]["sha256"] == hashlib.sha256(b"Earlier write").hexdigest()
+            assert later["result"]["sha256"] == hashlib.sha256((materials / "shared.txt").read_bytes()).hexdigest()
+            assert (materials / "shared.txt").read_text() == "Later write"
+            assert replaced == ["Earlier write", "Later write"]
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_fails", [False, True])
+async def test_stop_then_shutdown_settles_submitted_write_and_cancels_waiting_write(tmp_path, monkeypatch, replace_fails):
+    materials = tmp_path / "materials"
+    executor = ActionExecutor(materials)
+    (materials / "shared.txt").write_text("Original")
+    at_replace, release = threading.Event(), threading.Event()
+    attempted = []
+    real_replace = os.replace
+
+    def blocked_replace(source, destination):
+        content = Path(source).read_text()
+        attempted.append(content)
+        if content == "Submitted write":
+            at_replace.set()
+            if not release.wait(5):
+                raise TimeoutError("The test did not release the physical write")
+            if replace_fails:
+                raise OSError("Physical replacement failed")
+        real_replace(source, destination)
+
+    monkeypatch.setattr("intentide.actions.os.replace", blocked_replace)
+    provider = QueueProvider(Reply(calls=[
+        Call("submitted", "write_file", {"path": "shared.txt", "content": "Submitted write"}),
+        Call("waiting", "write_file", {"path": "./shared.txt", "content": "Waiting write"}),
+    ]))
+    store = Store(tmp_path / "subject.sqlite3")
+    runtime = Runtime(store, provider, executor, max_actions=2)
+    shutdown = None
+    await runtime.start()
+    await runtime.control("resume")
+    try:
+        await eventually(lambda: at_replace.is_set() and len(store.actions(statuses=["running"])) == 2)
+        await asyncio.sleep(0)
+        await runtime.control("stop")
+        await eventually(lambda: store.actions()[1]["status"] == "cancelled")
+        first, waiting = store.actions()
+        assert first["status"] == "running"
+        assert "before the file write was submitted" in waiting["result"]["reason"]
+        shutdown = asyncio.create_task(runtime.shutdown())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        assert store.actions()[0]["status"] == "running"
+        release.set()
+        await asyncio.wait_for(shutdown, 2)
+        first, waiting = store.actions()
+        assert first["status"] == ("failed" if replace_fails else "succeeded")
+        assert waiting["status"] == "cancelled"
+        assert attempted == ["Submitted write"]
+        if replace_fails:
+            assert first["result"]["error"] == "Physical replacement failed"
+            assert (materials / "shared.txt").read_text() == "Original"
+        else:
+            assert first["result"]["sha256"] == hashlib.sha256(b"Submitted write").hexdigest()
+            assert (materials / "shared.txt").read_text() == "Submitted write"
+        assert sorted(path.name for path in materials.iterdir()) == ["shared.txt"]
+    finally:
+        release.set()
+        if shutdown is None:
+            await runtime.shutdown()
+        else:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        store.close()
 
 
 @pytest.mark.asyncio
