@@ -548,13 +548,33 @@ class ContextPulseController:
     def _used(self, now: datetime, conn=None) -> int:
         conn = conn or self.storage._conn
         return conn.execute(
-            "SELECT COUNT(*) FROM causal_events WHERE world_id = ? "
+            "SELECT COUNT(*) " + self._admission_window_filter(),
+            (self.world_id, (now - timedelta(hours=1)).isoformat()),
+        ).fetchone()[0]
+
+    @staticmethod
+    def _admission_window_filter() -> str:
+        return (
+            "FROM causal_events WHERE world_id = ? "
             "AND kind IN ('spontaneous', 'propagation') "
             "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'first_departure', 'provider_continuation') "
             "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL) "
-            "AND julianday(created_at) >= julianday(?)",
-            (self.world_id, (now - timedelta(hours=1)).isoformat()),
-        ).fetchone()[0]
+            "AND julianday(created_at) >= julianday(?)"
+        )
+
+    def _next_count_admission_after(self, now: datetime, used: int) -> str | None:
+        """Count-only opening of the rolling window, not a dispatch promise."""
+        limit = self.config.max_background_pulses_per_hour
+        if limit == 0 or used < limit:
+            return None
+        # A restart may lower the configured limit below the durable usage.
+        # Enough admissions must age out, not merely the oldest one.
+        row = self.storage._conn.execute(
+            "SELECT created_at " + self._admission_window_filter()
+            + " ORDER BY julianday(created_at), seq LIMIT 1 OFFSET ?",
+            (self.world_id, (now - timedelta(hours=1)).isoformat(), used - limit),
+        ).fetchone()
+        return (datetime.fromisoformat(row[0]) + timedelta(hours=1)).isoformat() if row else None
 
     def _token_window(self, now: datetime, conn=None) -> dict | None:
         """Read durable World evidence for recent and still-executable roots.
@@ -1344,7 +1364,8 @@ class ContextPulseController:
                 ],
                 "budget": {"limit": self.config.max_background_pulses_per_hour,
                            "used": used, "remaining": max(0, self.config.max_background_pulses_per_hour - used),
-                           "windowSeconds": 3600, "unit": "background pulse admissions"},
+                           "windowSeconds": 3600, "unit": "background pulse admissions",
+                           "nextAdmissionAfter": self._next_count_admission_after(now, used)},
                 "providerTokenBudget": self._token_window(now),
                 "backgroundMainModelRoundLimit": self.config.max_background_main_model_rounds_per_turn,
                 "cursor": self._state["cursor"],

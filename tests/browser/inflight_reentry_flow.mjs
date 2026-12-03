@@ -85,14 +85,22 @@ try {
   const event = id => get('/api/__reentry/event/' + id);
   await wait(async () => (await view()).messages.some(m => m.content === 'Ready for quiet work.'), 'initial reply');
   await page.goto(base);
-  await change('/api/pulse', {paused: false});
+  const activity = () => page.getByRole('button', {name: 'Activity', exact: true}).click();
+  const closeActivity = () => page.getByRole('button', {name: 'Close dialog', exact: true}).click();
+  await activity();
+  await page.getByRole('button', {name: 'Resume background', exact: true}).click();
+  await page.getByRole('button', {name: 'Pause background', exact: true}).waitFor();
+  await closeActivity();
   const active = await wait(async () => {
     const state = await status();
     return state.entered && state.events.some(e => e.kind === 'reentry' && e.status === 'running') && state;
   }, 'native quiet request running while on Home');
   const rootEvent = active.events.find(e => e.kind === 'reentry' && e.status === 'running');
-  await change('/api/pulse/contexts/' + work, {paused: true});
   await page.goto(workURL);
+  await activity();
+  await page.getByRole('button', {name: 'Hold this page', exact: true}).click();
+  await page.getByRole('button', {name: 'Resume this page', exact: true}).waitFor();
+  await closeActivity();
   const composer = page.getByRole('textbox', {name: 'Message ' + title, exact: true});
   await composer.fill(revision);
   const receipt = page.waitForResponse(response => response.url().endsWith('/api/pages/' + work + '/messages')
@@ -120,7 +128,20 @@ try {
   const retainedCopy = 'Unfinished background activities kept for continuation: 1. They are waiting to enter the queue.';
   await page.getByRole('button', {name: 'Activity', exact: true}).click();
   await page.getByText(retainedCopy, {exact: true}).waitFor();
-  await page.getByRole('button', {name: 'Close dialog', exact: true}).click();
+  const budget = (await get('/api/pulse')).budget;
+  assert.equal(budget.remaining, 0);
+  const next = await page.evaluate(value => new Date(value).toLocaleString(), budget.nextAdmissionAfter);
+  await page.getByText('The rolling count allows another admission after ' + next
+    + '. Other limits or holds may still apply. To change the hourly count, restart with --pulse-budget.', {exact: true}).waitFor();
+  // A person can release the local hold without accidentally buying another
+  // hourly admission. The original continuation remains visible and unqueued.
+  await page.getByRole('button', {name: 'Resume this page', exact: true}).click();
+  await page.getByRole('button', {name: 'Hold this page', exact: true}).waitFor();
+  await page.getByText(retainedCopy, {exact: true}).waitFor();
+  assert.equal((await status()).events.filter(e => e.kind === 'provider_continuation').length, 0);
+  await page.getByRole('button', {name: 'Hold this page', exact: true}).click();
+  await page.getByRole('button', {name: 'Resume this page', exact: true}).waitFor();
+  await closeActivity();
   await page.goto(base);
   await page.getByRole('button', {name: 'Activity', exact: true}).click();
   const otherActivity = page.getByRole('region', {name: 'Unfinished activity on other pages'});
@@ -144,8 +165,9 @@ try {
   await page.getByRole('button', {name: 'Activity', exact: true}).click();
   await page.getByText('This page: 1 background queued · 0 running.', {exact: true}).waitFor();
   assert.equal(await page.getByText(retainedCopy, {exact: true}).count(), 0);
-  await page.getByRole('button', {name: 'Close dialog', exact: true}).click();
-  await change('/api/pulse/contexts/' + work, {paused: false});
+  await page.getByRole('button', {name: 'Resume this page', exact: true}).click();
+  await page.getByRole('button', {name: 'Hold this page', exact: true}).waitFor();
+  await closeActivity();
   await wait(async () => (await event(continuation.id)).status === 'settled', 'original continuation settles');
   const delivered = await wait(async () => {
     const home = await get('/api/pages/home');
@@ -155,7 +177,10 @@ try {
   assert.deepEqual((await status()).decisions, ['continuation']);
   assert.equal(await readFile(join(directory, 'workspace', 'planning-brief.md'), 'utf8'), brief);
   assert.equal((await stat(source, {bigint: true})).mtimeNs, mtime);
-  await change('/api/pulse', {paused: true});
+  await activity();
+  await page.getByRole('button', {name: 'Pause background', exact: true}).click();
+  await page.getByRole('button', {name: 'Resume background', exact: true}).waitFor();
+  await closeActivity();
   const usage = (await get('/api/pulse/weekly-usage')).usage;
   assert.equal(usage.consumed, usage.states.completed);
   assert.ok(usage.consumed > 1 && usage.consumed <= 20);

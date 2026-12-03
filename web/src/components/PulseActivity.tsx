@@ -234,7 +234,13 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
         {localBacklog?.oldestQueuedDeferredReason ? <p className="pulse-activity-detail">
           {t('pulse.waiting', { reason: pulseActivityLabel(t, 'reason', localBacklog.oldestQueuedDeferredReason) })}
         </p> : null}
-        {admissionHold ? <p className="pulse-activity-detail">{t(admissionHold === 'hourly_count' ? 'pulse.admissionCountHeld' : 'pulse.admissionTokensHeld')}</p> : null}
+        {admissionHold ? <p className="pulse-activity-detail">{t(admissionHold === 'hourly_count'
+          ? pulse.budget.limit === 0 ? 'pulse.admissionCountDisabled' : 'pulse.admissionCountHeld'
+          : pulse.providerTokenBudget?.limit === 0 ? 'pulse.admissionTokensDisabled' : 'pulse.admissionTokensHeld')}</p> : null}
+        {admissionHold === 'hourly_count' && pulse.budget.nextAdmissionAfter
+          ? <p className="pulse-activity-detail">{t('pulse.admissionCountOpens', {
+            time: eventTime(pulse.budget.nextAdmissionAfter),
+          })}</p> : null}
         <details className="pulse-activity-disclosure">
           <summary>{t('pulse.hourlyDetails')}</summary>
           <p className="pulse-activity-detail">{t('pulse.budget', { remaining: pulse.budget.remaining, limit: pulse.budget.limit })}</p>

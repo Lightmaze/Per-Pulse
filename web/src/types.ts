@@ -355,7 +355,7 @@ export type PulseState = {
   retainedAttention: PulseRetainedAttention[];
   running: boolean;
   providerConfigured: boolean;
-  budget: { limit: number; used: number; remaining: number; windowSeconds: number; unit: string };
+  budget: { limit: number; used: number; remaining: number; windowSeconds: number; unit: string; nextAdmissionAfter?: string | null };
   providerTokenBudget: {
     limit: number;
     charged: number;
