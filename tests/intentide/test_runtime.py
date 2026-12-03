@@ -294,7 +294,7 @@ async def test_alarms_leave_io_capacity_available_and_share_pending_bound(tmp_pa
                    and "3 pending actions" in item["data"]["error"] for item in store.events())
         await runtime.control("stop")
         await eventually(lambda: not store.actions(statuses=["prepared", "running"]))
-        assert len(store.actions(statuses=["outcome_unknown"])) == 3
+        assert len(store.actions(statuses=["cancelled"])) == 3
 
 
 @pytest.mark.asyncio
@@ -311,7 +311,7 @@ async def test_sleep_keeps_alarms_and_queued_io_independent(tmp_path):
     provider = QueueProvider(Reply(calls=[
         Call("first", "deferred", {"label": "first"}),
         Call("second", "deferred", {"label": "second"}),
-        Call("timer", "alarm", {"label": "timer"}),
+        Call("timer", "alarm", {"seconds": 60, "label": "timer"}),
         Call("rest", "sleep", {"min_seconds": 60, "max_seconds": 60, "reason": "Rest during pending work."}),
     ]))
     async with running(tmp_path, provider, executor=executor, max_actions=1,

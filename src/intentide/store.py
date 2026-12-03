@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -67,6 +68,8 @@ def _compact(value: Any, remaining: list[int] | None = None, depth: int = 0) -> 
 
 def _action_view(record: dict[str, Any]) -> dict[str, Any]:
     view = {key: record[key] for key in ("id", "name", "status", "created_at", "updated_at")}
+    if record.get("due_at") is not None:
+        view["due_at"] = record["due_at"]
     omitted = []
     for field in ("arguments", "result"):
         data = record[field]
@@ -128,6 +131,7 @@ class Store:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
                 result TEXT,
+                due_at REAL,
                 execution TEXT,
                 cleanup_pending INTEGER NOT NULL DEFAULT 0
             );
@@ -154,6 +158,8 @@ class Store:
             self._conn.execute("ALTER TABLE actions ADD COLUMN execution TEXT")
         if "cleanup_pending" not in columns:
             self._conn.execute("ALTER TABLE actions ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0")
+        if "due_at" not in columns:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN due_at REAL")
         self._conn.execute("CREATE INDEX IF NOT EXISTS actions_cleanup_pending "
                            "ON actions(id) WHERE cleanup_pending = 1")
         self._conn.execute("INSERT OR IGNORE INTO subject(singleton, data) VALUES (1, ?)",
@@ -263,7 +269,7 @@ class Store:
             self._conn.execute("PRAGMA user_version = 1")
 
     def commit(self, state: dict[str, Any], *, events: list[tuple[str, dict]] | None = None,
-               actions: list[dict] | None = None) -> dict[str, Any]:
+               actions: list[dict] | None = None, stop_actions: bool = False) -> dict[str, Any]:
         """Commit one decision and its pending effects, or commit none of it."""
         if not isinstance(state, dict) or type(state.get("revision")) is not int:
             raise ValueError("state revision must be an integer")
@@ -271,6 +277,8 @@ class Store:
             raise ValueError("state generation must be a nonnegative integer")
         if state.get("mode") not in MODES:
             raise ValueError("unknown subject mode")
+        if stop_actions and state["mode"] != "stopped":
+            raise ValueError("stopping actions requires a stopped subject")
         candidate = json.loads(_encode(state))
         now = time.time()
         with self._transaction():
@@ -299,6 +307,17 @@ class Store:
                 self._action_read_model({"id": identity, "name": name, "arguments": arguments,
                                          "status": "prepared", "created_at": now, "updated_at": now,
                                          "result": None}, cursor.lastrowid)
+            if stop_actions:
+                # An undispatched effect and an unpublished internal alarm can
+                # be cancelled conclusively, in the same commit as human Stop.
+                for row in self._conn.execute(
+                    "SELECT * FROM actions WHERE status = 'prepared' "
+                    "OR (name = 'alarm' AND status = 'running') ORDER BY rowid",
+                ).fetchall():
+                    record = self._action_record(row)
+                    reason = ("Stopped by user before dispatch" if record["status"] == "prepared"
+                              else "Stopped by user before alarm delivery")
+                    self._transition(record, "cancelled", {"reason": reason}, now)
         return candidate
 
     @staticmethod
@@ -357,6 +376,7 @@ class Store:
                 "status": row["status"], "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "result": json.loads(row["result"]) if row["result"] is not None else None,
+                "due_at": row["due_at"],
                 "execution": json.loads(row["execution"]) if row["execution"] is not None else None}
 
     def action(self, identity: str) -> dict[str, Any] | None:
@@ -466,22 +486,61 @@ class Store:
                          else TERMINAL_ACTION_STATUSES)
             if status not in permitted:
                 raise ValueError(f"cannot transition action from {record['status']} to {status}")
-            updated = self._transition(record, status, result, time.time())
+            now = time.time()
+            if record["name"] == "alarm" and status == "running" and record["due_at"] is None:
+                record = self._schedule_alarm(record, now)
+            updated = self._transition(record, status, result, now)
             state = self._load()
             state["revision"] += 1
             self._save(state)
             return json.loads(_encode(updated))
 
+    def _schedule_alarm(self, record: dict, started_at: float) -> dict:
+        """Fix an internal deadline before its first wait, within a transaction."""
+        arguments = record["arguments"]
+        if set(arguments) != {"seconds", "label"}:
+            raise ValueError("Alarm arguments must contain seconds and label")
+        seconds = arguments["seconds"]
+        if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                or not math.isfinite(seconds) or seconds < 0):
+            raise ValueError("Alarm seconds must be a finite nonnegative number")
+        if not isinstance(arguments["label"], str):
+            raise ValueError("The alarm label must be text")
+        due_at = started_at + seconds
+        if not math.isfinite(due_at):
+            raise ValueError("Alarm deadline must be finite")
+        self._conn.execute("UPDATE actions SET due_at = ? WHERE id = ?", (due_at, record["id"]))
+        return {**record, "due_at": due_at}
+
     def recover_actions(self) -> list[dict[str, Any]]:
-        """Keep undispatched actions; never replay an interrupted external effect."""
+        """Retain internal timers; never replay an interrupted external effect."""
         with self._transaction():
-            rows = self._conn.execute("SELECT * FROM actions WHERE status = 'running' ORDER BY rowid").fetchall()
+            state = self._load()
+            rows = self._conn.execute(
+                "SELECT * FROM actions WHERE status = 'running' "
+                "OR (name = 'alarm' AND status = 'prepared') ORDER BY rowid",
+            ).fetchall()
             if not rows:
                 return []
             now = time.time()
             recovered = []
             for row in rows:
                 record = self._action_record(row)
+                if record["name"] == "alarm":
+                    if state["mode"] == "stopped":
+                        recovered.append(self._transition(record, "cancelled", {
+                            "reason": "Stopped by user before alarm delivery",
+                        }, now))
+                    elif record["status"] == "running" and record["due_at"] is None:
+                        # Older running timers have no deadline column. Their
+                        # last update was the original dispatch, not this reopen.
+                        try:
+                            record = self._schedule_alarm(record, record["updated_at"])
+                        except ValueError as exc:
+                            recovered.append(self._transition(record, "failed", {"error": str(exc)}, now))
+                        else:
+                            recovered.append(self._transition(record, "running", record["result"], now))
+                    continue
                 execution = record.get("execution")
                 partial = execution.get("partial_result") if isinstance(execution, dict) else None
                 recovered.append(self._transition(record, "outcome_unknown", {
@@ -489,9 +548,9 @@ class Store:
                     "error": "process_interrupted",
                     "message": "The process stopped before this action's outcome was recorded.",
                 }, now))
-            state = self._load()
-            state["revision"] += 1
-            self._save(state)
+            if recovered:
+                state["revision"] += 1
+                self._save(state)
             return recovered
 
     def close(self) -> None:

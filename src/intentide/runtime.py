@@ -153,14 +153,12 @@ class Runtime:
             state.update(wake_at=None, sleep_reason=None, last_error=None)
             self._retry_at = 0
             self._failures = 0
-        self._commit(state, ("control." + command, {}))
+        self.store.commit(state, events=[("control." + command, {})], stop_actions=command == "stop")
         if self._model:
             self._model.cancel()
         if command == "stop":
             for worker in self._workers.values():
                 worker.cancel()
-            for action in self.store.actions(statuses=["prepared"]):
-                self.store.transition_action(action["id"], "cancelled", {"reason": "Stopped by user before dispatch"})
         self._signal.set()
         return self.store.load()
 
@@ -379,9 +377,20 @@ class Runtime:
                 continue
             del self._workers[action_id]
             self._timer_workers.discard(action_id)
+            action = self.store.action(action_id)
+            if action and action["name"] == "alarm":
+                if action["status"] != "running":
+                    # Stop may have cancelled an alarm after its wait finished
+                    # but before its observation was committed.
+                    if not task.cancelled():
+                        task.exception()
+                    continue
+                if task.cancelled():
+                    # Host shutdown cancels only this in-memory wait. Its
+                    # original identity and deadline remain pending in SQLite.
+                    continue
             if task.cancelled():
                 # Cancellation does not establish whether an external side effect took place.
-                action = self.store.action(action_id)
                 execution = action.get("execution") if action else None
                 partial = execution.get("partial_result") if isinstance(execution, dict) else None
                 result = {**(partial if isinstance(partial, dict) else {}), "reason": "Execution interrupted"}
@@ -409,16 +418,28 @@ class Runtime:
                         self.store.transition_action(action_id, "succeeded", result)
 
     def _dispatch(self) -> None:
-        if self.store.load()["mode"] in {"paused", "stopped"}:
+        mode = self.store.load()["mode"]
+        if mode == "stopped":
             return
         io_workers = len(self._workers) - len(self._timer_workers)
-        for action in self.store.actions(statuses=["prepared"]):
+        for action in self.store.actions(statuses=["prepared", "running"]):
             is_timer = action["name"] == "alarm"
+            if action["status"] == "running":
+                if not is_timer or action["id"] in self._workers:
+                    continue
+                # Resume an already-started timer after a host restart, even
+                # during Pause. Pause still prevents first dispatch below.
+            elif mode == "paused":
+                continue
             if not is_timer and io_workers >= self.max_actions:
                 # Continue to later alarms: a queued I/O effect must not delay
                 # starting a timer, and a timer consumes no I/O worker slot.
                 continue
-            action = self.store.transition_action(action["id"], "running")
+            try:
+                action = self.store.transition_action(action["id"], "running")
+            except ValueError as exc:
+                self.store.transition_action(action["id"], "failed", {"error": str(exc)})
+                continue
             self._workers[action["id"]] = asyncio.create_task(
                 self._execute_action(action), name="action-" + action["id"])
             if is_timer:

@@ -75,7 +75,7 @@ class ActionExecutor:
                  {"path": path, "content": {"type": "string"}}, ["path", "content"]),
             tool("fetch_url", "Read a public HTTP or HTTPS URL, following up to five validated redirects. Returns HTTP status and at most 2 MiB of text, with a truncated flag. Requests time out after 30 seconds.",
                  {"url": {"type": "string", "description": "The complete public HTTP or HTTPS URL."}}, ["url"]),
-            tool("alarm", "Deliver a labeled observation after the specified number of seconds. Other activities can continue while this action is pending.",
+            tool("alarm", "Deliver a labeled observation after the specified number of seconds. Its deadline survives host restarts; other activities can continue while it is pending. Stop cancels it.",
                  {"seconds": {"type": "number", "minimum": 0},
                   "label": {"type": "string", "description": "What this alarm should remind you about."}},
                  ["seconds", "label"]),
@@ -94,6 +94,8 @@ class ActionExecutor:
 
     async def execute_action(self, action: dict,
                              record_execution: Callable[[str, dict], dict]) -> dict:
+        if action["name"] == "alarm":
+            return await self._alarm(**action["arguments"], due_at=action["due_at"])
         if action["name"] == "run_python":
             if self.python_sandbox is None:
                 raise ValueError(self.capabilities()["python_execution"]["reason"])
@@ -239,17 +241,23 @@ class ActionExecutor:
         return {"path": str(target), "sha256": hashlib.sha256(data).hexdigest(),
                 "bytes": len(data)}
 
-    async def _alarm(self, seconds: float, label: str) -> dict:
+    async def _alarm(self, seconds: float, label: str, *, due_at: float | None = None) -> dict:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             raise ValueError("Alarm seconds must be a finite nonnegative number")
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("Alarm seconds must be a finite nonnegative number")
         if not isinstance(label, str):
             raise ValueError("The alarm label must be text")
-        started = time.monotonic()
-        await asyncio.sleep(seconds)
+        if due_at is None:
+            due_at = time.time() + seconds
+        if isinstance(due_at, bool) or not isinstance(due_at, (int, float)) or not math.isfinite(due_at):
+            raise ValueError("Alarm deadline must be finite")
+        while (remaining := due_at - time.time()) > 0:
+            await asyncio.sleep(remaining)
+        fired_at = time.time()
         return {"label": label, "seconds": seconds,
-                "elapsed_seconds": time.monotonic() - started, "fired_at": time.time()}
+                "due_at": due_at, "fired_at": fired_at,
+                "elapsed_seconds": max(0.0, fired_at - due_at + seconds)}
 
     @staticmethod
     def _environment_proxy(url: httpx.URL) -> str | None:

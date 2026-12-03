@@ -60,6 +60,8 @@ subject database. Use the secure key setup flow for provisioning.
   an observation; it does not force a return to an obsolete activity.
 - **Sleeping:** sample a wake time once and save it with the reason. Restarting
   the process preserves that time. Human messages can wake a sleeping subject.
+  On waking, continue the current activity if it has steps left; otherwise,
+  sample the next activity from the current policy.
 - **Paused:** dispatch no new model calls or actions. Existing actions settle.
   Incoming messages remain durable and do not override the human control.
 - **Stopped:** prevent new work and cancel queued actions. Request cancellation
@@ -72,6 +74,12 @@ The same SQLite transaction saves the subject decision, observations and
 prepared actions. Dispatch follows commit. A crash between an external effect
 and its receipt is represented honestly as an unknown outcome. The subject can
 inspect the resulting world before choosing another action.
+
+An alarm records its absolute deadline when dispatch starts. A host restart
+retains that deadline; an overdue reminder is delivered once, with its original
+deadline and actual delivery time in the receipt. Already-started alarms keep
+their deadlines through Pause or Sleep. Their results become observations and
+do not wake a sleeping subject. Stop cancels pending reminders.
 
 `set_policy` changes the distribution for the next activity, leaving the
 current activity intact. Every selection records the policy version, candidate

@@ -290,7 +290,7 @@ def test_legacy_database_migrates_compact_views_without_changing_facts(tmp_path)
         store = Store(path)
         try:
             assert store.load() == state
-            assert store.actions() == [{**record, "execution": None}]
+            assert store.actions() == [{**record, "execution": None, "due_at": None}]
             assert store.events() == [{"seq": 1, "kind": "action.updated", "data": record, "created_at": 13.0}]
             view = store.action_views()[0]
             assert view["result"] == {"status": 200}
