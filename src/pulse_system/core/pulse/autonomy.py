@@ -13,12 +13,12 @@ FIRST_DEPARTURE_ORIENTATION = (
 )
 
 def permits_round_slice(event):
-    """Only the explicitly started practice and its retained activations yield."""
+    """The explicit practice, retained activations and native quiet reentry can yield."""
     from pulse_system.core.types import CausalEventKind, CausalEventSource
 
     return (event.kind is CausalEventKind.SPONTANEOUS
             and event.source is CausalEventSource.SELF
-            and event.metadata.get("context_pulse") in {"first_departure", "provider_continuation"})
+            and event.metadata.get("context_pulse") in {"first_departure", "provider_continuation", "reentry"})
 
 
 ROUND_SLICE_CONTINUATION_ORIENTATION = (

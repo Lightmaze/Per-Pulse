@@ -479,6 +479,7 @@ class KernelHarnessRuntime:
         self._history_lineage = None
         self._context_for_turn = None
         self._input_for_turn = None
+        self._retain_round_slice_supersession = None
         self._publication = None
         self._lock = threading.Condition(threading.RLock())
         # Human WAITING_APPROVAL turns retain original Kernel ownership,
@@ -654,7 +655,8 @@ class KernelHarnessRuntime:
                    context_for_turn: Callable[[str, str], str] | None = None, work=None, team=None, local=None,
                    attention=None, notice=None, input_for_turn: Callable[[str, str], str | None] | None = None,
                    world_storage=None, posture=None,
-                   background_main_round_limit_for_turn=None) -> None:
+                   background_main_round_limit_for_turn=None,
+                   retain_round_slice_supersession=None) -> None:
         """Called by RuntimeService after it owns/reconciles the durable world."""
         if self.kernel is not None:
             raise RuntimeError("Kernel runtime is already bound")
@@ -662,6 +664,7 @@ class KernelHarnessRuntime:
         self._history_lineage = history_lineage
         self._context_for_turn = context_for_turn
         self._input_for_turn = input_for_turn
+        self._retain_round_slice_supersession = retain_round_slice_supersession
         self.work = work
         self.team = team
         self.local = local
@@ -1205,6 +1208,8 @@ class KernelHarnessRuntime:
             for previous in self.kernel.store.unsettled_turns_for_session(scope.session_scope()):
                 if previous.scope.turn_id != scope.turn_id:
                     if self.can_supersede(previous):
+                        if self._retain_round_slice_supersession is not None:
+                            self._retain_round_slice_supersession(previous.scope.turn_id, scope.turn_id)
                         runtime.runner.abort(previous.scope, reason="superseded_by_new_message")
                         continue
                     raise _error("kernel_recovery_required", "resolve the previous nonterminal Kernel turn before new work")
@@ -1468,15 +1473,18 @@ class KernelHarnessRuntime:
         """A blocked turn whose actions are all settled cannot have an effect in doubt."""
         if previous.status is not TurnStatus.BLOCKED:
             return False
+        return self._settled_turn_effects(previous)
+
+    def can_continue_superseded_slice(self, previous) -> bool:
+        """Recheck effects after a separately witnessed safe user supersession."""
+        return previous.status is TurnStatus.CANCELLED and self._settled_turn_effects(previous)
+
+    def _settled_turn_effects(self, previous) -> bool:
         assert self.kernel is not None
         in_doubt = (ActionStatus.INTENT, ActionStatus.APPROVAL_PENDING, ActionStatus.STARTING,
                     ActionStatus.RUNNING, ActionStatus.TERMINALIZING, ActionStatus.UNCERTAIN)
-        session_scope = previous.scope.session_scope()
-        for status in in_doubt:
-            for action in self.kernel.store.actions_for_session(session_scope, status=status, limit=4096):
-                if action.scope.turn_id == previous.scope.turn_id:
-                    return False
-        return True
+        return not any(action.status in in_doubt
+                       for action in self.kernel.store.actions_for_turn(previous.scope))
 
     def succeed(self, old_engram_id: str, new_engram_id: str,
                 *, capacity_timeout_sec: float | None = None) -> None:
