@@ -1291,3 +1291,37 @@ def test_native_revision_staged_content_cannot_differ_from_actual_action(native)
     native.tool.drain()
     assert native.memory.get_experience(before["id"]) == before
     assert native.runtime.storage.load_component_state(staged["request_id"])["error_code"] == "revision_identity_conflict"
+
+
+def test_shared_revision_keeps_receiving_work_feedback_private(native):
+    before, _, _ = revision_turn(native)
+    updated = native.memory.revise_from_feedback(
+        before["id"], expected_revision=before["revision"],
+        changes={"lesson": "Choose the verified source once assumptions are settled."},
+        evidence="Private receiving Work feedback",
+        source={"kind": "model_interpreted_user_revision", "context_id": "work:receiving",
+                "feedback_message_id": "receiving-private-message"},
+    )
+    assert updated["feedback"][-1]["evidence"] == "Private receiving Work feedback"
+    for context in ("", "work:receiving", "work:later"):
+        material = native.memory.material_experience(
+            subject_id=native.scope.engram_id, context_id=context, experience_id=before["id"],
+        )
+        assert material["lesson"] == updated["lesson"]
+        assert material["feedback"][-1] == {"verdict": "revised", "revision": before["revision"]}
+
+
+def test_cross_context_revision_rejects_private_scope(native):
+    before, values, _ = revision_turn(native)
+    other = native.memory.add_experience(
+        subject_id=native.scope.engram_id, context_id="work:other-page", scope="context",
+        **{key: before[key] for key in (
+            "title", "lesson", "encounter", "conditions", "counterexamples", "shift", "source", "record_type",
+        )},
+    )
+    arguments = {**values, "experience_id": other["id"], "expected_revision": other["revision"],
+                 "result_message_id": native.original.id}
+    with pytest.raises(ScopeConflict, match="active shared experience"):
+        remember(native, arguments, action="private-cross-revision")
+    assert native.memory.get_experience(other["id"]) == other
+    assert native.tool._requests(pending=True) == []
