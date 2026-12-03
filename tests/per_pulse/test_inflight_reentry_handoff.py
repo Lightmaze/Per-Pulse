@@ -5,6 +5,7 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import threading
 import time
@@ -171,6 +172,11 @@ def test_return_during_running_reentry_preserves_effect_and_revises_before_next_
             assert pending() == [{"pageId": work, "count": 1}]
             assert retained_events(runtime, center) == []
             assert decisions == ["background-first", "revision"]
+            budget = pages.pulse_status()["budget"]
+            opens = datetime.fromisoformat(budget["nextAdmissionAfter"])
+            assert timedelta(minutes=58) < opens - datetime.now(timezone.utc) <= timedelta(hours=1)
+            assert controller.snapshot(now=opens - timedelta(seconds=1))["budget"]["remaining"] == 0
+            assert controller.snapshot(now=opens + timedelta(seconds=1))["budget"]["remaining"] == 1
             continuation_id = None
         assert retained.stat().st_mtime_ns == original_mtime
 
