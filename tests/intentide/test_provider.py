@@ -36,7 +36,8 @@ async def test_responses_request_keeps_context_local_and_parses_parallel_tools()
         assert request.headers["authorization"] == "Bearer test-secret"
         return httpx.Response(200, json=response_payload(
             {"type": "reasoning", "summary": []}, message("Reading the available material."),
-            function(), function('{"path":"ideas.md"}', call_id="call_other")))
+            function(), function('{"path":"ideas.md"}', call_id="call_other"),
+            model="reported-test-model"))
 
     tools = [{"type": "function", "function": {"name": "read_file", "description": "Read a file",
               "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
@@ -52,12 +53,29 @@ async def test_responses_request_keeps_context_local_and_parses_parallel_tools()
     assert reply.calls == [ToolCall("call_read", "read_file", {"path": "notes.md"}),
                            ToolCall("call_other", "read_file", {"path": "ideas.md"})]
     assert reply.usage["input_tokens_details"]["cached_tokens"] == 64
+    assert reply.response_id == "resp_protocol_fixture"
+    assert reply.model == "reported-test-model"
     assert json.loads(seen[0]["input"][0]["content"][0]["text"]) == context
     assert seen[0]["tools"][0]["strict"] is False
     assert "function" not in seen[0]["tools"][0]
     assert seen[0]["model"] == "explicit-test-model"
     assert all(request["store"] is False and "previous_response_id" not in request for request in seen)
     assert tools[0]["function"].get("strict") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [{}, {"id": None, "model": None},
+                                      {"id": 7, "model": {"unexpected": "value"}}])
+async def test_response_accounting_identity_is_optional_text(metadata):
+    payload = response_payload(message("An ordinary response"))
+    payload.pop("id")
+    payload.update(metadata)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=payload)
+    )) as client:
+        reply = await OpenAIResponsesProvider("test-secret", "test-model", client=client).respond({}, [])
+    assert reply.response_id is None and reply.model is None
+    assert reply.usage == payload["usage"]
 
 
 @pytest.mark.asyncio

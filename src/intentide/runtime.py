@@ -58,6 +58,7 @@ class Runtime:
         self._signal = asyncio.Event()
         self._main: asyncio.Task | None = None
         self._model: asyncio.Task | None = None
+        self._request_id: str | None = None
         self._workers: dict[str, asyncio.Task] = {}
         self._timer_workers: set[str] = set()
         self._closing = False
@@ -94,8 +95,9 @@ class Runtime:
             await asyncio.gather(self._main, return_exceptions=True)
         if self._model:
             await asyncio.gather(self._model, return_exceptions=True)
-            self._model = None
         await asyncio.gather(*self._workers.values(), return_exceptions=True)
+        # A model reply may have arrived just before close, or an adapter may
+        # return one during cancellation. Keep its accounting, not its decision.
         # A cancelled sandbox may carry both partial output and a durable
         # cleanup identity. Settle those facts before generic crash recovery.
         await self._collect()
@@ -223,12 +225,31 @@ class Runtime:
                    "pending_actions": [self._context_action(a) for a in self.store.actions(statuses=["prepared", "running"])],
                    "capacity": {"concurrent_io_actions": self.max_actions,
                                 "pending_actions_including_alarms": self.max_pending}}
+        self._request_id = str(uuid.uuid4())
         self._model = asyncio.create_task(self.provider.respond(context, self._tools), name="intentide-model")
+
+    def _model_receipt(self, reply: Any = None) -> dict:
+        usage = getattr(reply, "usage", None)
+        receipt = {"request_id": self._request_id, "usage": usage,
+                   "usage_status": "reported" if usage else "unknown"}
+        for key in ("response_id", "model"):
+            value = getattr(reply, key, None)
+            if value is not None:
+                receipt[key] = value
+        return receipt
+
+    def _discard_model(self, reason: str, outcome: str, reply: Any = None) -> None:
+        self._commit(self.store.load(), ("cycle.discarded", {
+            "reason": reason, "outcome": outcome, **self._model_receipt(reply),
+            "incomplete_reason": getattr(reply, "incomplete_reason", None)}))
 
     def _apply_reply(self, reply: Any) -> None:
         state = self.store.load()
+        if self._closing:
+            self._discard_model("Host shutdown superseded the request", "replied", reply)
+            return
         if state["generation"] != self._generation or state["mode"] != "awake":
-            self._commit(state, ("cycle.discarded", {"reason": "Human control superseded the request", "usage": reply.usage}))
+            self._discard_model("Human control superseded the request", "replied", reply)
             return
         state["cycles"] += 1
         state["seen_event_seq"] = self._input_seq
@@ -236,7 +257,7 @@ class Runtime:
         if state["activity"]:
             state["activity"]["remaining_steps"] -= 1
         events: list[tuple[str, dict]] = [("cycle.completed", {
-            "cycle": state["cycles"], "text": reply.text, "usage": reply.usage,
+            "cycle": state["cycles"], "text": reply.text, **self._model_receipt(reply),
             "incomplete_reason": getattr(reply, "incomplete_reason", None),
             "activity_id": state["activity"]["id"] if state["activity"] else None})]
         actions = []
@@ -344,7 +365,11 @@ class Runtime:
 
     def _provider_failure(self, exc: Exception) -> None:
         state = self.store.load()
+        if self._closing:
+            self._discard_model("Host shutdown superseded the request", "failed")
+            return
         if state["generation"] != self._generation or state["mode"] != "awake":
+            self._discard_model("Human control superseded the request", "failed")
             return
         retryable = bool(getattr(exc, "retryable", False))
         # Provider adapters expose safe messages; unexpected exception details stay out of history.
@@ -360,18 +385,26 @@ class Runtime:
         else:
             state["mode"] = "paused"
         self._commit(state, ("provider.error", {"message": message, "retryable": retryable,
-                                               "retry_at": self._retry_at or None}))
+                                               "retry_at": self._retry_at or None,
+                                               **self._model_receipt()}))
 
     async def _collect(self) -> None:
         if self._model and self._model.done():
             task, self._model = self._model, None
-            if not task.cancelled():
-                try:
-                    reply = task.result()
-                except Exception as exc:
-                    self._provider_failure(exc)
+            try:
+                if task.cancelled():
+                    reason = ("Host shutdown superseded the request" if self._closing
+                              else "The model request was cancelled")
+                    self._discard_model(reason, "cancelled")
                 else:
-                    self._apply_reply(reply)
+                    try:
+                        reply = task.result()
+                    except Exception as exc:
+                        self._provider_failure(exc)
+                    else:
+                        self._apply_reply(reply)
+            finally:
+                self._request_id = None
         for action_id, task in list(self._workers.items()):
             if not task.done():
                 continue

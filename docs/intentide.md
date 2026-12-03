@@ -75,6 +75,15 @@ prepared actions. Dispatch follows commit. A crash between an external effect
 and its receipt is represented honestly as an unknown outcome. The subject can
 inspect the resulting world before choosing another action.
 
+Graceful host shutdown settles each outstanding model request once in the event
+history. A reply received before or during cancellation becomes `cycle.discarded`,
+retaining reported usage and available response identity without applying its
+decision or changing the saved mode, intentions, activity or observation cursor.
+Cancelled or failed requests without a reply record unknown usage, not zero.
+Terminal records carry a local request ID; empty reply usage is also marked
+unknown. This accounting covers requests settled by the running host, not usage
+reconciliation after a process crash.
+
 An alarm records its absolute deadline when dispatch starts. A host restart
 retains that deadline; an overdue reminder is delivered once, with its original
 deadline and actual delivery time in the receipt. Already-started alarms keep

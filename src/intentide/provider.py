@@ -30,6 +30,8 @@ class Reply:
     calls: list[ToolCall] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     incomplete_reason: str | None = None
+    response_id: str | None = None
+    model: str | None = None
 
 
 class Provider(Protocol):
@@ -179,7 +181,11 @@ def _reply(payload: Any) -> Reply:
         reason = details.get("reason") if isinstance(details, dict) else None
         if reason not in {"max_output_tokens", "max_messages", "content_filter", "steered"}:
             reason = "unknown"
-    return Reply("\n\n".join(texts), calls, usage, reason)
+    # Response identity is accounting metadata, never a continuation cursor.
+    response_id, model = payload.get("id"), payload.get("model")
+    return Reply("\n\n".join(texts), calls, usage, reason,
+                 response_id if isinstance(response_id, str) and response_id else None,
+                 model if isinstance(model, str) and model else None)
 
 
 class OpenAIResponsesProvider:
