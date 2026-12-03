@@ -42,7 +42,8 @@ def check_source_paths(read, names: set[str], prefix: str) -> None:
         assert hashlib.sha256(read(name)).hexdigest() == digest, f"Changed public TLS fixture: {name}"
 
 
-def check_client(read, names: set[str], prefix: str, entry: str = "index.html") -> None:
+def check_client(read, names: set[str], prefix: str, entry: str = "index.html",
+                 required_notices: tuple[str, ...] = ("react-markdown", "remark-gfm")) -> None:
     assert prefix + entry in names, f"Missing client entry point: {prefix + entry}"
     html = read(prefix + entry).decode("utf-8")
     assert '<div id="root"></div>' in html, "Missing client entry point"
@@ -54,7 +55,8 @@ def check_client(read, names: set[str], prefix: str, entry: str = "index.html") 
         assert name in names and len(read(name)) > 100, f"Missing/empty client asset: {name}"
     assert prefix + "THIRD_PARTY_NOTICES.txt" in names, f"Missing bundled licenses: {prefix}"
     notices = read(prefix + "THIRD_PARTY_NOTICES.txt")
-    assert b"react-markdown " in notices and b"remark-gfm " in notices
+    for package in required_notices:
+        assert (package + " ").encode() in notices, f"Missing bundled license: {package}"
     assert b"Permission is hereby granted" in notices, "Missing bundled licenses"
 
 
@@ -89,7 +91,7 @@ def verify(directory: Path, version: str) -> list[Path]:
         for license_name in ("LICENSE", "NOTICE"):
             assert any(name.endswith("/licenses/" + license_name) for name in names), license_name
         check_client(archive.read, names, "per_pulse/static/")
-        check_client(archive.read, names, "intentide/static/", "intentide.html")
+        check_client(archive.read, names, "intentide/static/", "intentide.html", ("react-markdown",))
     with tarfile.open(source, "r:gz") as archive:
         raw_names = archive.getnames()
         assert len(raw_names) == len(set(raw_names)), "Duplicate source archive paths"
@@ -112,7 +114,7 @@ def verify(directory: Path, version: str) -> list[Path]:
         for module in ("__init__.py", "cli.py", "__main__.py"):
             assert prefix + "src/intentide/" + module in names, f"Missing Intentide source: {module}"
         check_client(read, names, prefix + "web/dist/")
-        check_client(read, names, prefix + "web/intentide-dist/", "intentide.html")
+        check_client(read, names, prefix + "web/intentide-dist/", "intentide.html", ("react-markdown",))
     files = [wheel, source]
     checksums = []
     for path in files:

@@ -113,9 +113,9 @@ def test_intentide_client_requires_its_entry_assets_and_bundled_licenses(missing
         prefix + "intentide.html": b'<div id="root"></div><script src="/assets/app.js"></script><link href="/assets/app.css">',
         prefix + "assets/app.js": b"x" * 101,
         prefix + "assets/app.css": b"x" * 101,
-        prefix + "THIRD_PARTY_NOTICES.txt": b"react-markdown 10\nremark-gfm 4\nPermission is hereby granted",
+        prefix + "THIRD_PARTY_NOTICES.txt": b"react-markdown 10\nPermission is hereby granted",
     }
-    verifier.check_client(files.__getitem__, set(files), prefix, "intentide.html")
+    verifier.check_client(files.__getitem__, set(files), prefix, "intentide.html", ("react-markdown",))
     del files[prefix + missing]
     with pytest.raises(AssertionError):
-        verifier.check_client(files.__getitem__, set(files), prefix, "intentide.html")
+        verifier.check_client(files.__getitem__, set(files), prefix, "intentide.html", ("react-markdown",))
