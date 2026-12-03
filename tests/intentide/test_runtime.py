@@ -555,17 +555,18 @@ async def test_recall_reads_every_character_of_a_retained_long_event(tmp_path):
 
     provider = QueueProvider()
     async with running(tmp_path, provider, start_awake=False) as (runtime, store, _):
-        long_text = "A retained observation: " + "Chapter details, including the narrator's perspective. " * 150
+        long_text = "A retained observation: " + "Chapter details: 潮水, including the narrator's perspective. " * 150
         store.commit(store.load(), events=[("reading.observation", {"text": long_text})])
         retained = store.recent_events(limit=1)[0]
         sequence = retained["seq"]
         await runtime.control("resume")
         await eventually(lambda: len(provider.contexts) == 1)
         compacted = next(event for event in provider.contexts[0]["observations"] if event["seq"] == sequence)
-        assert len(compacted["data"]["text"]) < len(long_text)
-        assert "full value retained" in compacted["data"]["text"]
-        chunks = []
-        offset = 0
+        assert compacted["truncated"] is True
+        assert "data" not in compacted
+        chunks = [compacted["json_excerpt"]]
+        offset = compacted["next_offset"]
+        assert offset == len(chunks[0])
         request_index = 0
         while True:
             request_index += 1
@@ -611,22 +612,55 @@ async def test_context_budget_advances_cursor_only_through_delivered_observation
         # Arrive while the model is still using the preceding snapshot.
         await runtime.message("A message that arrived during the model request.")
         late = store.recent_events(limit=1)[0]
-        provider.replies.put_nowait(Reply(text="Process only the observations supplied so far."))
-        await eventually(lambda: len(provider.contexts) == 2)
-        assert store.load()["seen_event_seq"] == first_cursor
-        second = provider.contexts[1]["observations"]
-        assert second[0]["seq"] == first_cursor + 1
-        delivered = first_sequences | {event["seq"] for event in second if event["kind"] == "reading.observation"}
+        delivered = set(first_sequences)
+        previous_cursor = first_cursor
+        while store.load()["seen_event_seq"] < late["seq"]:
+            expected = len(provider.contexts) + 1
+            provider.replies.put_nowait(Reply(text="Process only the observations supplied so far."))
+            await eventually(lambda: len(provider.contexts) == expected)
+            assert store.load()["seen_event_seq"] == previous_cursor
+            context = provider.contexts[-1]
+            observations = context["observations"]
+            assert observations[0]["seq"] == previous_cursor + 1
+            # History never leaks not-yet-delivered observations across a full
+            # budget, and uses the same budget without duplicating new input.
+            assert all(event["seq"] <= previous_cursor for event in context["recent_history"])
+            assert sum(len(json.dumps(event, ensure_ascii=False)) for event in
+                       context["recent_history"] + observations) <= 48_000
+            delivered.update(event["seq"] for event in observations if event["kind"] == "reading.observation")
+            previous_cursor = observations[-1]["seq"]
         assert delivered == all_sequences
-        assert any(event["seq"] == late["seq"] for event in second)
-        assert store.load()["seen_event_seq"] < late["seq"]
-        provider.replies.put_nowait(Reply(text="Now process the remaining observations and new message."))
-        await eventually(lambda: len(provider.contexts) == 3)
-        assert store.load()["seen_event_seq"] == second[-1]["seq"]
-        assert store.load()["seen_event_seq"] >= late["seq"]
         # Excerpting changes neither the retained facts nor their ordering.
         retained = [event for event in store.events() if event["kind"] == "reading.observation"]
         assert retained == original
+
+
+@pytest.mark.asyncio
+async def test_working_history_keeps_source_across_activity_and_tool_events(tmp_path):
+    provider = QueueProvider()
+    async with running(tmp_path, provider, start_awake=False) as (runtime, store, _):
+        store.commit(store.load(), events=[("cycle.completed", {"text": "A poem to read after waking."})])
+        poem = store.recent_events(limit=1)[0]
+        # A policy change and a few actions can create more than twelve events
+        # while taking only a small fraction of a useful working context.
+        store.commit(store.load(), events=[("tool.result", {"index": index, "result": "done"})
+                                           for index in range(20)])
+        state = store.load()
+        state["seen_event_seq"] = store.recent_events(limit=1)[0]["seq"]
+        store.commit(state)
+        await runtime.control("resume")
+        await eventually(lambda: len(provider.contexts) == 1)
+        context = provider.contexts[0]
+        assert poem in context["recent_history"]
+        assert not {event["seq"] for event in context["recent_history"]} & {
+            event["seq"] for event in context["observations"]}
+
+
+def test_small_receipts_keep_nested_scalars_arrays_and_read_offsets():
+    event = {"seq": 7, "kind": "action.updated", "created_at": 1.0, "data": {
+        "result": {"entries": [{"bytes": index, "present": True} for index in range(70)],
+                   "text": "x" * 1800, "next_offset": 1800, "truncated": False}}}
+    assert Runtime._context_event(event) == event
 
 
 def synthetic_execution(identity, *, created=False):

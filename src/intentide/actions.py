@@ -5,10 +5,12 @@ import asyncio
 from collections.abc import Callable
 import hashlib
 import ipaddress
+import json
 import math
 import os
 from pathlib import Path
 import socket
+import stat
 import tempfile
 import time
 from typing import Any, TYPE_CHECKING
@@ -24,6 +26,9 @@ MAX_READ_CHARS = 16_000
 MAX_FETCH_BYTES = 2 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 30.0
 MAX_REDIRECTS = 5
+MAX_LIST_CHARS = 4000
+DEFAULT_LIST_LIMIT = 25
+MAX_LIST_LIMIT = 200
 
 
 class ActionExecutor:
@@ -50,8 +55,12 @@ class ActionExecutor:
 
         path = {"type": "string", "description": "A path relative to your file workspace."}
         definitions = [
-            tool("list_files", "List the immediate files and directories in your file workspace.",
-                 {"path": {**path, "default": "."}}, []),
+            tool("list_files", "List a page of immediate files and directories, ordered by filename. Continue with next_after until it is null. Pages keep complete names and paths; long entries can reduce the count. Each call reads the current directory: restart without after to see new names inserted before your cursor. Symlinks are listed without following them.",
+                 {"path": {**path, "default": "."},
+                  "after": {"type": "string", "maxLength": 4096,
+                            "description": "The previous page's next_after filename, not a path."},
+                  "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_LIMIT,
+                            "default": DEFAULT_LIST_LIMIT}}, []),
             tool("read_file", "Read UTF-8 text from your file workspace. Offsets and limits count characters; use next_offset to continue a truncated result.",
                  {"path": path,
                   "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -115,25 +124,48 @@ class ActionExecutor:
             raise ValueError("Paths must stay inside the file workspace")
         return resolved
 
-    def _list_files(self, path: str = ".") -> dict:
+    def _list_files(self, path: str = ".", after: str | None = None, limit: int = DEFAULT_LIST_LIMIT) -> dict:
+        if type(limit) is not int or not 1 <= limit <= MAX_LIST_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
+        if after is not None and (not isinstance(after, str) or len(after) > 4096 or "/" in after or "\x00" in after):
+            raise ValueError("after must be a filename cursor, not a path")
         directory = self._path(path)
         if not directory.is_dir():
             raise ValueError("The requested path is not a directory")
-        entries = []
+        page = {"path": directory.relative_to(self.root).as_posix(), "entries": [], "next_after": None}
+        entries = page["entries"]
         for child in sorted(directory.iterdir(), key=lambda item: item.name):
+            if after is not None and child.name <= after:
+                continue
             # Listing never follows links or reveals their outside destinations.
-            if child.is_symlink():
+            try:
+                details = child.lstat()
+            except FileNotFoundError:
+                # A page is a fresh directory observation, not a durable snapshot.
+                continue
+            if stat.S_ISLNK(details.st_mode):
                 kind, size = "symlink", None
-            elif child.is_dir():
+            elif stat.S_ISDIR(details.st_mode):
                 kind, size = "directory", None
-            elif child.is_file():
-                kind, size = "file", child.stat().st_size
+            elif stat.S_ISREG(details.st_mode):
+                kind, size = "file", details.st_size
             else:
                 kind, size = "other", None
-            entries.append({"name": child.name,
-                            "path": str(child.relative_to(self.root)),
-                            "kind": kind, "bytes": size})
-        return {"path": str(directory), "entries": entries}
+            entry = {"name": child.name, "path": child.relative_to(self.root).as_posix(),
+                     "kind": kind, "bytes": size}
+            # Reserve the cursor in the size calculation even when this might
+            # be the final entry. Look ahead to an actual surviving entry before
+            # claiming another page exists.
+            candidate = {"path": page["path"], "entries": [*entries, entry], "next_after": child.name}
+            oversized = len(json.dumps(candidate, ensure_ascii=False)) > MAX_LIST_CHARS
+            if entries and (len(entries) >= limit or oversized):
+                page["next_after"] = entries[-1]["name"]
+                break
+            entries.append(entry)
+            if oversized:
+                page["oversized_entry"] = True
+                page["note"] = "This single entry exceeds the normal page length; its full name and path are retained."
+        return page
 
     def _read_file(self, path: str, offset: int = 0, limit: int = MAX_READ_CHARS) -> dict:
         if type(offset) is not int or offset < 0:

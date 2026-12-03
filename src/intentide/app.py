@@ -105,13 +105,9 @@ def create_app(runtime: Runtime, *, start_awake: bool = False,
     async def materials(path: str = ".", after: str | None = Query(None, max_length=4096),
                         limit: int = Query(100, ge=1, le=200)):
         try:
-            listing = await runtime.executor.execute("list_files", {"path": path})
+            return await runtime.executor.execute("list_files", {"path": path, "after": after, "limit": limit})
         except (ValueError, OSError) as exc:
             raise HTTPException(404, "This directory is not available in the workspace.") from exc
-        entries = [entry for entry in listing["entries"] if after is None or entry["name"] > after]
-        page = entries[:limit]
-        return {"path": Path(path).as_posix(), "entries": page,
-                "next_after": page[-1]["name"] if len(entries) > limit else None}
 
     packaged = Path(__file__).parent / "static"
     development = Path(__file__).parents[2] / "web" / "intentide-dist"

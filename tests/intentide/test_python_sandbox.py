@@ -277,11 +277,16 @@ async def test_real_double_cancellation_finishes_cleanup_and_retains_output(tmp_
 
     async def collect(client, metadata, process, partial):
         reader = process.stdout
+        received = bytearray()
 
         class ObservedReader:
             async def read(self, size):
-                data = await reader.read(size)
-                if b"before cancellation" in data:
+                # Exercise real stream fragmentation, and cancel only after
+                # every byte asserted below has reached the collector. A print
+                # call may deliver its text and newline in separate reads.
+                data = await reader.read(min(size, 3))
+                received.extend(data)
+                if b"before cancellation\n" in received:
                     observed.set()
                 return data
 

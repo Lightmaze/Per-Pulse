@@ -1,13 +1,14 @@
 """Real local artifacts and bounded asynchronous external actions."""
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 import socket
 
 import httpx
 import pytest
 
-from intentide.actions import ActionExecutor, MAX_FETCH_BYTES
+from intentide.actions import ActionExecutor, DEFAULT_LIST_LIMIT, MAX_FETCH_BYTES, MAX_LIST_CHARS
 
 
 def run(coroutine):
@@ -39,6 +40,134 @@ def test_files_return_real_receipts_and_character_offsets(tmp_path):
     run(executor.execute("write_file", {"path": "notes/story.txt", "content": "Updated"}))
     assert target.read_text() == "Updated"
     assert [item.name for item in target.parent.iterdir()] == ["story.txt"]
+
+
+def test_listing_empty_directory_and_exhausted_cursor_have_no_next_page(tmp_path):
+    executor = ActionExecutor(tmp_path)
+    assert run(executor.execute("list_files", {})) == {"path": ".", "entries": [], "next_after": None}
+    (tmp_path / "only.txt").write_text("one")
+    assert run(executor.execute("list_files", {"after": "only.txt"})) == {
+        "path": ".", "entries": [], "next_after": None,
+    }
+
+
+def test_listing_traverses_every_complete_name_with_bounded_pages(tmp_path):
+    executor = ActionExecutor(tmp_path / "materials")
+    names = [f"{index:03d}-" + "chapter-" * 10 + '雪"\\\n.md' for index in range(105)]
+    names += ["pulse-ideas.md", "runtime-guide.md"]
+    for name in names:
+        (executor.root / name).write_text("data")
+    (executor.root / "nested").mkdir()
+    (executor.root / "nested" / "inside.txt").write_text("inside")
+    (executor.root / "link").symlink_to(tmp_path / "outside-private-file")
+    expected = sorted([*names, "nested", "link"])
+    cursor, collected, pages = None, [], 0
+    while True:
+        page = run(executor.execute("list_files", {"after": cursor}))
+        pages += 1
+        assert page["path"] == "."
+        assert 1 <= len(page["entries"]) <= DEFAULT_LIST_LIMIT
+        assert len(json.dumps(page, ensure_ascii=False)) <= MAX_LIST_CHARS
+        assert all(entry["path"] == entry["name"] for entry in page["entries"])
+        collected.extend(page["entries"])
+        if page["next_after"] is None:
+            break
+        assert page["next_after"] == page["entries"][-1]["name"]
+        assert cursor is None or page["next_after"] > cursor
+        cursor = page["next_after"]
+    assert pages > 5  # The character budget reduces pages below the count limit.
+    assert [entry["name"] for entry in collected] == expected
+    assert len({entry["name"] for entry in collected}) == len(expected)
+    by_name = {entry["name"]: entry for entry in collected}
+    assert by_name["link"]["kind"] == "symlink"
+    assert by_name["link"]["bytes"] is None
+    assert by_name["nested"]["kind"] == "directory"
+    assert all(by_name[name]["bytes"] == 4 for name in names)
+    nested = run(executor.execute("list_files", {"path": "./nested"}))
+    assert nested["path"] == "nested"
+    assert nested["entries"] == [{"name": "inside.txt", "path": "nested/inside.txt", "kind": "file", "bytes": 6}]
+
+
+def test_listing_cursor_survives_deletions_and_interleaved_insertions(tmp_path, monkeypatch):
+    executor = ActionExecutor(tmp_path)
+    for name in ("a.md", "b.md", "d.md", "f.md"):
+        (tmp_path / name).write_text(name)
+    original_lstat = Path.lstat
+    disappearing = tmp_path / "d.md"
+    removed = False
+
+    def lstat(path, *args, **kwargs):
+        nonlocal removed
+        if path == disappearing and not removed:
+            removed = True
+            path.unlink()
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    first = run(executor.execute("list_files", {"limit": 2}))
+    assert [entry["name"] for entry in first["entries"]] == ["a.md", "b.md"]
+    assert removed and first["next_after"] == "b.md"
+    (tmp_path / "b.md").unlink()  # The anchor need not keep existing.
+    (tmp_path / "aa.md").write_text("Inserted before the cursor")
+    (tmp_path / "c.md").write_text("Inserted after the cursor")
+    second = run(executor.execute("list_files", {"after": first["next_after"], "limit": 2}))
+    assert [entry["name"] for entry in second["entries"]] == ["c.md", "f.md"]
+    assert second["next_after"] is None
+    refreshed = run(executor.execute("list_files", {}))
+    assert [entry["name"] for entry in refreshed["entries"]] == ["a.md", "aa.md", "c.md", "f.md"]
+
+
+def test_single_oversized_path_is_complete_and_still_advances(tmp_path):
+    executor = ActionExecutor(tmp_path)
+    directory = tmp_path
+    for index in range(22):
+        directory = directory / (f"level-{index:02d}-" + "x" * 90)
+        directory.mkdir()
+    names = [prefix + "y" * 180 + ".txt" for prefix in ("a-", "b-")]
+    for name in names:
+        (directory / name).write_text("kept")
+    path = directory.relative_to(tmp_path).as_posix()
+    first = run(executor.execute("list_files", {"path": path}))
+    assert first["oversized_entry"] is True
+    assert "full name and path" in first["note"]
+    assert len(json.dumps(first, ensure_ascii=False)) > MAX_LIST_CHARS
+    assert first["entries"] == [{"name": names[0], "path": path + "/" + names[0], "kind": "file", "bytes": 4}]
+    assert first["next_after"] == names[0]
+    second = run(executor.execute("list_files", {"path": path, "after": first["next_after"]}))
+    assert second["oversized_entry"] is True
+    assert second["entries"][0]["path"] == path + "/" + names[1]
+    assert second["next_after"] is None
+
+
+def test_short_name_page_over_64_entries_reaches_model_context_intact(tmp_path):
+    from intentide.runtime import Runtime
+    from intentide.store import Store
+
+    executor = ActionExecutor(tmp_path)
+    for index in range(100):
+        (tmp_path / f"{index:02d}").touch()
+    page = run(executor.execute("list_files", {"limit": 200}))
+    assert len(page["entries"]) > 64
+    assert len(json.dumps(page, ensure_ascii=False)) <= MAX_LIST_CHARS
+    store = Store(":memory:")
+    try:
+        store.commit(store.load(), actions=[{"id": "listing", "name": "list_files", "arguments": {"limit": 200}}])
+        store.transition_action("listing", "running")
+        store.transition_action("listing", "succeeded", page)
+        observation = Runtime._context_event(store.recent_events(limit=1)[0])
+        assert "json_excerpt" not in observation
+        assert observation["data"]["result"] == page
+        remaining = run(executor.execute("list_files", {"limit": 200, "after": page["next_after"]}))
+        assert [entry["name"] for entry in page["entries"] + remaining["entries"]] == [f"{index:02d}" for index in range(100)]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("arguments", [{"limit": 0}, {"limit": 201}, {"limit": True},
+                                        {"after": True}, {"after": "nested/file"}, {"after": "bad\x00name"}])
+def test_invalid_listing_cursor_and_limit_fail_explicitly(tmp_path, arguments):
+    with pytest.raises(ValueError):
+        run(ActionExecutor(tmp_path).execute("list_files", arguments))
 
 
 @pytest.mark.parametrize("action,arguments", [

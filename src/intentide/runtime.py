@@ -204,10 +204,25 @@ class Runtime:
             size += event_size
         self._input_seq = unread[-1]["seq"] if unread else state["seen_event_seq"]
         self._generation = state["generation"]
+        # Keep a contiguous working history by size, not twelve implementation
+        # events. One action can generate several events; counting those used to
+        # evict an activity's source material after a single policy change.
+        history = []
+        for event in reversed(self.store.events_before(state["seen_event_seq"] + 1, limit=100)):
+            view = self._context_event(event)
+            event_size = len(json.dumps(view, ensure_ascii=False))
+            if size + event_size > 48_000:
+                break
+            history.append(view)
+            size += event_size
+        history.reverse()
         context = {"now": self.clock(), "subject": state, "observations": unread,
                    "capabilities": self._capabilities(),
-                   "recent_history": [self._context_event(e) for e in self.store.recent_events(limit=12)],
-                   "pending_actions": [self._compact(a) for a in self.store.actions(statuses=["prepared", "running"])],
+                   "recent_history": history,
+                   "history_window": {"first_seq": history[0]["seq"] if history else None,
+                                      "earlier_events_available": bool(state["seen_event_seq"] and
+                                          (not history or history[0]["seq"] > 1))},
+                   "pending_actions": [self._context_action(a) for a in self.store.actions(statuses=["prepared", "running"])],
                    "capacity": {"concurrent_io_actions": self.max_actions,
                                 "pending_actions_including_alarms": self.max_pending}}
         self._model = asyncio.create_task(self.provider.respond(context, self._tools), name="intentide-model")
@@ -296,26 +311,31 @@ class Runtime:
             return {"seq": seq, "text": text[offset:end], "next_offset": end if end < len(text) else None, "total_characters": len(text)}
         return None
 
-    @classmethod
-    def _compact(cls, value: Any, depth: int = 0) -> Any:
-        if isinstance(value, str):
-            return value if len(value) <= 1600 else value[:1600] + "… [excerpt; full value retained in the event log]"
-        if depth >= 5:
-            return "[nested content retained in the event log]"
-        if isinstance(value, list):
-            return [cls._compact(v, depth + 1) for v in value[:64]]
-        if isinstance(value, dict):
-            return {k: cls._compact(v, depth + 1) for k, v in value.items()}
-        return value
+    @staticmethod
+    def _context_action(action: dict) -> dict:
+        # Pending work needs its identity and purpose, not a partial object
+        # that silently changes nested values or hides array entries.
+        encoded = json.dumps(action, ensure_ascii=False)
+        if len(encoded) <= 6000:
+            return action
+        return {"id": action["id"], "name": action["name"], "status": action["status"],
+                "json_excerpt": encoded[:5000], "truncated": True,
+                "total_characters": len(encoded),
+                "note": "Full arguments are retained in the durable action record and appear in action.updated history events when dispatched."}
 
-    @classmethod
-    def _context_event(cls, event: dict) -> dict:
-        view = cls._compact(event)
-        encoded = json.dumps(view, ensure_ascii=False)
+    @staticmethod
+    def _context_event(event: dict) -> dict:
+        # Preserve the receipt's meaning: never shorten text while retaining
+        # its original next_offset, or silently discard entries from an array.
+        # This is the same JSON encoding used by recall_event, so its cursor
+        # continues the excerpt exactly, including non-ASCII text.
+        encoded = json.dumps(event, ensure_ascii=False)
         if len(encoded) > 6000:
             return {"seq": event["seq"], "kind": event["kind"], "created_at": event["created_at"],
-                    "data_excerpt": encoded[:5000], "truncated": True}
-        return view
+                    "json_excerpt": encoded[:5000], "truncated": True,
+                    "next_offset": 5000, "total_characters": len(encoded),
+                    "continuation": "Use recall_event with this seq and next_offset to continue the retained JSON."}
+        return event
 
     @staticmethod
     def _reason(args: dict) -> str:

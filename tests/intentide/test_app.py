@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 
-from intentide.actions import ActionExecutor
+from intentide.actions import ActionExecutor, MAX_LIST_CHARS
 from intentide.app import create_app
 from intentide.runtime import Runtime
 from intentide.store import Store
@@ -262,6 +262,37 @@ async def test_material_directory_pages_actual_files_independently_of_receipt_wi
             assert response.status_code == 404
             assert "private.md" not in response.text
         assert (await client.get("/api/materials", params={"limit": 201})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_material_api_drains_budget_limited_pages_without_losing_later_files(tmp_path):
+    executor = ActionExecutor(tmp_path / "materials")
+    names = [f"handoff-{index:03d}-" + "details-" * 9 + '雪".md' for index in range(105)]
+    names += ["pulse-ideas.md", "runtime-guide.md"]
+    for name in names:
+        (executor.root / name).write_text("synthetic material")
+    async with api(tmp_path, executor=executor) as (client, _, _, _):
+        collected, cursor, pages = [], None, 0
+        while True:
+            parameters = {"limit": 100}
+            if cursor is not None:
+                parameters["after"] = cursor
+            response = await client.get("/api/materials", params=parameters)
+            assert response.status_code == 200
+            page = response.json()
+            pages += 1
+            assert page == await executor.execute("list_files", {"limit": 100, "after": cursor})
+            assert len(json.dumps(page, ensure_ascii=False)) <= MAX_LIST_CHARS
+            assert 0 < len(page["entries"]) < 100
+            collected.extend(entry["name"] for entry in page["entries"])
+            if page["next_after"] is None:
+                break
+            assert cursor is None or page["next_after"] > cursor
+            cursor = page["next_after"]
+        assert pages > 2
+        assert collected == sorted(names)
+        assert len(set(collected)) == len(names)
+        assert {"pulse-ideas.md", "runtime-guide.md"} <= set(collected)
 
 
 @pytest.mark.asyncio

@@ -75,9 +75,13 @@ current activity intact. Every selection records the policy version, candidate
 weights and sampled activity. `finish_activity` requests another selection;
 `sleep` explicitly suspends cognition until the persisted wake time.
 
-`set_intentions` preserves revisable direction. Recent observations are bounded
-excerpts of the complete event log; `recall_event` retrieves any retained event
-in character ranges. Files provide longer-form notes and artifacts. The model
+`set_intentions` preserves revisable direction. New observations and a contiguous
+working history share a 48,000-character budget, with new observations delivered
+first. Complete small events retain their original fields; larger events carry
+an explicitly marked JSON excerpt and an exact `recall_event` continuation cursor.
+`recall_event` retrieves any retained event in character ranges. Files provide
+longer-form notes and artifacts. `list_files` returns complete entries in bounded
+pages; pass `next_after` as `after` to continue through the directory. The model
 receives pending identities and visible queue capacities, so it can work on
 something else while a tool or an alarm remains pending.
 
