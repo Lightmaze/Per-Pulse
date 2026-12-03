@@ -6133,6 +6133,7 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 input_for_turn=self._native_internal_input_for_turn,
                 world_storage=self._storage, posture=self._native_posture,
                 background_main_round_limit_for_turn=self._native_kernel_background_main_round_limit_for_turn,
+                retain_round_slice_supersession=self._retain_native_round_slice_supersession,
             )
         self._purpose_governance = PurposeGovernance(
             c.db_path,
@@ -8420,6 +8421,13 @@ class RuntimeService(_RuntimeShutdownCoordinator):
             with self._provider_continuation_lock:
                 self._provider_continuations.add(turn_id)
 
+    def _retain_native_round_slice_supersession(self, source_turn_id, next_turn_id):
+        # Called only at the native serial-history boundary, after the Kernel
+        # has confirmed that the previous blocked turn has no effect in doubt.
+        self._causal_ledger.retain_round_slice_supersession(
+            source_turn_id, next_turn_id, runtime_fence=self._current_runtime_fence(),
+        )
+
     def _retry_provider_continuations(self):
         from pulse_harness.core.errors import HarnessError as KernelError
         if not hasattr(self, "_provider_continuations"):
@@ -8438,6 +8446,22 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 try:
                     previous = self._harness.kernel.store.get_turn(scope)
                     safe = self._harness.can_supersede(previous)
+                    if not safe and turn.error_code == "autonomous_round_slice_complete":
+                        # The user carrier may have recorded the witness and
+                        # closed the Kernel turn since our first event read.
+                        event = self._causal_ledger.get_event(turn.event_id)
+                        if event is not None and permits_round_slice(event):
+                            revision_id = event.metadata.get("round_slice_superseded_by")
+                            revision = (self._causal_ledger.get_event(revision_id)
+                                        if isinstance(revision_id, str) else None)
+                            if (revision is not None
+                                    and revision.world_id == event.world_id
+                                    and revision.engram_id == event.engram_id
+                                    and revision.center_id == event.center_id
+                                    and revision.seq > event.seq
+                                    and revision.kind is CausalEventKind.STIMULUS
+                                    and revision.source is CausalEventSource.USER):
+                                safe = self._harness.can_continue_superseded_slice(previous)
                 except (KernelError, ValueError, KeyError):
                     safe = False
                 # Never replay an action whose physical outcome is unknown.
@@ -8615,17 +8639,19 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 or (event.kind is CausalEventKind.PULSE and event.source is CausalEventSource.SELF)):
             limit = config.max_background_main_model_rounds_per_turn
             if permits_round_slice(event):
-                # An explicitly started practice can require several bounded local
-                # activations. Yield before dispatching another model request;
-                # the existing continuation path checks all effect receipts
-                # and re-enters through the ordinary Pulse/allowance gates.
-                # Explicit ticks and unrelated round ceilings keep their
-                # existing semantics.
+                # Yield only at a native model-round boundary, after the previous
+                # round's tool effects settle. Ordinary quiet reentry keeps its
+                # existing round ceiling unless a new local user input is waiting.
+                # Explicit ticks and propagation retain their existing semantics.
                 from pulse_harness.core.errors import ProviderUnavailable
 
                 context = "" if turn.execution_context in {"", "home"} else turn.execution_context
                 scope = self._harness.scope_for(engram_id, context).for_turn(turn_id)
-                if self._harness.kernel.store.next_model_round_index(scope) >= limit:
+                rounds = self._harness.kernel.store.next_model_round_index(scope)
+                revision_waiting = (rounds > 0
+                                    and self._causal_ledger.has_queued_user_revision(event))
+                slice_limit = event.metadata.get("context_pulse") != "reentry" and rounds >= limit
+                if revision_waiting or slice_limit:
                     raise ProviderUnavailable(
                         "The retained background task reached its local round boundary.",
                         code="autonomous_round_slice_complete",

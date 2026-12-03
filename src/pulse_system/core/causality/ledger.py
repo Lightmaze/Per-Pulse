@@ -1083,6 +1083,61 @@ class CausalLedger:
     def list_causal_events(self, *args: Any, **kwargs: Any) -> list[CausalEvent]:
         return self.list_events(*args, **kwargs)
 
+    def has_queued_user_revision(self, event: CausalEvent) -> bool:
+        """A newer genuine input in the same local history is waiting."""
+        with self._storage._lock:
+            return self._storage._conn.execute(
+                "SELECT 1 FROM causal_events WHERE world_id=? AND engram_id=? "
+                "AND center_id IS ? AND seq>? AND kind='stimulus' "
+                "AND source='user' AND status='queued' LIMIT 1",
+                (event.world_id, event.engram_id, event.center_id, event.seq),
+            ).fetchone() is not None
+
+    def retain_round_slice_supersession(
+        self, source_turn_id: str, next_turn_id: str, *, runtime_fence: RuntimeFence,
+    ) -> None:
+        """Record a native safe supersession before the blocked turn is closed.
+
+        The caller has already checked the Kernel's effect receipts. Keep the
+        witness on the original World event, not in the evictable event stream.
+        """
+        with self._transaction() as conn:
+            self._assert_runtime_fence_uncommitted(conn, runtime_fence)
+            source_row = conn.execute(
+                f"SELECT {_TURN_COLUMNS} FROM harness_turns WHERE id=?", (source_turn_id,),
+            ).fetchone()
+            next_row = conn.execute(
+                f"SELECT {_TURN_COLUMNS} FROM harness_turns WHERE id=?", (next_turn_id,),
+            ).fetchone()
+            if source_row is None or next_row is None:
+                return
+            source, successor = self._row_to_turn(source_row), self._row_to_turn(next_row)
+            if (source.state is not HarnessTurnState.UNCERTAIN
+                    or source.error_code != "autonomous_round_slice_complete"
+                    or successor.state is not HarnessTurnState.RUNNING
+                    or source.engram_id != successor.engram_id
+                    or source.execution_context != successor.execution_context):
+                return
+            original = self._get_event_uncommitted(conn, source.event_id)
+            revision = self._get_event_uncommitted(conn, successor.event_id)
+            if (original is None or revision is None
+                    or original.world_id != revision.world_id
+                    or original.engram_id != revision.engram_id
+                    or original.center_id != revision.center_id
+                    or revision.seq <= original.seq
+                    or original.status is not CausalEventStatus.UNCERTAIN
+                    or revision.status is not CausalEventStatus.RUNNING
+                    or revision.kind is not CausalEventKind.STIMULUS
+                    or revision.source is not CausalEventSource.USER):
+                return
+            if "round_slice_superseded_by" not in original.metadata:
+                metadata = dict(original.metadata)
+                metadata["round_slice_superseded_by"] = revision.id
+                conn.execute(
+                    "UPDATE causal_events SET metadata=? WHERE id=?",
+                    (json.dumps(_metadata(metadata), ensure_ascii=False, sort_keys=True), original.id),
+                )
+
     def has_open_spontaneous_opportunity(self, world_id: str, engram_id: str,
                                        center_id: str | None) -> bool:
         """An empty local opportunity is coalesced only with an equivalent one.
