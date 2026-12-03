@@ -23,12 +23,13 @@ const port = socket.address().port;
 await new Promise(done => socket.close(done));
 const base = `http://127.0.0.1:${port}`;
 let serverLog = '';
-const start = (dataDir = directory, purposeRevision = false, learnedRevision = false, longBoundary = null) => {
+const start = (dataDir = directory, purposeRevision = false, learnedRevision = false, longBoundary = null, crossWork = false) => {
   const child = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [
     join(root, 'tests/browser/autonomous_practice_server.py'), '--data-dir', dataDir, '--port', String(port),
     ...(purposeRevision ? ['--purpose-revision'] : []),
     ...(learnedRevision ? ['--learned-revision'] : []),
     ...(longBoundary ? ['--long-boundary', longBoundary] : []),
+    ...(crossWork ? ['--cross-work'] : []),
   ], { cwd: root, env: { ...process.env, PYTHONPATH: join(root, 'src') }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stderr.on('data', data => { serverLog += data; });
   return child;
@@ -423,6 +424,122 @@ try {
     await longPage.close();
     await stop(server);
   }
+  // Learn in an ordinary user Work, restart, then start a genuinely new SELF
+  // departure through Activity. No lesson-seeding endpoint or Work B prompt.
+  const crossDirectory = join(directory, 'cross-work-correction');
+  await mkdir(crossDirectory);
+  server = start(crossDirectory, false, false, null, true);
+  await wait(() => fetch(base + '/api/health'), value => value.ok, 'cross-Work source server');
+  const crossPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  crossPage.on('pageerror', error => errors.push(error.message));
+  await crossPage.goto(base);
+  await crossPage.getByRole('button', { name: 'Create a page', exact: true }).click();
+  await crossPage.getByRole('textbox', { name: 'Page name', exact: true }).fill('Planning source Work');
+  await crossPage.getByRole('textbox', { name: 'Where should we begin?', exact: true })
+    .fill('Prepare the release evidence and the planning hypothesis for later use.');
+  await crossPage.getByRole('button', { name: 'Create page', exact: true }).click();
+  await crossPage.getByRole('heading', { name: 'Planning source Work', exact: true }).waitFor();
+  const sourceId = decodeURIComponent(new URL(crossPage.url()).pathname.split('/').pop());
+  const sourcePath = '/api/pages/' + sourceId;
+  const original = await wait(() => get(sourcePath), value => value.page.status === 'idle'
+    && value.artifacts.length === 2 && value.messages.some(m => m.content ===
+      'Use the release evidence as the basis of the next planning brief. [Synthetic fixture]'), 'original wrong recommendation and two files');
+  const originalResult = original.messages.find(m => m.role === 'assistant' && m.content ===
+    'Use the release evidence as the basis of the next planning brief. [Synthetic fixture]');
+  const correction = 'That is the wrong source for planning. Treat the planning hypothesis as unverified and use it instead of release evidence.';
+  await crossPage.getByRole('textbox', { name: 'Message Planning source Work', exact: true }).fill(correction);
+  await crossPage.getByRole('button', { name: 'Send message', exact: true }).click();
+  await crossPage.getByText('Correction retained. [Synthetic fixture]', { exact: true }).waitFor();
+  const learnedSource = await wait(() => get(sourcePath), value => value.page.status === 'idle'
+    && value.messages.some(m => m.role === 'user' && m.content === correction), 'ordinary correction settled');
+  const feedback = learnedSource.messages.find(m => m.role === 'user' && m.content === correction);
+  const journal = await wait(() => get(sourcePath + '/posture'), value => value.experiences.length === 1,
+    'native posture.remember saves the correction');
+  const lesson = journal.experiences[0];
+  assert.equal(lesson.lesson, 'For a planning brief, choose planning-hypothesis.md, not release-evidence.md. Keep the hypothesis unverified.');
+  assert.ok(originalResult.id && feedback.id && originalResult.id !== feedback.id);
+  const before = await get('/__autonomous/status');
+  assert.deepEqual(before.departures, []);
+  const worldId = (await get('/api/pulse/observation')).workspaceId;
+  const hypothesisFile = join(crossDirectory, 'workspace', 'planning-hypothesis.md');
+  const originalBytes = await readFile(hypothesisFile);
+  const originalTime = (await stat(hypothesisFile, { bigint: true })).mtimeNs;
+  await crossPage.goto(base);
+  await stop(server);
+  server = start(crossDirectory, false, false, null, true);
+  await wait(() => fetch(base + '/api/health'), value => value.ok, 'cross-Work restart');
+  await crossPage.reload();
+  assert.equal((await get('/api/pulse/observation')).workspaceId, worldId);
+  assert.equal((await get(sourcePath + '/posture')).experiences[0].id, lesson.id);
+  assert.equal((await get('/__autonomous/status')).requests, 0);
+  await crossPage.getByRole('button', { name: 'Activity', exact: true }).click();
+  await crossPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('30');
+  await crossPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
+  let crossHome;
+  try {
+    crossHome = await wait(() => get('/api/pages/home'), value => value.page.status === 'idle'
+      && value.messages.some(m => m.activation === 'work_report' && m.reportedArtifact?.path === 'planning-brief.md'),
+      'new autonomous Work delivers the planning brief');
+  } catch (error) {
+    console.error(JSON.stringify({ trace: await get('/__autonomous/status'),
+      usage: await get('/api/pulse/weekly-usage'), pages: await get('/api/bootstrap') }));
+    throw error;
+  }
+  const crossReport = crossHome.messages.find(m => m.activation === 'work_report' &&
+    m.reportedArtifact?.path === 'planning-brief.md');
+  assert.notEqual(crossReport.sourcePageId, sourceId);
+  assert.equal(crossReport.inputArtifact.pageId, sourceId);
+  assert.equal(crossReport.inputArtifact.path, 'planning-hypothesis.md');
+  assert.equal(crossReport.inputArtifact.sha256, createHash('sha256').update(originalBytes).digest('hex'));
+  const newWork = await get('/api/pages/' + crossReport.sourcePageId);
+  assert.equal(newWork.page.title, 'Autonomous planning brief');
+  assert.equal(newWork.messages.filter(m => m.role === 'user').length, 0);
+  const trace = await get('/__autonomous/status');
+  assert.equal(trace.departures.length, 1);
+  assert.equal(trace.departures[0].source, 'self');
+  assert.deepEqual([...trace.userRoots].sort(), [...before.userRoots].sort());
+  assert.ok(trace.requestTrace.some(r => r.context.startsWith('work:') && r.kind === 'expert' && r.experienceCount > 0));
+  assert.ok(trace.requestTrace.some(r => r.context.startsWith('work:') && r.admittedAdvice));
+  const crossUsage = await wait(() => get('/api/pulse/weekly-usage'), value =>
+    value.usage.consumed === trace.requests && value.usage.states.completed === trace.requests, 'cross-Work request accounting');
+  assert.ok(crossUsage.usage.consumed > 0 && crossUsage.usage.consumed <= 30);
+  await crossPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).click();
+  await crossPage.getByText('Autonomous model requests are disabled.', { exact: true }).waitFor();
+  await crossPage.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await crossPage.goto(base);
+  const crossArticle = crossPage.locator('#message-' + crossReport.id);
+  const downloadCross = async (label, expected, digest) => {
+    const card = crossArticle.locator('[aria-label="' + label + '"]');
+    await card.getByRole('button', { name: 'Open verified file', exact: true }).click();
+    const [download] = await Promise.all([crossPage.waitForEvent('download'),
+      card.getByRole('button', { name: 'Download file', exact: true }).click()]);
+    const bytes = await readFile(await download.path());
+    assert.equal(bytes.toString('utf8'), expected);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), digest);
+    await card.getByRole('button', { name: 'Close file preview', exact: true }).click();
+  };
+  await downloadCross('File delivered from Work', '# Planning brief\n' + originalBytes.toString('utf8'),
+    crossReport.reportedArtifact.sha256);
+  await downloadCross('Verified source file read for this result', originalBytes.toString('utf8'),
+    crossReport.inputArtifact.sha256);
+  await crossArticle.locator('.source-line a.session-link').click();
+  await crossPage.getByRole('heading', { name: 'Autonomous planning brief', exact: true }).waitFor();
+  const finalPath = join(crossDirectory, 'workspace', 'planning-brief.md');
+  const finalTime = (await stat(finalPath, { bigint: true })).mtimeNs;
+  await stop(server);
+  server = start(crossDirectory, false, false, null, true);
+  await wait(() => fetch(base + '/api/health'), value => value.ok, 'cross-Work paused restart');
+  await crossPage.goto(base);
+  await downloadCross('File delivered from Work', '# Planning brief\n' + originalBytes.toString('utf8'),
+    crossReport.reportedArtifact.sha256);
+  await crossPage.screenshot({ path: join(output, 'cross-work-correction.png') });
+  assert.equal((await stat(hypothesisFile, { bigint: true })).mtimeNs, originalTime);
+  assert.equal((await stat(finalPath, { bigint: true })).mtimeNs, finalTime);
+  assert.equal((await get('/__autonomous/status')).requests, 0);
+  assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, crossUsage.usage.consumed);
+  checks.push('ordinary user correction becomes native experience; after restart a new SELF Work chooses the pinned hypothesis and returns a distinct downloadable file');
+  await crossPage.close();
+  await stop(server);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: checks.length, checks, output,
     modelEvidence: 'explicit synthetic HTTP decisions; production World/Kernel/SQLite/files/accounting' }));
