@@ -1,0 +1,378 @@
+"""A continuous subject, with independent model, action and event lifetimes.
+
+Only this event loop orchestrates the subject. SQLite commits happen before
+external effects; no response terminator implicitly pauses or sleeps the agent.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+import uuid
+from typing import Any
+
+from .domain import sample_activity, validate_policy
+from .store import Store
+
+
+def control_tools() -> list[dict[str, Any]]:
+    def tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+        return {"type": "function", "function": {"name": name, "description": description,
+                "parameters": {"type": "object", "properties": properties,
+                               "required": required, "additionalProperties": False}}}
+    return [
+        tool("set_policy", "Revise the weighted choices for your next activity. The current activity continues until you finish it or its sampled steps run out.",
+             {"options": {"type": "array", "items": {"type": "object", "properties": {
+                 "id": {"type": "string"}, "title": {"type": "string"},
+                 "instruction": {"type": "string"}, "weight": {"type": "number"},
+                 "min_steps": {"type": "integer"}, "max_steps": {"type": "integer"}},
+                 "required": ["id", "title", "instruction", "weight", "min_steps", "max_steps"]}},
+              "reason": {"type": "string"}}, ["options", "reason"]),
+        tool("set_intentions", "Replace your durable, revisable intentions. Keep still-relevant intentions when making a change.",
+             {"intentions": {"type": "array", "items": {"type": "string"}}}, ["intentions"]),
+        tool("finish_activity", "Finish the current activity and sample the next one from your policy, without ending your awake cycle.",
+             {"reason": {"type": "string"}}, ["reason"]),
+        tool("sleep", "Enter deliberate sleep. Sample a wake delay once from the given range and persist it. Pending actions continue; a human message may wake you.",
+             {"min_seconds": {"type": "number"}, "max_seconds": {"type": "number"},
+              "reason": {"type": "string"}}, ["min_seconds", "max_seconds", "reason"]),
+        tool("recall_event", "Read a retained event by sequence, including earlier experiences and full action receipts. Read long events in successive character ranges.",
+             {"seq": {"type": "integer"}, "offset": {"type": "integer"},
+              "limit": {"type": "integer"}}, ["seq"]),
+    ]
+
+
+class Runtime:
+    def __init__(self, store: Store, provider: Any, executor: Any, *,
+                 rng: random.Random | None = None, max_actions: int = 8, max_pending: int = 64,
+                 clock: Any = time.time):
+        if max_actions < 1:
+            raise ValueError("max_actions must be positive")
+        if max_pending < max_actions:
+            raise ValueError("max_pending must be at least max_actions")
+        self.store, self.provider, self.executor = store, provider, executor
+        self.rng, self.clock = rng or random.Random(), clock
+        self.max_actions = max_actions
+        self.max_pending = max_pending
+        self._signal = asyncio.Event()
+        self._main: asyncio.Task | None = None
+        self._model: asyncio.Task | None = None
+        self._workers: dict[str, asyncio.Task] = {}
+        self._timer_workers: set[str] = set()
+        self._closing = False
+        self._input_seq = 0
+        self._generation = 0
+        self._failures = 0
+        self._retry_at = 0.0
+        self._tools = control_tools() + executor.tool_definitions()
+        self._action_names = {item["function"]["name"] for item in executor.tool_definitions()}
+
+    def _commit(self, state: dict, *events: tuple[str, dict], actions: list[dict] | None = None) -> dict:
+        return self.store.commit(state, events=list(events), actions=actions or [])
+
+    async def start(self) -> None:
+        if self._main and not self._main.done():
+            return
+        self.store.recover_actions()
+        self._closing = False
+        self._commit(self.store.load(), ("runtime.started", {}))
+        self._main = asyncio.create_task(self._run(), name="intentide-subject")
+
+    async def shutdown(self) -> None:
+        """Close the host without changing the subject's persisted awake/sleep mode."""
+        self._closing = True
+        self._signal.set()
+        if self._model:
+            self._model.cancel()
+        for worker in self._workers.values():
+            worker.cancel()
+        if self._main:
+            await asyncio.gather(self._main, return_exceptions=True)
+        if self._model:
+            await asyncio.gather(self._model, return_exceptions=True)
+            self._model = None
+        await asyncio.gather(*self._workers.values(), return_exceptions=True)
+        self._workers.clear()
+        self._timer_workers.clear()
+        self.store.recover_actions()
+        self._commit(self.store.load(), ("runtime.closed", {}))
+
+    async def control(self, command: str) -> dict:
+        if command not in {"pause", "resume", "stop"}:
+            raise ValueError("Control must be pause, resume or stop")
+        if command == "resume" and self._main and self._main.done():
+            raise ValueError("The Intentide host is no longer running. Restart the Intentide host before resuming.")
+        state = self.store.load()
+        state["generation"] += 1
+        state["mode"] = {"pause": "paused", "resume": "awake", "stop": "stopped"}[command]
+        if command == "resume":
+            state.update(wake_at=None, sleep_reason=None, last_error=None)
+            self._retry_at = 0
+            self._failures = 0
+        self._commit(state, ("control." + command, {}))
+        if self._model:
+            self._model.cancel()
+        if command == "stop":
+            for worker in self._workers.values():
+                worker.cancel()
+            for action in self.store.actions(statuses=["prepared"]):
+                self.store.transition_action(action["id"], "cancelled", {"reason": "Stopped by user before dispatch"})
+        self._signal.set()
+        return self.store.load()
+
+    async def message(self, text: str) -> dict:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Message must contain text")
+        state = self.store.load()
+        events = [("human.message", {"text": text})]
+        if state["mode"] == "sleeping":
+            state.update(mode="awake", wake_at=None, sleep_reason=None)
+            events.append(("subject.woke", {"cause": "human.message"}))
+        self._commit(state, *events)
+        self._signal.set()
+        return self.store.load()
+
+    def snapshot(self) -> dict:
+        state = self.store.load()
+        return {"subject": state, "events": self.store.recent_event_views(limit=100),
+                "actions": self.store.action_views(limit=200), "runtime_running": bool(self._main and not self._main.done()),
+                "model_running": bool(self._model and not self._model.done()),
+                "retry_at": self._retry_at or None}
+
+    def _begin_cycle(self, state: dict) -> None:
+        if not state["activity"] or state["activity"]["remaining_steps"] <= 0:
+            state["activity"] = sample_activity(state["policy"], self.rng)
+            state = self._commit(state, ("activity.selected", {
+                "activity": state["activity"], "policy": state["policy"]}))
+        unread = []
+        size = 0
+        for event in self.store.events(after=state["seen_event_seq"], limit=100):
+            view = self._context_event(event)
+            event_size = len(json.dumps(view, ensure_ascii=False))
+            if unread and size + event_size > 48_000:
+                break
+            unread.append(view)
+            size += event_size
+        self._input_seq = unread[-1]["seq"] if unread else state["seen_event_seq"]
+        self._generation = state["generation"]
+        context = {"now": self.clock(), "subject": state, "observations": unread,
+                   "recent_history": [self._context_event(e) for e in self.store.recent_events(limit=12)],
+                   "pending_actions": [self._compact(a) for a in self.store.actions(statuses=["prepared", "running"])],
+                   "capacity": {"concurrent_io_actions": self.max_actions,
+                                "pending_actions_including_alarms": self.max_pending}}
+        self._model = asyncio.create_task(self.provider.respond(context, self._tools), name="intentide-model")
+
+    def _apply_reply(self, reply: Any) -> None:
+        state = self.store.load()
+        if state["generation"] != self._generation or state["mode"] != "awake":
+            self._commit(state, ("cycle.discarded", {"reason": "Human control superseded the request", "usage": reply.usage}))
+            return
+        state["cycles"] += 1
+        state["seen_event_seq"] = self._input_seq
+        state["last_error"] = None
+        if state["activity"]:
+            state["activity"]["remaining_steps"] -= 1
+        events: list[tuple[str, dict]] = [("cycle.completed", {
+            "cycle": state["cycles"], "text": reply.text, "usage": reply.usage,
+            "incomplete_reason": getattr(reply, "incomplete_reason", None),
+            "activity_id": state["activity"]["id"] if state["activity"] else None})]
+        actions = []
+        pending_count = len(self.store.actions(statuses=["prepared", "running"]))
+        for call in reply.calls:
+            try:
+                args = call.arguments
+                if not isinstance(args, dict):
+                    raise ValueError("Tool arguments must be an object")
+                result = self._apply_control_tool(state, call.name, args, events)
+                if result is None:
+                    if call.name not in self._action_names:
+                        raise ValueError("Unknown tool: " + call.name)
+                    if pending_count + len(actions) >= self.max_pending:
+                        raise ValueError(f"The action queue holds {self.max_pending} pending actions. Continue another activity while they complete.")
+                    action_id = str(uuid.uuid4())
+                    actions.append({"id": action_id, "name": call.name, "arguments": args})
+                    result = {"action_id": action_id, "status": "prepared",
+                              "note": "The result will arrive as an observation. You can continue another activity."}
+                events.append(("tool.result", {"call_id": call.id, "name": call.name, "result": result}))
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                events.append(("tool.result", {"call_id": call.id, "name": call.name, "error": str(exc)}))
+        self._commit(state, *events, actions=actions)
+        self._failures = 0
+        self._retry_at = 0
+
+    def _apply_control_tool(self, state: dict, name: str, args: dict,
+                            events: list[tuple[str, dict]]) -> dict | None:
+        if name == "set_policy":
+            options = validate_policy(args["options"])
+            reason = self._reason(args)
+            state["policy"] = {"version": state["policy"]["version"] + 1, "options": options}
+            events.append(("policy.changed", {"policy": state["policy"], "reason": reason}))
+            return {"version": state["policy"]["version"]}
+        if name == "set_intentions":
+            intentions = args["intentions"]
+            if not isinstance(intentions, list) or len(intentions) > 64 or any(not isinstance(x, str) or not x.strip() for x in intentions):
+                raise ValueError("intentions must be a list of at most 64 nonempty strings")
+            state["intentions"] = intentions
+            events.append(("intentions.changed", {"intentions": intentions}))
+            return {"intentions": intentions}
+        if name == "finish_activity":
+            reason = self._reason(args)
+            if state["activity"]:
+                state["activity"]["remaining_steps"] = 0
+            events.append(("activity.finished", {"reason": reason}))
+            return {"next_activity": "Will be sampled at the next awake cycle"}
+        if name == "sleep":
+            import math
+            lo, hi = args["min_seconds"], args["max_seconds"]
+            if isinstance(lo, bool) or isinstance(hi, bool) or not isinstance(lo, (float, int)) or not isinstance(hi, (float, int)):
+                raise ValueError("Sleep durations must be numbers")
+            if not math.isfinite(lo) or not math.isfinite(hi) or not 0 < lo <= hi <= 604800:
+                raise ValueError("Sleep range must be positive, ordered and at most seven days")
+            reason = self._reason(args)
+            if self.store.has_event_after("human.message", self._input_seq):
+                raise ValueError("A new human message is waiting. Read it before deciding to sleep.")
+            state.update(mode="sleeping", wake_at=self.clock() + self.rng.uniform(lo, hi), sleep_reason=reason)
+            events.append(("subject.sleeping", {"wake_at": state["wake_at"], "range_seconds": [lo, hi], "reason": reason}))
+            return {"wake_at": state["wake_at"]}
+        if name == "recall_event":
+            seq, offset, limit = args["seq"], args.get("offset", 0), args.get("limit", 1200)
+            if type(seq) is not int or seq < 1 or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1200:
+                raise ValueError("seq must be positive, offset nonnegative, and limit between 1 and 1200")
+            found = self.store.events(after=seq - 1, limit=1)
+            if not found or found[0]["seq"] != seq:
+                raise ValueError("Event not found")
+            text = json.dumps(found[0], ensure_ascii=False)
+            end = min(offset + limit, len(text))
+            return {"seq": seq, "text": text[offset:end], "next_offset": end if end < len(text) else None, "total_characters": len(text)}
+        return None
+
+    @classmethod
+    def _compact(cls, value: Any, depth: int = 0) -> Any:
+        if isinstance(value, str):
+            return value if len(value) <= 1600 else value[:1600] + "… [excerpt; full value retained in the event log]"
+        if depth >= 5:
+            return "[nested content retained in the event log]"
+        if isinstance(value, list):
+            return [cls._compact(v, depth + 1) for v in value[:64]]
+        if isinstance(value, dict):
+            return {k: cls._compact(v, depth + 1) for k, v in value.items()}
+        return value
+
+    @classmethod
+    def _context_event(cls, event: dict) -> dict:
+        view = cls._compact(event)
+        encoded = json.dumps(view, ensure_ascii=False)
+        if len(encoded) > 6000:
+            return {"seq": event["seq"], "kind": event["kind"], "created_at": event["created_at"],
+                    "data_excerpt": encoded[:5000], "truncated": True}
+        return view
+
+    @staticmethod
+    def _reason(args: dict) -> str:
+        reason = args["reason"]
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a nonempty string")
+        return reason
+
+    def _provider_failure(self, exc: Exception) -> None:
+        state = self.store.load()
+        if state["generation"] != self._generation or state["mode"] != "awake":
+            return
+        retryable = bool(getattr(exc, "retryable", False))
+        # Provider adapters expose safe messages; unexpected exception details stay out of history.
+        message = str(exc) if hasattr(exc, "retryable") else "The model adapter failed unexpectedly."
+        state["last_error"] = message
+        self._failures += 1
+        if retryable:
+            delay = min(60.0, 2 ** min(self._failures, 6))
+            advised = getattr(exc, "retry_after", None)
+            if isinstance(advised, (int, float)) and advised > 0:
+                delay = max(delay, advised)
+            self._retry_at = self.clock() + delay
+        else:
+            state["mode"] = "paused"
+        self._commit(state, ("provider.error", {"message": message, "retryable": retryable,
+                                               "retry_at": self._retry_at or None}))
+
+    async def _collect(self) -> None:
+        if self._model and self._model.done():
+            task, self._model = self._model, None
+            if not task.cancelled():
+                try:
+                    reply = task.result()
+                except Exception as exc:
+                    self._provider_failure(exc)
+                else:
+                    self._apply_reply(reply)
+        for action_id, task in list(self._workers.items()):
+            if not task.done():
+                continue
+            del self._workers[action_id]
+            self._timer_workers.discard(action_id)
+            if task.cancelled():
+                # Cancellation does not establish whether an external side effect took place.
+                self.store.transition_action(action_id, "outcome_unknown", {"reason": "Execution interrupted"})
+            else:
+                try:
+                    result = task.result()
+                except Exception as exc:
+                    self.store.transition_action(action_id, "failed", {"error": str(exc)})
+                else:
+                    try:
+                        json.dumps(result, allow_nan=False)
+                    except (ValueError, TypeError):
+                        self.store.transition_action(action_id, "outcome_unknown", {"error": "The action returned an invalid receipt; inspect the material before repeating it."})
+                    else:
+                        self.store.transition_action(action_id, "succeeded", result)
+
+    def _dispatch(self) -> None:
+        if self.store.load()["mode"] in {"paused", "stopped"}:
+            return
+        io_workers = len(self._workers) - len(self._timer_workers)
+        for action in self.store.actions(statuses=["prepared"]):
+            is_timer = action["name"] == "alarm"
+            if not is_timer and io_workers >= self.max_actions:
+                # Continue to later alarms: a queued I/O effect must not delay
+                # starting a timer, and a timer consumes no I/O worker slot.
+                continue
+            self.store.transition_action(action["id"], "running")
+            self._workers[action["id"]] = asyncio.create_task(
+                self.executor.execute(action["name"], action["arguments"]), name="action-" + action["id"])
+            if is_timer:
+                self._timer_workers.add(action["id"])
+            else:
+                io_workers += 1
+
+    async def _run(self) -> None:
+        try:
+            while not self._closing:
+                self._signal.clear()
+                await self._collect()
+                state = self.store.load()
+                if state["mode"] == "sleeping" and state["wake_at"] <= self.clock():
+                    state.update(mode="awake", wake_at=None, sleep_reason=None)
+                    state = self._commit(state, ("subject.woke", {"cause": "wake_plan"}))
+                self._dispatch()
+                state = self.store.load()
+                if state["mode"] == "awake" and self._model is None and self.clock() >= self._retry_at:
+                    self._begin_cycle(state)
+                deadlines = []
+                if state["mode"] == "sleeping":
+                    deadlines.append(state["wake_at"])
+                if state["mode"] == "awake" and self._retry_at > self.clock():
+                    deadlines.append(self._retry_at)
+                timeout = max(0.0, min(deadlines) - self.clock()) if deadlines else None
+                signal = asyncio.create_task(self._signal.wait())
+                waiters = [signal, *self._workers.values()]
+                if self._model:
+                    waiters.append(self._model)
+                try:
+                    await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    signal.cancel()
+                    await asyncio.gather(signal, return_exceptions=True)
+        except Exception as exc:
+            state = self.store.load()
+            state.update(mode="paused", last_error="The runtime stopped after an internal error.")
+            self._commit(state, ("runtime.error", {"error_type": type(exc).__name__}))
+            raise

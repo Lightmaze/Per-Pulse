@@ -93,6 +93,7 @@ jobs:
         run: |
           npm --prefix web ci
           npm --prefix web run build
+          npm --prefix web run build:intentide
           python -m pip install 'build>=1,<2' 'hatchling>=1.27'
           python -m build --no-isolation
           python scripts/verify_distribution.py

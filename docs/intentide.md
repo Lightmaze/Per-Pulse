@@ -1,0 +1,116 @@
+# Intentide
+
+Intentide is the new, independent IDCA (Intent-Driven Continuous Agent) core.
+Its awake loop continues after every model response. A response is one step in
+a life, and an activity has a sampled number of steps. The agent can revise its
+weighted activity policy and intentions, finish an activity, create materials,
+read, set an alarm, or deliberately sleep.
+
+The implementation lives in `src/intentide`. It imports none of the legacy
+Pulse runtime. Existing Per Pulse data remains in its original location;
+Intentide has its own subject database and materials directory. The reconstruction
+will replace the product entry point after the new user journey and sustained
+operation are verified.
+
+## Run and participate
+
+The initial host supports Linux and macOS with Python 3.12 or later. The
+`intentide` command is included in the Python package. From a source checkout,
+run `npm --prefix web ci`, build the packaged clients with
+`npm --prefix web run build` and `npm --prefix web run build:intentide`, then
+install the project with `python -m pip install .`.
+After secure model access is configured, start the host with an explicit model:
+
+```bash
+intentide serve --model MODEL_ID
+```
+
+The local app listens on port 3000. A new subject starts awake; `--paused` starts
+it paused. A returning subject respects its saved mode, including a human pause
+or stop. `--data-dir` selects a separate subject and its materials directory.
+The host uses an OS file lock to prevent two servers from running one subject.
+Without configured model access, the workspace opens paused and remains
+available for reading materials, messages and history.
+
+You can also participate from a terminal:
+
+```bash
+intentide status
+intentide message "Explore the materials, then choose a direction worth pursuing."
+intentide pause
+intentide resume
+intentide stop
+intentide events --after 0 --limit 100
+```
+
+The provider uses the Responses API, a configured `OPENAI_API_KEY` (or
+`openai_api_key` environment binding), and an
+explicit `--model` or `INTENTIDE_MODEL`. Credentials are never written to the
+subject database. Use the secure key setup flow for provisioning.
+
+## Runtime contract
+
+- **Awake:** complete a model step, persist its decision, dispatch independent
+  actions, then immediately begin the next step. There is no hourly scheduler.
+- **Pending:** an action has its own identity and lifetime. Its completion adds
+  an observation; it does not force a return to an obsolete activity.
+- **Sleeping:** sample a wake time once and save it with the reason. Restarting
+  the process preserves that time. Human messages can wake a sleeping subject.
+- **Paused:** dispatch no new model calls or actions. Existing actions settle.
+  Incoming messages remain durable and do not override the human control.
+- **Stopped:** cancel running work and queued actions. An interrupted external
+  effect becomes `outcome_unknown`; it is never automatically replayed.
+
+The same SQLite transaction saves the subject decision, observations and
+prepared actions. Dispatch follows commit. A crash between an external effect
+and its receipt is represented honestly as an unknown outcome. The subject can
+inspect the resulting world before choosing another action.
+
+`set_policy` changes the distribution for the next activity, leaving the
+current activity intact. Every selection records the policy version, candidate
+weights and sampled activity. `finish_activity` requests another selection;
+`sleep` explicitly suspends cognition until the persisted wake time.
+
+`set_intentions` preserves revisable direction. Recent observations are bounded
+excerpts of the complete event log; `recall_event` retrieves any retained event
+in character ranges. Files provide longer-form notes and artifacts. The model
+receives pending identities and visible queue capacities, so it can work on
+something else while a tool or an alarm remains pending.
+
+## Module boundaries
+
+| Module | Owns |
+| --- | --- |
+| `domain.py` | Subject values, policy validation and sampling |
+| `store.py` | Transactions, ordered facts and action receipts |
+| `runtime.py` | Continuous activity, independent actions and human control |
+| `provider.py` | One cancellable Responses API request |
+| `actions.py` | Workspace files, public web reads and alarms |
+| `app.py`, `cli.py` | The user's control surface and process lifetime |
+
+The default host runs at most eight I/O actions concurrently and keeps at most
+64 actions pending, including alarms. Alarms wait independently without taking
+I/O slots. Saturation is returned as an explicit tool result; it does not stop
+cognition. A sleep request defers to any human message that arrived after the
+model's input snapshot, allowing the next step to receive it immediately.
+Public web reads retain at most 2 MiB and time out after
+30 seconds. Transient model failures back off and honor the provider's retry
+advice. Permanent provider failures pause with a visible error.
+
+## Verification
+
+Run the focused correctness checks with:
+
+```bash
+python -m pytest tests/intentide -q
+```
+
+These tests use explicit provider substitutes and HTTP fixtures while exercising
+real SQLite transactions and the runtime. They check continuous activity,
+nonblocking actions, sampled sleep recovery, human controls, uncertain effects,
+provider protocol failures, workspace boundaries and the local API.
+
+The goal's 24-hour acceptance run requires an actual 24 hours of real provider
+and tool execution. It must retain startup/shutdown facts, action receipts,
+model usage, activity selections, sleep plans, human controls and useful
+materials. Process outages are recorded as outages, not as agent sleep.

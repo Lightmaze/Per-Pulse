@@ -75,10 +75,14 @@ def test_duplicate_source_member_cannot_hide_changed_fixture_bytes(tmp_path, mon
     # Client assets are unrelated to this archive-member identity check.
     monkeypatch.setattr(verifier, "check_client", lambda *_: None)
     with zipfile.ZipFile(tmp_path / "per_pulse-0.1.0a3-py3-none-any.whl", "w") as wheel:
-        for package in ("per_pulse", "pulse_system", "pulse_harness"):
+        for package in ("per_pulse", "pulse_system", "pulse_harness", "intentide"):
             wheel.writestr(package + "/__init__.py", "")
+        wheel.writestr("intentide/cli.py", "")
+        wheel.writestr("intentide/__main__.py", "")
         wheel.writestr("pulse_harness/core/secrets.py", "")
         wheel.writestr("per_pulse-0.1.0a3.dist-info/METADATA", "Name: per-pulse\nVersion: 0.1.0a3\n")
+        wheel.writestr("per_pulse-0.1.0a3.dist-info/entry_points.txt",
+                       "[console_scripts]\nper-pulse = per_pulse.cli:main\nintentide = intentide.cli:main\n")
         for name in ("LICENSE", "NOTICE"):
             wheel.writestr("per_pulse-0.1.0a3.dist-info/licenses/" + name, "")
     members = [(PREFIX + name, b"") for name in ("README.md", "LICENSE", "NOTICE", "SECURITY.md",
@@ -93,3 +97,25 @@ def test_duplicate_source_member_cannot_hide_changed_fixture_bytes(tmp_path, mon
             source.addfile(member, io.BytesIO(content))
     with pytest.raises(AssertionError, match="Duplicate source archive paths"):
         verifier.verify(tmp_path, "0.1.0a3")
+
+
+@pytest.mark.parametrize("scripts", [{}, {"per-pulse": "per_pulse.cli:main"},
+                                    {"per-pulse": "per_pulse.cli:main", "intentide": "per_pulse.cli:main"}])
+def test_distribution_requires_the_independent_intentide_console_script(scripts):
+    with pytest.raises(AssertionError, match="console script"):
+        verifier.check_console_scripts(scripts)
+
+
+@pytest.mark.parametrize("missing", ["intentide.html", "assets/app.js", "assets/app.css", "THIRD_PARTY_NOTICES.txt"])
+def test_intentide_client_requires_its_entry_assets_and_bundled_licenses(missing):
+    prefix = "intentide/static/"
+    files = {
+        prefix + "intentide.html": b'<div id="root"></div><script src="/assets/app.js"></script><link href="/assets/app.css">',
+        prefix + "assets/app.js": b"x" * 101,
+        prefix + "assets/app.css": b"x" * 101,
+        prefix + "THIRD_PARTY_NOTICES.txt": b"react-markdown 10\nremark-gfm 4\nPermission is hereby granted",
+    }
+    verifier.check_client(files.__getitem__, set(files), prefix, "intentide.html")
+    del files[prefix + missing]
+    with pytest.raises(AssertionError):
+        verifier.check_client(files.__getitem__, set(files), prefix, "intentide.html")
