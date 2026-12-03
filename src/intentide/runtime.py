@@ -36,9 +36,10 @@ def control_tools() -> list[dict[str, Any]]:
         tool("sleep", "Enter deliberate sleep. Sample a wake delay once from the given range and persist it. Pending actions continue; a human message may wake you.",
              {"min_seconds": {"type": "number"}, "max_seconds": {"type": "number"},
               "reason": {"type": "string"}}, ["min_seconds", "max_seconds", "reason"]),
-        tool("recall_event", "Read a retained event by sequence, including earlier experiences and full action receipts. Read long events in successive character ranges.",
-             {"seq": {"type": "integer"}, "offset": {"type": "integer"},
-              "limit": {"type": "integer"}}, ["seq"]),
+        tool("recall_event", "Read a retained event by its positive sequence number, including earlier experiences and full action receipts. Read up to 1200 characters per call; continue long events from the returned next_offset.",
+             {"seq": {"type": "integer", "minimum": 1},
+              "offset": {"type": "integer", "minimum": 0, "default": 0},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 1200, "default": 1200}}, ["seq"]),
     ]
 
 
