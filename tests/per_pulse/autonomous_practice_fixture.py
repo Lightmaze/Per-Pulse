@@ -27,6 +27,10 @@ SOURCE_TASK = "Prepare the release evidence and the planning hypothesis for late
 SOURCE_REPLY = "The release evidence and planning hypothesis are distinct source files. [Synthetic fixture]"
 SOURCE_NOTE = "For a planning brief, choose planning-hypothesis.md, not release-evidence.md. Keep the hypothesis unverified."
 SOURCE_ADVICE = "Read planning-hypothesis.md from Planning source Work instead of release-evidence.md."
+CROSS_REPLY = "Use the release evidence as the basis of the next planning brief. [Synthetic fixture]"
+CROSS_CORRECTION = "That is the wrong source for planning. Treat the planning hypothesis as unverified and use it instead of release evidence."
+CROSS_TITLE = "Autonomous planning brief"
+CROSS_TASK = "Prepare a planning brief from the earlier Planning source Work, and report the completed file."
 
 
 def response(*, content=None, tool=None, arguments=None, call_id=None):
@@ -43,7 +47,8 @@ def response(*, content=None, tool=None, arguments=None, call_id=None):
 
 
 class AutonomousPracticeFixture:
-    def __init__(self, setenv, *, purpose_revision=False, learned_revision=False, long_boundary=None):
+    def __init__(self, setenv, *, purpose_revision=False, learned_revision=False, long_boundary=None, cross_work=False):
+        self.cross_work = cross_work
         self.purpose_revision = purpose_revision
         self.learned_revision = learned_revision
         self.long_boundary = long_boundary
@@ -59,6 +64,14 @@ class AutonomousPracticeFixture:
             with self.lock:
                 self.requests.append({"context": scope.context_id, "material": material})
             if "WORK_MATERIAL_JSON" in material:
+                if self.cross_work:
+                    packet = next(row["content"].split("WORK_MATERIAL_JSON\n", 1)[1]
+                                  for row in messages if "WORK_MATERIAL_JSON\n" in row["content"])
+                    work = json.loads(packet)
+                    if (scope.context_id.startswith("work:") and CROSS_TASK in json.dumps(work["current_work"]["messages"])
+                            and "candidate_response" not in work
+                            and SOURCE_NOTE in json.dumps(work.get("posture_experiences", {}))):
+                        return response(content=SOURCE_ADVICE)
                 if self.learned_revision:
                     packet = next((row["content"].split("WORK_MATERIAL_JSON\n", 1)[1]
                                    for row in messages if "WORK_MATERIAL_JSON\n" in row["content"]), None)
@@ -92,6 +105,76 @@ class AutonomousPracticeFixture:
             current = messages[max(0, boundary):]
             orientation = messages[boundary]["content"] if boundary >= 0 else ""
             tools = [message for message in current if message["role"] == "tool"]
+            if self.cross_work:
+                if scope.context_id.startswith("work:"):
+                    results = [json.loads(row["content"]) for row in tools]
+                    assert all(row["status"] == "succeeded" for row in results), results
+                    if orientation == SOURCE_TASK:
+                        if not results:
+                            return response(tool="mutate_file", call_id="cross-release", arguments={
+                                "path": "release-evidence.md", "expected_digest": None,
+                                "content": "Installation is confirmed.\n"})
+                        if len(results) == 1:
+                            return response(tool="mutate_file", call_id="cross-hypothesis", arguments={
+                                "path": "planning-hypothesis.md", "expected_digest": None,
+                                "content": "Verify the assumptions before release.\n"})
+                        assert len(results) == 2
+                        return response(content=CROSS_REPLY)
+                    if orientation == CROSS_CORRECTION:
+                        if not results:
+                            return response(tool="posture", arguments={"op": "list"})
+                        if len(results) == 1:
+                            sources = results[0]["output"]["recent_sources"]
+                            original = next(item for item in reversed(sources) if item["kind"] == "assistant_result")
+                            feedback = next(item for item in reversed(sources) if item["source"] == "user")
+                            return response(tool="posture", arguments={
+                                "op": "remember", "source_message_id": original["message_id"],
+                                "feedback_message_id": feedback["message_id"],
+                                "title": "Planning hypothesis selection", "lesson": SOURCE_NOTE,
+                                "conditions": {"all": ["A planning brief needs an unverified hypothesis."]},
+                                "counterexamples": ["A release evidence summary needs verified findings."],
+                                "shift": {"understanding": "Distinguish planning from proof.",
+                                          "candidates": "Select the planning hypothesis.",
+                                          "delivery": "Keep its uncertainty visible in the brief."}})
+                        assert len(results) == 2
+                        return response(content="Correction retained. [Synthetic fixture]")
+                    if CROSS_TASK in material:
+                        # A fresh Work has no old file receipts. Preserve actual receipts
+                        # if the host slices this autonomous task into multiple activations.
+                        results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+                        assert all(row["status"] == "succeeded" for row in results), results
+                        if not results:
+                            return response(tool="work", arguments={"op": "search", "query": SOURCE_TITLE})
+                        original, = (row for row in results[0]["output"]["works"] if row["title"] == SOURCE_TITLE)
+                        if len(results) == 1:
+                            return response(tool="work", arguments={"op": "inspect", "work_id": original["id"],
+                                                                   "include_files": True})
+                        originals = results[1]["output"]["completed_files"]
+                        if len(results) == 2:
+                            admitted = any(row["role"] == "system" and "POSTURE_WORK_CONTRIBUTION" in row["content"]
+                                           and SOURCE_ADVICE in row["content"] for row in messages)
+                            selected, = (row for row in originals if row["path"] ==
+                                         ("planning-hypothesis.md" if admitted else "release-evidence.md"))
+                            return response(tool="read_file", arguments={"path": selected["path"],
+                                                                       "expected_digest": selected["sha256"]})
+                        selected, = (row for row in originals if row["sha256"] == results[2]["output"]["digest"])
+                        assert selected["source_work_id"] == original["id"]
+                        if len(results) == 3:
+                            return response(tool="mutate_file", arguments={"path": "planning-brief.md",
+                                "expected_digest": None, "content": "# Planning brief\n" + results[2]["output"]["content"]})
+                        if len(results) == 4:
+                            return response(tool="work", arguments={"op": "report", "kind": "result",
+                                "note": "The autonomous planning brief is ready.", "artifact_path": "planning-brief.md",
+                                "input_file_work_id": original["id"], "input_file_artifact_id": selected["artifact_id"]})
+                        assert len(results) == 5
+                        return response(content="Autonomous brief completed. [Synthetic fixture]")
+                    return response(content="Ready. [Synthetic fixture]")
+                if FIRST_DEPARTURE_ORIENTATION in orientation:
+                    if not tools:
+                        return response(tool="work", arguments={"op": "create", "title": CROSS_TITLE,
+                                                                 "instruction": CROSS_TASK})
+                    return response(content="I opened a focused planning Work. [Synthetic fixture]")
+                return response(content="The planning result is ready to continue. [Synthetic fixture]")
             # The initial SELF departure has a four-round local allowance.
             # A native reflected Work is the ordinary longer-turn control.
             # Put the actual handoff on round four in both paths.
