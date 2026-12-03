@@ -8446,11 +8446,22 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 try:
                     previous = self._harness.kernel.store.get_turn(scope)
                     safe = self._harness.can_supersede(previous)
-                    if (not safe and event is not None
-                            and turn.error_code == "autonomous_round_slice_complete"
-                            and permits_round_slice(event)
-                            and event.metadata.get("round_slice_superseded_by")):
-                        safe = self._harness.can_continue_superseded_slice(previous)
+                    if not safe and turn.error_code == "autonomous_round_slice_complete":
+                        # The user carrier may have recorded the witness and
+                        # closed the Kernel turn since our first event read.
+                        event = self._causal_ledger.get_event(turn.event_id)
+                        if event is not None and permits_round_slice(event):
+                            revision_id = event.metadata.get("round_slice_superseded_by")
+                            revision = (self._causal_ledger.get_event(revision_id)
+                                        if isinstance(revision_id, str) else None)
+                            if (revision is not None
+                                    and revision.world_id == event.world_id
+                                    and revision.engram_id == event.engram_id
+                                    and revision.center_id == event.center_id
+                                    and revision.seq > event.seq
+                                    and revision.kind is CausalEventKind.STIMULUS
+                                    and revision.source is CausalEventSource.USER):
+                                safe = self._harness.can_continue_superseded_slice(previous)
                 except (KernelError, ValueError, KeyError):
                     safe = False
                 # Never replay an action whose physical outcome is unknown.

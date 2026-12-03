@@ -149,6 +149,7 @@ def test_return_during_running_reentry_preserves_effect_and_revises_before_next_
             "A queued genuine revision must get the next settled round boundary, "
             f"not finish behind the obsolete background purpose: {decisions}"
         )
+        assert runtime.causal_ledger.get_event(root.id).metadata["round_slice_superseded_by"] == user_event
         original_mtime = retained.stat().st_mtime_ns
         assert not brief.exists()
         used = controller.snapshot()["budget"]["used"]
@@ -172,6 +173,7 @@ def test_return_during_running_reentry_preserves_effect_and_revises_before_next_
         runtime = pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert runtime.causal_ledger.get_event(user_event).status.value == "settled"
+        assert runtime.causal_ledger.get_event(root.id).metadata["round_slice_superseded_by"] == user_event
         assert retained.stat().st_mtime_ns == original_mtime
         continuation, = eventually(lambda: retained_events(runtime, center),
                                     lambda rows: len(rows) == 1)
