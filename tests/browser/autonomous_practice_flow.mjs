@@ -431,3 +431,6 @@ try {
   await stop(server);
   await rm(directory, { recursive: true, force: true });
 }
+
+// Exercise the live same-Work intervention in its own isolated browser World.
+await import('./inflight_reentry_flow.mjs');
