@@ -12,7 +12,7 @@ import time
 import uuid
 from typing import Any
 
-from .domain import sample_activity, validate_policy
+from .domain import ActionOutcomeUnknown, sample_activity, validate_policy
 from .store import Store
 
 
@@ -65,6 +65,7 @@ class Runtime:
         self._generation = 0
         self._failures = 0
         self._retry_at = 0.0
+        self._execution_recovery_error: str | None = None
         self._tools = control_tools() + executor.tool_definitions()
         self._action_names = {item["function"]["name"] for item in executor.tool_definitions()}
 
@@ -74,6 +75,8 @@ class Runtime:
     async def start(self) -> None:
         if self._main and not self._main.done():
             return
+        self._execution_recovery_error = None
+        await self._reconcile_executions()
         self.store.recover_actions()
         self._closing = False
         self._commit(self.store.load(), ("runtime.started", {}))
@@ -93,10 +96,50 @@ class Runtime:
             await asyncio.gather(self._model, return_exceptions=True)
             self._model = None
         await asyncio.gather(*self._workers.values(), return_exceptions=True)
-        self._workers.clear()
-        self._timer_workers.clear()
+        # A cancelled sandbox may carry both partial output and a durable
+        # cleanup identity. Settle those facts before generic crash recovery.
+        await self._collect()
+        await self._reconcile_executions()
         self.store.recover_actions()
         self._commit(self.store.load(), ("runtime.closed", {}))
+
+    async def _reconcile_executions(self) -> None:
+        reconcile = getattr(self.executor, "reconcile", None)
+        if reconcile is None:
+            if self.store.pending_execution_cleanup(limit=1):
+                self._execution_recovery_error = "This host cannot reconcile a retained Python execution. Restore its sandbox and restart the host."
+                self._commit(self.store.load(), ("execution.cleanup_error", {"message": self._execution_recovery_error}))
+            return
+        after = ""
+        while actions := self.store.pending_execution_cleanup(after=after):
+            try:
+                await reconcile(actions, self.store.record_execution)
+            except Exception:
+                # Keep all unresolved identities, and keep ordinary life and
+                # inspection available without starting another Python effect.
+                self._execution_recovery_error = "Python execution cleanup could not be confirmed. Restart the host after restoring its sandbox."
+                self._commit(self.store.load(), ("execution.cleanup_error", {"message": self._execution_recovery_error}))
+                return
+            after = actions[-1]["id"]
+
+    def _capabilities(self) -> dict:
+        describe = getattr(self.executor, "capabilities", None)
+        capabilities = describe() if describe else {}
+        if self._execution_recovery_error:
+            capabilities = {**capabilities, "python_execution": {
+                "available": False, "reason": self._execution_recovery_error,
+            }}
+        return capabilities
+
+    async def _execute_action(self, action: dict) -> dict:
+        if action["name"] == "run_python" and self._execution_recovery_error:
+            raise ValueError(self._execution_recovery_error)
+        execute = getattr(self.executor, "execute_action", None)
+        if execute is not None:
+            return await execute(action, self.store.record_execution)
+        # Explicit test executors and ordinary independent actions need no
+        # external-process lifecycle protocol.
+        return await self.executor.execute(action["name"], action["arguments"])
 
     async def control(self, command: str) -> dict:
         if command not in {"pause", "resume", "stop"}:
@@ -138,9 +181,14 @@ class Runtime:
         return {"subject": state, "events": self.store.recent_event_views(limit=100),
                 "actions": self.store.action_views(limit=200), "runtime_running": bool(self._main and not self._main.done()),
                 "model_running": bool(self._model and not self._model.done()),
-                "retry_at": self._retry_at or None}
+                "retry_at": self._retry_at or None, "capabilities": self._capabilities()}
 
     def _begin_cycle(self, state: dict) -> None:
+        definitions = self.executor.tool_definitions()
+        if self._execution_recovery_error:
+            definitions = [tool for tool in definitions if tool["function"]["name"] != "run_python"]
+        self._tools = control_tools() + definitions
+        self._action_names = {tool["function"]["name"] for tool in definitions}
         if not state["activity"] or state["activity"]["remaining_steps"] <= 0:
             state["activity"] = sample_activity(state["policy"], self.rng)
             state = self._commit(state, ("activity.selected", {
@@ -157,6 +205,7 @@ class Runtime:
         self._input_seq = unread[-1]["seq"] if unread else state["seen_event_seq"]
         self._generation = state["generation"]
         context = {"now": self.clock(), "subject": state, "observations": unread,
+                   "capabilities": self._capabilities(),
                    "recent_history": [self._context_event(e) for e in self.store.recent_events(limit=12)],
                    "pending_actions": [self._compact(a) for a in self.store.actions(statuses=["prepared", "running"])],
                    "capacity": {"concurrent_io_actions": self.max_actions,
@@ -312,10 +361,21 @@ class Runtime:
             self._timer_workers.discard(action_id)
             if task.cancelled():
                 # Cancellation does not establish whether an external side effect took place.
-                self.store.transition_action(action_id, "outcome_unknown", {"reason": "Execution interrupted"})
+                action = self.store.action(action_id)
+                execution = action.get("execution") if action else None
+                partial = execution.get("partial_result") if isinstance(execution, dict) else None
+                result = {**(partial if isinstance(partial, dict) else {}), "reason": "Execution interrupted"}
+                self.store.transition_action(action_id, "outcome_unknown", result)
             else:
                 try:
                     result = task.result()
+                except ActionOutcomeUnknown as exc:
+                    result = exc.result if exc.result is not None else {"reason": str(exc)}
+                    try:
+                        json.dumps(result, allow_nan=False)
+                    except (ValueError, TypeError):
+                        result = {"reason": "The action outcome is uncertain and its partial receipt could not be encoded."}
+                    self.store.transition_action(action_id, "outcome_unknown", result)
                 except Exception as exc:
                     self.store.transition_action(action_id, "failed", {"error": str(exc)})
                 else:
@@ -336,9 +396,9 @@ class Runtime:
                 # Continue to later alarms: a queued I/O effect must not delay
                 # starting a timer, and a timer consumes no I/O worker slot.
                 continue
-            self.store.transition_action(action["id"], "running")
+            action = self.store.transition_action(action["id"], "running")
             self._workers[action["id"]] = asyncio.create_task(
-                self.executor.execute(action["name"], action["arguments"]), name="action-" + action["id"])
+                self._execute_action(action), name="action-" + action["id"])
             if is_timer:
                 self._timer_workers.add(action["id"])
             else:

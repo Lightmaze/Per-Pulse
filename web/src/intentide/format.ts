@@ -12,9 +12,19 @@ export function basename(path: string) { return path.split('/').filter(Boolean).
 export function actionTitle(action: Action) {
   const names: Record<string, string> = {
     read_file: 'Reading a file', write_file: 'Writing a file', fetch_url: 'Reading a source',
-    list_files: 'Looking through materials', alarm: 'An alarm is set',
+    list_files: 'Looking through materials', alarm: 'An alarm is set', run_python: 'Running Python',
   };
   return names[action.name] || action.name.replaceAll('_', ' ');
+}
+export function pythonOutcome(action: Pick<Action, 'status' | 'result'>): string {
+  if (action.status === 'outcome_unknown') return 'Python outcome is unknown.';
+  if (action.status === 'prepared') return 'Python is waiting to start.';
+  if (action.status === 'running') return 'Python is running.';
+  const exitCode = action.result?.exit_code;
+  if (typeof exitCode === 'number' && Number.isInteger(exitCode)) return `Python finished with exit code ${exitCode}.`;
+  if (action.status === 'failed') return 'Python execution failed.';
+  if (action.status === 'cancelled') return 'Python execution was cancelled.';
+  return 'Python exit code is unknown.';
 }
 export function actionDetail(action: Action) {
   if (typeof action.arguments.path === 'string') return action.arguments.path;

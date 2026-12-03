@@ -10,3 +10,6 @@ export function CloseIcon() {
 export function FolderIcon() {
   return <svg width="23" height="25" viewBox="0 0 24 26" fill="none" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /></svg>;
 }
+export function ExecutionIcon() {
+  return <svg width="23" height="25" viewBox="0 0 24 26" fill="none" aria-hidden="true"><rect x="2" y="4" width="20" height="18" rx="3" stroke="currentColor" strokeWidth="1.5" /><path d="m6 9 4 4-4 4m7 0h5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>;
+}

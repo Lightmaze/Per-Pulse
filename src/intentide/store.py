@@ -78,6 +78,8 @@ def _action_view(record: dict[str, Any]) -> dict[str, Any]:
         view[field] = _compact(data)
     if omitted:
         view["_view_omitted"] = omitted
+    if record.get("execution") is not None:
+        view["execution"] = _compact(record["execution"])
     return view
 
 
@@ -125,7 +127,9 @@ class Store:
                 )),
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
-                result TEXT
+                result TEXT,
+                execution TEXT,
+                cleanup_pending INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS actions_status ON actions(status);
             CREATE TABLE IF NOT EXISTS event_read_models (
@@ -144,6 +148,14 @@ class Store:
             CREATE INDEX IF NOT EXISTS action_read_models_status ON action_read_models(status);
             CREATE INDEX IF NOT EXISTS action_read_models_recent ON action_read_models(created_at, position);
         """)
+        # Upgrade the same source of truth; old receipts retain their values.
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(actions)")}
+        if "execution" not in columns:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN execution TEXT")
+        if "cleanup_pending" not in columns:
+            self._conn.execute("ALTER TABLE actions ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS actions_cleanup_pending "
+                           "ON actions(id) WHERE cleanup_pending = 1")
         self._conn.execute("INSERT OR IGNORE INTO subject(singleton, data) VALUES (1, ?)",
                            (_encode(initial_state()),))
         self._backfill_read_models()
@@ -303,7 +315,60 @@ class Store:
         return {"id": row["id"], "name": row["name"], "arguments": json.loads(row["arguments"]),
                 "status": row["status"], "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
-                "result": json.loads(row["result"]) if row["result"] is not None else None}
+                "result": json.loads(row["result"]) if row["result"] is not None else None,
+                "execution": json.loads(row["execution"]) if row["execution"] is not None else None}
+
+    def action(self, identity: str) -> dict[str, Any] | None:
+        """Read one complete receipt without scanning the action history."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM actions WHERE id = ?", (identity,)).fetchone()
+        return self._action_record(row) if row is not None else None
+
+    def pending_execution_cleanup(self, *, after: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        """Page only retained execution identities that still require cleanup."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM actions WHERE cleanup_pending = 1 AND id > ? ORDER BY id LIMIT ?",
+                (after, self._limit(limit)),
+            ).fetchall()
+        return [self._action_record(row) for row in rows]
+
+    def record_execution(self, identity: str, execution: dict) -> dict[str, Any]:
+        """Persist an execution identity before start, independently of its result."""
+        if not isinstance(execution, dict) or type(execution.get("cleanup_pending")) is not bool:
+            raise ValueError("execution requires a cleanup_pending boolean")
+        if execution.get("phase") not in {"intent", "created", "cleaned", "cleanup_unknown"}:
+            raise ValueError("unknown execution phase")
+        if (execution["phase"] == "cleaned") == execution["cleanup_pending"]:
+            raise ValueError("only a cleaned execution can finish cleanup")
+        encoded = _encode(execution)
+        candidate = json.loads(encoded)
+        with self._transaction():
+            row = self._conn.execute("SELECT rowid AS position, * FROM actions WHERE id = ?", (identity,)).fetchone()
+            if row is None:
+                raise KeyError(identity)
+            record = self._action_record(row)
+            prior = record["execution"]
+            if prior is None and record["status"] != "running":
+                raise ValueError("an execution can only begin on a running action")
+            if prior is not None:
+                for key in ("backend", "version", "owner", "name", "action_id", "image_ref", "image_id", "container_id", "input_sha256"):
+                    if prior.get(key) is not None and candidate.get(key) != prior[key]:
+                        raise ValueError(f"execution {key} cannot change")
+                if not prior["cleanup_pending"] and candidate["cleanup_pending"]:
+                    raise ValueError("a cleaned execution cannot start again")
+                if candidate == prior:
+                    return record
+            now = time.time()
+            self._conn.execute("UPDATE actions SET execution = ?, cleanup_pending = ?, updated_at = ? WHERE id = ?",
+                               (encoded, int(candidate["cleanup_pending"]), now, identity))
+            updated = {**record, "execution": candidate, "updated_at": now}
+            self._action_read_model(updated, row["position"])
+            self._event("action.execution", {"id": identity, "execution": candidate}, now)
+            state = self._load()
+            state["revision"] += 1
+            self._save(state)
+            return updated
 
     def actions(self, statuses: list[str] | tuple[str, ...] | set[str] | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -373,10 +438,16 @@ class Store:
             if not rows:
                 return []
             now = time.time()
-            recovered = [self._transition(self._action_record(row), "outcome_unknown", {
-                "error": "process_interrupted",
-                "message": "The process stopped before this action's outcome was recorded.",
-            }, now) for row in rows]
+            recovered = []
+            for row in rows:
+                record = self._action_record(row)
+                execution = record.get("execution")
+                partial = execution.get("partial_result") if isinstance(execution, dict) else None
+                recovered.append(self._transition(record, "outcome_unknown", {
+                    **(partial if isinstance(partial, dict) else {}),
+                    "error": "process_interrupted",
+                    "message": "The process stopped before this action's outcome was recorded.",
+                }, now))
             state = self._load()
             state["revision"] += 1
             self._save(state)

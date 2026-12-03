@@ -68,6 +68,13 @@ def create_app(runtime: Runtime, *, start_awake: bool = False,
             return {"events": runtime.store.events_before(before=before, limit=limit)}
         return {"events": runtime.store.events(after=after, limit=limit)}
 
+    @app.get("/api/actions/{identity}")
+    async def action(identity: str):
+        record = runtime.store.action(identity)
+        if record is None:
+            raise HTTPException(404, "This action is not in the workspace history.")
+        return record
+
     @app.post("/api/message")
     async def message(body: Message):
         try:

@@ -290,7 +290,7 @@ def test_legacy_database_migrates_compact_views_without_changing_facts(tmp_path)
         store = Store(path)
         try:
             assert store.load() == state
-            assert store.actions() == [record]
+            assert store.actions() == [{**record, "execution": None}]
             assert store.events() == [{"seq": 1, "kind": "action.updated", "data": record, "created_at": 13.0}]
             view = store.action_views()[0]
             assert view["result"] == {"status": 200}
@@ -321,3 +321,52 @@ def test_older_event_cursor_preserves_complete_history_while_new_events_arrive(t
         assert [item["data"]["n"] for item in store.events(after=history[-1]["seq"])] == [11, 12]
     finally:
         store.close()
+
+
+def test_execution_identity_survives_unknown_outcome_and_cleanup_is_indexed(tmp_path):
+    path = tmp_path / "life.db"
+    execution = {
+        "backend": "docker-runsc", "version": 1, "owner": "synthetic-owner",
+        "name": "intentide-python-synthetic", "image_ref": "python@sha256:" + "a" * 64,
+        "image_id": "sha256:" + "b" * 64, "container_id": None,
+        "input_sha256": {"test.py": "c" * 64}, "phase": "intent", "cleanup_pending": True,
+    }
+    store = Store(path)
+    store.commit(store.load(), actions=[action("python"), action("ordinary")])
+    store.transition_action("python", "running")
+    store.record_execution("python", execution)
+    execution = {**execution, "container_id": "d" * 64, "phase": "created",
+                 "partial_result": {"stdout": "Retained before host interruption", "exit_code": None}}
+    store.record_execution("python", execution)
+    store.recover_actions()
+    store.close()
+    reopened = Store(path)
+    try:
+        receipt = reopened.action("python")
+        assert receipt["status"] == "outcome_unknown"
+        assert receipt["result"]["stdout"] == "Retained before host interruption"
+        assert receipt["result"]["exit_code"] is None
+        assert receipt["execution"] == execution
+        assert reopened.action("missing") is None
+        assert reopened.pending_execution_cleanup(limit=1) == [receipt]
+        assert reopened.pending_execution_cleanup(after="python", limit=1) == []
+        plan = reopened._conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM actions WHERE cleanup_pending = 1 AND id > ? ORDER BY id LIMIT ?",
+            ("", 100),
+        ).fetchall()
+        assert any("actions_cleanup_pending" in row["detail"] for row in plan)
+        for key, value in (("container_id", "e" * 64), ("owner", "another-owner"),
+                           ("input_sha256", {"test.py": "f" * 64})):
+            with pytest.raises(ValueError, match="cannot change"):
+                reopened.record_execution("python", {**execution, key: value})
+        result_before_cleanup = receipt["result"]
+        cleaned = {**execution, "phase": "cleaned", "cleanup_pending": False}
+        reopened.record_execution("python", cleaned)
+        assert reopened.pending_execution_cleanup() == []
+        assert reopened.action("python")["result"] == result_before_cleanup
+        assert reopened.action("python")["execution"] == cleaned
+        assert reopened.action_views()[0]["execution"] == cleaned
+        with pytest.raises(ValueError, match="cannot start again"):
+            reopened.record_execution("python", execution)
+    finally:
+        reopened.close()

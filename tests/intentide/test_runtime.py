@@ -14,6 +14,7 @@ import pytest
 
 from intentide.runtime import Runtime
 from intentide.store import Store
+from intentide.domain import ActionOutcomeUnknown
 
 
 @dataclass
@@ -626,3 +627,123 @@ async def test_context_budget_advances_cursor_only_through_delivered_observation
         # Excerpting changes neither the retained facts nor their ordering.
         retained = [event for event in store.events() if event["kind"] == "reading.observation"]
         assert retained == original
+
+
+def synthetic_execution(identity, *, created=False):
+    return {
+        "backend": "docker-runsc", "version": 1, "owner": "synthetic-owner",
+        "name": "intentide-python-" + identity, "image_ref": "python@sha256:" + "a" * 64,
+        "image_id": "sha256:" + "b" * 64, "container_id": "c" * 64 if created else None,
+        "input_sha256": {"test.py": "d" * 64},
+        "phase": "created" if created else "intent", "cleanup_pending": True,
+    }
+
+
+class SyntheticLifecycleExecutor:
+    """An explicit lifecycle fixture; never invokes Docker or Python code."""
+
+    def __init__(self, *, cancel_as_task=False):
+        self.started = asyncio.Event()
+        self.reconciled = []
+        self.cancel_as_task = cancel_as_task
+
+    def tool_definitions(self):
+        return [{"type": "function", "function": {
+            "name": "run_python", "description": "Synthetic lifecycle fixture.",
+            "parameters": {"type": "object", "properties": {}}}}]
+
+    def capabilities(self):
+        return {"python_execution": {"available": True, "reason": None}}
+
+    async def reconcile(self, actions, record_execution):
+        self.reconciled.extend((item["id"], item["status"]) for item in actions)
+        for action in actions:
+            record_execution(action["id"], {**action["execution"], "phase": "cleaned", "cleanup_pending": False})
+
+    async def execute_action(self, action, record_execution):
+        metadata = synthetic_execution(action["id"])
+        record_execution(action["id"], metadata)
+        metadata = {**metadata, "phase": "created", "container_id": "c" * 64}
+        record_execution(action["id"], metadata)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # An asynchronous cleanup must settle before the worker is done.
+            await asyncio.sleep(0)
+            partial = {
+                "stdout": "Partial output retained", "cleanup_confirmed": True,
+            }
+            record_execution(action["id"], {**metadata, "phase": "cleaned", "cleanup_pending": False,
+                                            "partial_result": partial})
+            if self.cancel_as_task:
+                raise
+            raise ActionOutcomeUnknown("Interrupted after execution began", result=partial) from None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_as_task", [False, True])
+async def test_stop_settles_execution_cleanup_and_preserves_partial_unknown_receipt(tmp_path, cancel_as_task):
+    executor = SyntheticLifecycleExecutor(cancel_as_task=cancel_as_task)
+    provider = QueueProvider(Reply(calls=[Call("execute", "run_python", {})]))
+    async with running(tmp_path, provider, executor=executor) as (runtime, store, _):
+        await eventually(lambda: executor.started.is_set() and len(provider.contexts) == 2)
+        action = store.actions()[0]
+        assert action["execution"]["container_id"] == "c" * 64
+        assert store.pending_execution_cleanup()[0]["id"] == action["id"]
+        assert provider.contexts[-1]["capabilities"] == executor.capabilities()
+        assert runtime.snapshot()["capabilities"] == executor.capabilities()
+        await runtime.control("stop")
+        await eventually(lambda: store.action(action["id"])["status"] == "outcome_unknown")
+        receipt = store.action(action["id"])
+        assert receipt["result"]["stdout"] == "Partial output retained"
+        assert receipt["result"]["cleanup_confirmed"] is True
+        assert receipt["execution"]["phase"] == "cleaned"
+        assert store.pending_execution_cleanup() == []
+        assert store.load()["mode"] == "stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_mode", ["clean", "unavailable", "missing-hook"])
+async def test_start_reconciles_running_and_terminal_executions_without_replay(tmp_path, cleanup_mode):
+    cleanup_fails = cleanup_mode != "clean"
+    class RecoveringExecutor(SyntheticLifecycleExecutor):
+        async def reconcile(self, actions, record_execution):
+            if cleanup_fails:
+                raise OSError("Synthetic sandbox unavailable")
+            await super().reconcile(actions, record_execution)
+
+        async def execute_action(self, action, record_execution):
+            raise AssertionError("An uncertain execution must never be replayed")
+
+    store = Store(tmp_path / "subject.sqlite3")
+    executor = RecoveringExecutor()
+    if cleanup_mode == "missing-hook":
+        executor.reconcile = None
+    provider = QueueProvider()
+    runtime = Runtime(store, provider, executor)
+    store.commit(store.load(), actions=[{"id": name, "name": "run_python", "arguments": {}}
+                                       for name in ("inflight", "old-unknown")])
+    for name in ("inflight", "old-unknown"):
+        store.transition_action(name, "running")
+        store.record_execution(name, synthetic_execution(name, created=True))
+    store.transition_action("old-unknown", "outcome_unknown", {"reason": "Earlier interrupted host"})
+    await runtime.start()
+    try:
+        assert {item["status"] for item in store.actions()} == {"outcome_unknown"}
+        if cleanup_fails:
+            assert len(store.pending_execution_cleanup()) == 2
+            assert not runtime.snapshot()["capabilities"]["python_execution"]["available"]
+        else:
+            assert executor.reconciled == [("inflight", "running"), ("old-unknown", "outcome_unknown")]
+            assert store.pending_execution_cleanup() == []
+        await runtime.control("resume")
+        await eventually(lambda: len(provider.contexts) == 1)
+        assert store.load()["mode"] == "awake"
+        assert not executor.started.is_set()
+        if cleanup_fails:
+            assert all(tool["function"]["name"] != "run_python" for tool in runtime._tools)
+            assert not provider.contexts[0]["capabilities"]["python_execution"]["available"]
+    finally:
+        await runtime.shutdown()
+        store.close()

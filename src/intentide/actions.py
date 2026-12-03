@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import hashlib
 import ipaddress
 import math
@@ -10,10 +11,13 @@ from pathlib import Path
 import socket
 import tempfile
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from urllib.request import getproxies, proxy_bypass_environment
 
 import httpx
+
+if TYPE_CHECKING:
+    from .python_sandbox import PythonSandbox
 
 
 MAX_READ_CHARS = 16_000
@@ -29,14 +33,14 @@ class ActionExecutor:
     failures. The executor does not create its own queue or persistence store.
     """
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, python_sandbox: PythonSandbox | None = None):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not self.root.is_dir():
             raise ValueError("The action root must be a directory")
+        self.python_sandbox = python_sandbox
 
-    @staticmethod
-    def tool_definitions() -> list[dict[str, Any]]:
+    def tool_definitions(self) -> list[dict[str, Any]]:
         def tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
             return {"type": "function", "function": {
                 "name": name, "description": description,
@@ -45,7 +49,7 @@ class ActionExecutor:
             }}
 
         path = {"type": "string", "description": "A path relative to your file workspace."}
-        return [
+        definitions = [
             tool("list_files", "List the immediate files and directories in your file workspace.",
                  {"path": {**path, "default": "."}}, []),
             tool("read_file", "Read UTF-8 text from your file workspace. Offsets and limits count characters; use next_offset to continue a truncated result.",
@@ -62,6 +66,30 @@ class ActionExecutor:
                   "label": {"type": "string", "description": "What this alarm should remind you about."}},
                  ["seconds", "label"]),
         ]
+        if self.python_sandbox is not None and self.python_sandbox.available:
+            definitions.append(self.python_sandbox.tool_definition())
+        return definitions
+
+    def capabilities(self) -> dict:
+        sandbox = self.python_sandbox
+        return {"python_execution": {
+            "available": bool(sandbox is not None and sandbox.available),
+            "reason": sandbox.unavailable_reason if sandbox is not None else
+                      "Python execution requires a local Docker daemon with gVisor and the configured Python image.",
+        }}
+
+    async def execute_action(self, action: dict,
+                             record_execution: Callable[[str, dict], dict]) -> dict:
+        if action["name"] == "run_python":
+            if self.python_sandbox is None:
+                raise ValueError(self.capabilities()["python_execution"]["reason"])
+            return await self.python_sandbox.run(action, record_execution)
+        return await self.execute(action["name"], action["arguments"])
+
+    async def reconcile(self, actions: list[dict],
+                        record_execution: Callable[[str, dict], dict]) -> None:
+        if self.python_sandbox is not None:
+            await self.python_sandbox.reconcile(actions, record_execution)
 
     async def execute(self, name: str, arguments: dict) -> dict:
         if not isinstance(arguments, dict):

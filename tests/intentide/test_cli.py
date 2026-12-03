@@ -18,6 +18,22 @@ SOURCE = Path(__file__).resolve().parents[2] / "src"
 SYNTHETIC_SECRET = "synthetic-test-credential-must-not-be-printed"
 
 
+@pytest.fixture(autouse=True)
+def sandbox_roots(monkeypatch):
+    """CLI tests describe an unavailable backend without probing the host daemon."""
+    roots = []
+
+    class UnavailableSandbox:
+        available = False
+        unavailable_reason = "The synthetic test host has no Python sandbox."
+
+        def __init__(self, root):
+            roots.append(root)
+
+    monkeypatch.setattr("intentide.python_sandbox.PythonSandbox", UnavailableSandbox)
+    return roots
+
+
 def isolated_python(tmp_path: Path, *arguments: str, extra_env: dict[str, str] | None = None):
     # Construct a fresh environment; never inherit or inspect real credentials.
     environment = {"PYTHONPATH": str(SOURCE), "HOME": str(tmp_path),
@@ -56,7 +72,7 @@ except RuntimeError as error:
     {"OPENAI_API_KEY": SYNTHETIC_SECRET},  # Missing model.
     {"OPENAI_API_KEY": SYNTHETIC_SECRET, "INTENTIDE_MODEL": "   "},
 ])
-def test_unconfigured_serve_opens_paused_workspace_without_model_calls(tmp_path, environment, monkeypatch, capsys):
+def test_unconfigured_serve_opens_paused_workspace_without_model_calls(tmp_path, environment, monkeypatch, capsys, sandbox_roots):
     data = tmp_path / "subject"
     # Replace the environment mapping instead of reading the host's credentials.
     monkeypatch.setattr(cli.os, "environ", {"HOME": str(tmp_path), **environment})
@@ -79,6 +95,9 @@ def test_unconfigured_serve_opens_paused_workspace_without_model_calls(tmp_path,
             assert not snapshot["model_running"]
             assert snapshot["subject"]["mode"] == "paused"
             assert snapshot["subject"]["cycles"] == 0
+            assert snapshot["capabilities"]["python_execution"] == {
+                "available": False, "reason": "The synthetic test host has no Python sandbox.",
+            }
             assert "Configure an OpenAI API key and an explicit Intentide model" in snapshot["subject"]["last_error"]
             accepted = client.post("/api/message", json={"text": "Read this when model access is ready."})
             assert accepted.status_code == 200
@@ -88,6 +107,7 @@ def test_unconfigured_serve_opens_paused_workspace_without_model_calls(tmp_path,
     assert cli.main(["serve", "--data-dir", str(data)]) == 0
     assert len(servers) == 1
     assert calls == []
+    assert sandbox_roots == [data / "materials"]
     output = capsys.readouterr()
     assert "Traceback" not in output.err + output.out
     assert SYNTHETIC_SECRET not in output.err + output.out

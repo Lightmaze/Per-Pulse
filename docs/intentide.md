@@ -90,6 +90,7 @@ something else while a tool or an alarm remains pending.
 | `runtime.py` | Continuous activity, independent actions and human control |
 | `provider.py` | One cancellable Responses API request |
 | `actions.py` | Workspace files, public web reads and alarms |
+| `python_sandbox.py` | Isolated Python execution and container cleanup |
 | `app.py`, `cli.py` | The user's control surface and process lifetime |
 
 The default host runs at most eight I/O actions concurrently and keeps at most
@@ -100,6 +101,39 @@ model's input snapshot, allowing the next step to receive it immediately.
 Public web reads retain at most 2 MiB and time out after
 30 seconds. Transient model failures back off and honor the provider's retry
 advice. Permanent provider failures pause with a visible error.
+
+## Execute Python materials
+
+When a local Docker daemon, the `runsc` runtime, and the pinned Python image are
+available, the host adds `run_python` to the subject's tools. The script and any
+explicitly selected input files are copied into an isolated working directory.
+The result records their digests, the exit code, captured output, duration and
+any termination requested by the host. Open a Python entry in the journal to
+read its complete retained receipt.
+
+The host uses the local Unix socket `/var/run/docker.sock` and this image:
+
+```bash
+docker pull python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+```
+
+Configure Docker's `runsc` runtime before starting Intentide. `intentide status`
+includes Python availability and the reason when the local setup is incomplete.
+
+The initial execution profile supports Python's standard library in one process:
+256 KiB of input files, 128 MiB of guest address space, two CPU seconds, a
+30-second host deadline and 64 KiB of combined output. The container uses
+gVisor, a read-only root, private temporary storage and no network or host
+mounts. Scripts can import other explicitly supplied Python files. Temporary
+files remain within the execution; stdout and stderr return to the subject.
+
+Container identity is saved before execution starts. Cancellation cleans up the
+identified container, and restarting the host reconciles unfinished cleanup
+before new Python work. If cleanup cannot be confirmed, Python execution stays
+unavailable while the subject's other activities can continue. The host deadline
+requires the host to remain running; a host crash is recovered through the saved
+container identity. Guest address-space limits do not bound gVisor's aggregate
+host memory usage.
 
 ## Verification
 

@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { request, describeError } from './api';
-import { Arrow, FileIcon } from './Icons';
-import { basename, dateLabel, timeLabel } from './format';
-import type { LifeEvent } from './types';
+import { Arrow, ExecutionIcon, FileIcon } from './Icons';
+import { basename, dateLabel, pythonOutcome, timeLabel } from './format';
+import type { Action, LifeEvent } from './types';
 
-interface Entry { who: string; text: string; kind: 'voice' | 'moment'; path?: string }
+interface Entry { who: string; text: string; kind: 'voice' | 'moment'; path?: string; executionId?: string; plain?: boolean }
 const HISTORY_PAGE_SIZE = 100;
 
 function mergeEvents(...groups: LifeEvent[][]): LifeEvent[] {
@@ -25,12 +25,19 @@ function entryFor(event: LifeEvent): Entry | null {
     const path = (data.arguments as { path?: string } | undefined)?.path;
     return typeof path === 'string' ? { who: 'Material', text: 'Saved a file.', path, kind: 'moment' } : null;
   }
+  if (event.kind === 'action.updated' && data.name === 'run_python' && (data.status === 'succeeded' || data.status === 'failed' || data.status === 'outcome_unknown')) {
+    const path = (data.arguments as { path?: string } | undefined)?.path;
+    const outcome = pythonOutcome({ status: data.status, result: data.result as Action['result'] });
+    return { who: 'Python', text: typeof path === 'string' ? `${basename(path)}: ${outcome}` : outcome,
+      path: typeof path === 'string' ? path : undefined,
+      executionId: typeof data.id === 'string' ? data.id : undefined, kind: 'moment', plain: true };
+  }
   if (event.kind === 'provider.error') return { who: 'Connection', text: String(data.message || 'The model could not continue.'), kind: 'moment' };
   if (event.kind === 'runtime.error') return { who: 'Paused', text: 'The runtime encountered an error. Your recorded history is retained.', kind: 'moment' };
   return null;
 }
 
-export function Journal({ events, onOpen }: { events: LifeEvent[]; onOpen: (path: string) => void }) {
+export function Journal({ events, onOpen, onOpenExecution }: { events: LifeEvent[]; onOpen: (path: string) => void; onOpenExecution: (id: string) => void }) {
   const [retained, setRetained] = useState<LifeEvent[]>([]);
   const [earlier, setEarlier] = useState<LifeEvent[]>([]);
   const [historyBusy, setHistoryBusy] = useState(false);
@@ -90,8 +97,9 @@ export function Journal({ events, onOpen }: { events: LifeEvent[]; onOpen: (path
       {entries.length ? <ol className="journal-list">{entries.map(({ event, entry }) => entry && <li className={`journal-entry ${entry.kind}`} key={event.seq}>
         <span className="journal-dot" aria-hidden="true" />
         <div className="entry-heading"><strong>{entry.who}</strong><time dateTime={new Date(event.created_at * 1000).toISOString()} title={new Date(event.created_at * 1000).toLocaleString()}>{timeLabel(event.created_at)}</time></div>
-        <div className="entry-text"><ReactMarkdown>{entry.text}</ReactMarkdown></div>
-        {entry.path && <button className="journal-file" onClick={() => onOpen(entry.path!)}><FileIcon /><span>{basename(entry.path)}</span><Arrow /></button>}
+        <div className="entry-text">{entry.plain ? <p>{entry.text}</p> : <ReactMarkdown>{entry.text}</ReactMarkdown>}</div>
+        {entry.executionId ? <button className="journal-file" onClick={() => onOpenExecution(entry.executionId!)}><ExecutionIcon /><span>View execution result</span><Arrow /></button>
+          : entry.path && <button className="journal-file" onClick={() => onOpen(entry.path!)}><FileIcon /><span>{basename(entry.path)}</span><Arrow /></button>}
       </li>)}</ol> : <div className="journal-empty"><p>A place for what happens next.</p><span>Messages, discoveries, and changes of direction will appear here.</span></div>}
     </div>
   </section>;

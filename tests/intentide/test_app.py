@@ -262,3 +262,20 @@ async def test_material_directory_pages_actual_files_independently_of_receipt_wi
             assert response.status_code == 404
             assert "private.md" not in response.text
         assert (await client.get("/api/materials", params={"limit": 201})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_action_receipt_returns_full_output_without_loading_recent_history(tmp_path):
+    async with api(tmp_path) as (client, runtime, _, _):
+        runtime.store.commit(runtime.store.load(), actions=[
+            {"id": "python-result", "name": "run_python", "arguments": {"path": "check.py"}},
+        ])
+        runtime.store.transition_action("python-result", "running")
+        output = "A synthetic captured output line.\n" * 100
+        runtime.store.transition_action("python-result", "succeeded", {
+            "exit_code": 1, "stdout": output, "stderr": "AssertionError", "truncated": False,
+        })
+        receipt = (await client.get("/api/actions/python-result")).json()
+        assert receipt["result"]["stdout"] == output
+        assert receipt["result"]["exit_code"] == 1
+        assert (await client.get("/api/actions/missing")).status_code == 404

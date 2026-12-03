@@ -65,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
             from .actions import ActionExecutor
             from .app import create_app
             from .provider import OpenAIResponsesProvider
+            from .python_sandbox import PythonSandbox
             from .runtime import Runtime
             from .store import Store
             import uvicorn
@@ -86,7 +87,10 @@ def main(argv: list[str] | None = None) -> int:
                         state = store.load()
                         state.update(mode="paused", last_error=configuration_error)
                         store.commit(state, events=[("provider.error", {"message": configuration_error, "retryable": False})])
-                    runtime = Runtime(store, provider, ActionExecutor(data / "materials"))
+                    materials = data / "materials"
+                    materials.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    sandbox = PythonSandbox(materials)
+                    runtime = Runtime(store, provider, ActionExecutor(materials, python_sandbox=sandbox))
                     app = create_app(runtime, start_awake=fresh and not args.paused and not configuration_error,
                                      allowed_hosts=["localhost", "127.0.0.1", "[::1]", *args.allowed_host])
                     uvicorn.run(app, host=args.host, port=args.port)

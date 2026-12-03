@@ -16,6 +16,14 @@ ACTION_STATUSES = frozenset({
 TERMINAL_ACTION_STATUSES = ACTION_STATUSES - {"prepared", "running"}
 
 
+class ActionOutcomeUnknown(RuntimeError):
+    """An action may have run, but its complete result is not established."""
+
+    def __init__(self, message: str, *, result: dict | None = None):
+        super().__init__(message)
+        self.result = result
+
+
 def validate_policy(options: Any) -> list[dict[str, Any]]:
     """Return independent, normalized activity choices or reject bad input."""
     if not isinstance(options, list) or not 1 <= len(options) <= 64:
