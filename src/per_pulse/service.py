@@ -300,6 +300,13 @@ class PageService:
                 # Raw center IDs remain available for historical, non-navigable
                 # Work; only a known actual Work can receive a page link.
                 backlog["pageId"] = page_id_for(backlog["center_id"])
+            # A safe continuation can be retained before it has a queue entry.
+            # Observe the same native eligibility used by the retry path.
+            state["pendingContinuationsByPage"] = [
+                {"pageId": page_id_for(item["center_id"]), "count": item["count"]}
+                for item in self.runtime.pending_provider_continuations()
+                if page_id_for(item["center_id"]) is not None
+            ]
             # ContextPulse's queueByContext deliberately includes only native
             # spontaneous/propagation activity. Real foreground user stimuli
             # have a separate causal kind. Count those queued inputs without

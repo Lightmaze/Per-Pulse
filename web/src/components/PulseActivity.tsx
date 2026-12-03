@@ -181,6 +181,9 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
   const admissionHold = pulse ? pulseAdmissionHold(pulse) : null;
   const localBacklog = pulseQueueForPage(pulse, pageId);
   const otherBacklogs = otherPendingPulseContexts(pulse, pageId);
+  const retainedContinuations = pulse?.pendingContinuationsByPage ?? [];
+  const localContinuation = retainedContinuations.find(entry => entry.pageId === pageId);
+  const otherContinuations = retainedContinuations.filter(entry => entry.pageId !== pageId && validIds.has(entry.pageId));
   const workerCapacity = pulse?.workerCapacity;
   const workerPressure = pulse ? pulseWorkerPressure(pulse, pageId) : false;
   // A page summary only proves attention is needed; it does not certify the
@@ -225,6 +228,9 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
         <p className="pulse-activity-detail">{t('pulse.localQueue', {
           queued: localBacklog?.queued ?? 0, running: localBacklog?.running ?? 0,
         })}</p>
+        {localContinuation ? <p className="pulse-activity-detail" role="status">
+          {t('pulse.retainedContinuation', { count: localContinuation.count })}
+        </p> : null}
         {localBacklog?.oldestQueuedDeferredReason ? <p className="pulse-activity-detail">
           {t('pulse.waiting', { reason: pulseActivityLabel(t, 'reason', localBacklog.oldestQueuedDeferredReason) })}
         </p> : null}
@@ -283,6 +289,14 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
           <li key={page.id}><button type="button" className="pulse-activity-link"
             onClick={() => jump(page.id)}>{t('pulse.inspectAttention', { title: nameFor(page.id) })}</button></li>
         )}</ul> : <p className="pulse-activity-detail">{t('pulse.noAttentionPages')}</p>}
+      </section> : null}
+      {otherContinuations.length ? <section className="pulse-activity-section" aria-label={t('pulse.retainedElsewhere')}>
+        <h3>{t('pulse.retainedElsewhere')}</h3>
+        <ul className="pulse-activity-list">{otherContinuations.map(entry =>
+          <li key={entry.pageId}>
+            <button className="pulse-activity-link" type="button" onClick={() => jump(entry.pageId)}>{nameFor(entry.pageId)}</button>
+            <span className="pulse-activity-detail"> · {t('pulse.retainedContinuation', { count: entry.count })}</span>
+          </li>)}</ul>
       </section> : null}
       {otherBacklogs.length ? <section className="pulse-activity-section" aria-label={t('pulse.otherBacklogs')}>
         <h3>{t('pulse.otherBacklogs')}</h3>

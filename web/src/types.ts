@@ -378,6 +378,8 @@ export type PulseState = {
   };
   /** Separate native user-stimulus queue; background queueByContext excludes it. */
   foregroundQueuedByPage?: { pageId: string; queued: number }[];
+  /** Safe unfinished activity retained before a background queue entry exists. */
+  pendingContinuationsByPage?: { pageId: string; count: number }[];
   // Derived from the same complete native queue, not the recent-events sample.
   queueByContext?: { center_id: string | null; pageId: string | null;
     queued: number; running: number; oldestQueuedAt: string | null;

@@ -8428,55 +8428,89 @@ class RuntimeService(_RuntimeShutdownCoordinator):
             source_turn_id, next_turn_id, runtime_fence=self._current_runtime_fence(),
         )
 
-    def _retry_provider_continuations(self):
+    def _provider_continuation_candidate(self, turn_id):
+        """Read the original safe continuation, without admitting or replaying it."""
         from pulse_harness.core.errors import HarnessError as KernelError
+
+        turn = self._causal_ledger.get_turn_for_world(turn_id, self._world_id)
+        key = f"provider-continuation-v1:{self._world_id}:{turn_id}"
+        retained = self._causal_ledger.find_causal_event_by_idempotency(self._world_id, key)
+        if retained is not None or turn is None or turn.engram_id != self.continuity_engram_id:
+            return None
+        event = self._causal_ledger.get_event(turn.event_id)
+        context = "" if turn.execution_context in {"", "home"} else turn.execution_context
+        scope = self._harness.scope_for(turn.engram_id, context).for_turn(turn.id)
+        try:
+            previous = self._harness.kernel.store.get_turn(scope)
+            safe = self._harness.can_supersede(previous)
+            if not safe and turn.error_code == "autonomous_round_slice_complete":
+                # The user carrier may have recorded the witness and closed
+                # the Kernel turn since our first event read.
+                event = self._causal_ledger.get_event(turn.event_id)
+                if event is not None and permits_round_slice(event):
+                    revision_id = event.metadata.get("round_slice_superseded_by")
+                    revision = (self._causal_ledger.get_event(revision_id)
+                                if isinstance(revision_id, str) else None)
+                    if (revision is not None
+                            and revision.world_id == event.world_id
+                            and revision.engram_id == event.engram_id
+                            and revision.center_id == event.center_id
+                            and revision.seq > event.seq
+                            and revision.kind is CausalEventKind.STIMULUS
+                            and revision.source is CausalEventSource.USER):
+                        safe = self._harness.can_continue_superseded_slice(previous)
+        except (KernelError, ValueError, KeyError):
+            safe = False
+        if not safe or event is None:
+            return None
+        return turn, event
+
+    def pending_provider_continuations(self):
+        """Observe safe retained activity not yet admitted as a Pulse event.
+
+        The retry set is restored from the original causal turns on startup.
+        Never count a child already admitted to the ordinary queue, and never
+        treat an uncertain physical effect as a safe continuation.
+        """
+        if not hasattr(self, "_provider_continuations"):
+            return []
+        with self._provider_continuation_lock:
+            pending = tuple(self._provider_continuations)
+        counts = {}
+        for turn_id in pending:
+            candidate = self._provider_continuation_candidate(turn_id)
+            if candidate is None:
+                continue
+            turn, event = candidate
+            if (event.world_id != self._world_id or event.engram_id != self.continuity_engram_id
+                    or (turn.error_code == "autonomous_round_slice_complete"
+                        and not permits_round_slice(event))):
+                continue
+            # Admission may have happened while the safety evidence was read.
+            key = f"provider-continuation-v1:{self._world_id}:{turn_id}"
+            if self._causal_ledger.find_causal_event_by_idempotency(self._world_id, key) is not None:
+                continue
+            counts[event.center_id] = counts.get(event.center_id, 0) + 1
+        return [{"center_id": center_id, "count": count}
+                for center_id, count in sorted(counts.items(), key=lambda item: item[0] or "")]
+
+    def _retry_provider_continuations(self):
         if not hasattr(self, "_provider_continuations"):
             return
         with self._provider_continuation_lock:
             pending = tuple(self._provider_continuations)
         for turn_id in pending:
-            turn = self._causal_ledger.get_turn_for_world(turn_id, self._world_id)
-            key = f"provider-continuation-v1:{self._world_id}:{turn_id}"
-            retained = self._causal_ledger.find_causal_event_by_idempotency(self._world_id, key)
-            remove = retained is not None or turn is None or turn.engram_id != self.continuity_engram_id
-            if not remove:
-                event = self._causal_ledger.get_event(turn.event_id)
-                context = "" if turn.execution_context in {"", "home"} else turn.execution_context
-                scope = self._harness.scope_for(turn.engram_id, context).for_turn(turn.id)
-                try:
-                    previous = self._harness.kernel.store.get_turn(scope)
-                    safe = self._harness.can_supersede(previous)
-                    if not safe and turn.error_code == "autonomous_round_slice_complete":
-                        # The user carrier may have recorded the witness and
-                        # closed the Kernel turn since our first event read.
-                        event = self._causal_ledger.get_event(turn.event_id)
-                        if event is not None and permits_round_slice(event):
-                            revision_id = event.metadata.get("round_slice_superseded_by")
-                            revision = (self._causal_ledger.get_event(revision_id)
-                                        if isinstance(revision_id, str) else None)
-                            if (revision is not None
-                                    and revision.world_id == event.world_id
-                                    and revision.engram_id == event.engram_id
-                                    and revision.center_id == event.center_id
-                                    and revision.seq > event.seq
-                                    and revision.kind is CausalEventKind.STIMULUS
-                                    and revision.source is CausalEventSource.USER):
-                                safe = self._harness.can_continue_superseded_slice(previous)
-                except (KernelError, ValueError, KeyError):
-                    safe = False
+            candidate = self._provider_continuation_candidate(turn_id)
+            remove = candidate is None
+            if candidate is not None:
+                turn, event = candidate
                 # Never replay an action whose physical outcome is unknown.
                 # The new input continues the existing transcript; terminal
                 # actions remain history, not commands to execute again.
-                if not safe or event is None:
-                    remove = True
-                else:
-                    # Resolve known-undelivered Work preparations before the
-                    # next model can inspect their status. Delivery still
-                    # requires a successful originating turn.
-                    self._native_work.cancel_unsettled_source(turn)
-                    remove = self._context_pulse.request_provider_continuation(
-                        event, turn_id, round_slice=turn.error_code == "autonomous_round_slice_complete",
-                    ) is not None
+                self._native_work.cancel_unsettled_source(turn)
+                remove = self._context_pulse.request_provider_continuation(
+                    event, turn_id, round_slice=turn.error_code == "autonomous_round_slice_complete",
+                ) is not None
             if remove:
                 with self._provider_continuation_lock:
                     self._provider_continuations.discard(turn_id)
