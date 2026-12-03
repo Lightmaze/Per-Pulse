@@ -2,7 +2,7 @@ import { Arrow, FileIcon } from './Icons';
 import { actionDetail, actionTitle, basename } from './format';
 import type { Action, Subject } from './types';
 
-export function Sidebar({ subject, actions, onOpen }: { subject: Subject; actions: Action[]; onOpen: (path: string) => void }) {
+export function Sidebar({ subject, actions, onOpen, onBrowse }: { subject: Subject; actions: Action[]; onOpen: (path: string) => void; onBrowse: () => void }) {
   const pending = actions.filter(a => a.status === 'prepared' || a.status === 'running');
   const artifacts = actions.filter(a => a.status === 'succeeded' && a.name === 'write_file' && typeof a.arguments.path === 'string').reverse();
   const uniqueArtifacts = artifacts.filter((a, i) => artifacts.findIndex(other => other.arguments.path === a.arguments.path) === i);
@@ -23,8 +23,9 @@ export function Sidebar({ subject, actions, onOpen }: { subject: Subject; action
         <ul>{uncertain.map(action => <li key={action.id}>{actionTitle(action)}: {actionDetail(action)}. Its outcome could not be confirmed.</li>)}</ul>
       </details>}
     </section>
-    <section className="side-section">
+    <section className="side-section materials-section">
       <h2>Made along the way</h2>
+      <button className="browse-files-button" onClick={onBrowse}>Browse files<Arrow /></button>
       {uniqueArtifacts.length ? <ul className="artifact-list">{uniqueArtifacts.map(action => <li key={action.id}>
         <button className="artifact-button" onClick={() => onOpen(action.arguments.path as string)} title={action.arguments.path as string}>
           <FileIcon /><span><span className="artifact-name">{basename(action.arguments.path as string)}</span><span className="secondary">Open material</span></span><Arrow />

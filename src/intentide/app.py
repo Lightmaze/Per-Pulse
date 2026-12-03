@@ -23,7 +23,8 @@ class Control(BaseModel):
 
 
 def create_app(runtime: Runtime, *, start_awake: bool = False,
-               allowed_hosts: list[str] | None = None) -> FastAPI:
+               allowed_hosts: list[str] | None = None,
+               static_dir: Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await runtime.start()
@@ -93,9 +94,23 @@ def create_app(runtime: Runtime, *, start_awake: bool = False,
         except (ValueError, OSError) as exc:
             raise HTTPException(404, "This material is not available in the workspace.") from exc
 
+    @app.get("/api/materials")
+    async def materials(path: str = ".", after: str | None = Query(None, max_length=4096),
+                        limit: int = Query(100, ge=1, le=200)):
+        try:
+            listing = await runtime.executor.execute("list_files", {"path": path})
+        except (ValueError, OSError) as exc:
+            raise HTTPException(404, "This directory is not available in the workspace.") from exc
+        entries = [entry for entry in listing["entries"] if after is None or entry["name"] > after]
+        page = entries[:limit]
+        return {"path": Path(path).as_posix(), "entries": page,
+                "next_after": page[-1]["name"] if len(entries) > limit else None}
+
     packaged = Path(__file__).parent / "static"
     development = Path(__file__).parents[2] / "web" / "intentide-dist"
-    static = packaged if (packaged / "intentide.html").is_file() else development
+    static = static_dir
+    if static is None:
+        static = packaged if (packaged / "intentide.html").is_file() else development
     if (static / "intentide.html").is_file():
         app.mount("/assets", StaticFiles(directory=static / "assets"), name="assets")
 

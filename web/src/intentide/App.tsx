@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Composer } from './Composer';
 import { Journal } from './Journal';
 import { MaterialDialog } from './MaterialDialog';
+import { MaterialsBrowser } from './MaterialsBrowser';
 import { Sidebar } from './Sidebar';
 import { timeLabel } from './format';
 import { useSubject } from './useSubject';
@@ -9,6 +10,7 @@ import { useSubject } from './useSubject';
 export default function App() {
   const { snapshot, busy, connectionError, actionError, control, message } = useSubject();
   const [material, setMaterial] = useState<string | null>(null);
+  const [browsingFiles, setBrowsingFiles] = useState(false);
   const subject = snapshot?.subject;
   const active = subject?.mode === 'awake' || subject?.mode === 'sleeping';
   const mode = subject?.mode || 'connecting';
@@ -30,8 +32,9 @@ export default function App() {
         <Journal events={snapshot.events} onOpen={setMaterial} />
         <Composer onSend={message} sending={busy === 'message'} />
       </div>
-      <Sidebar subject={subject} actions={snapshot.actions} onOpen={setMaterial} />
+      <Sidebar subject={subject} actions={snapshot.actions} onOpen={setMaterial} onBrowse={() => setBrowsingFiles(true)} />
     </main> : <main className="connection-state"><h1>{connectionError ? 'Waiting for the workspace' : 'Opening Intentide'}</h1><p>{connectionError ? 'The connection will retry automatically.' : 'Retrieving the current activity and its history…'}</p></main>}
+    {browsingFiles && <MaterialsBrowser onOpen={setMaterial} onClose={() => setBrowsingFiles(false)} />}
     {material && <MaterialDialog key={material} path={material} onClose={() => setMaterial(null)} />}
   </div>;
 }

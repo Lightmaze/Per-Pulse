@@ -27,3 +27,32 @@
   .sidebar{min-height:0}
 }
 @media(prefers-reduced-motion:no-preference){button{transition:background-color .15s,color .15s,border-color .15s}.material-dialog[open]{animation:arrive .16s ease-out}@keyframes arrive{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}}
+
+.materials-section>h2{margin-bottom:12px}
+.browse-files-button{display:inline-flex;align-items:center;gap:10px;padding:8px 0;color:var(--accent);font-size:16px;margin-bottom:18px}
+.browse-files-button:hover{text-decoration:underline;text-underline-offset:4px}
+.files-dialog{width:min(720px,calc(100vw - 40px))}
+.files-browser{display:flex;flex-direction:column;max-height:65dvh}
+.files-toolbar{display:flex;align-items:center;gap:18px;padding:14px 24px;border-bottom:1px solid var(--line);flex:none}
+.files-up{display:inline-flex;align-items:center;gap:7px;padding:7px 0;color:var(--accent);font-size:15px;white-space:nowrap}
+.files-up>svg{transform:rotate(180deg);width:17px}
+.files-location{min-width:0;flex:1;overflow-wrap:anywhere;font-size:15px;line-height:1.5}
+.files-refresh{padding:7px 0;color:var(--accent);font-size:14px}
+.files-refresh:hover:not(:disabled){text-decoration:underline;text-underline-offset:4px}
+.files-listing{padding:4px 24px 22px;min-height:120px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.files-list>li+li{border-top:1px solid var(--line)}
+.files-entry{display:flex;align-items:center;gap:15px;width:100%;padding:15px 4px;text-align:left;border-radius:6px}
+.files-entry>svg:first-child{color:var(--accent)}
+.files-entry>svg:last-child{margin-left:auto;width:17px;color:var(--muted)}
+.files-entry>span{min-width:0;flex:1}
+.files-entry:hover:not(:disabled){background:#f3f8f6}
+.files-entry:disabled{opacity:1;color:var(--muted)}
+.files-entry:disabled>svg{color:var(--muted)}
+.files-name{display:block;font-size:17px;line-height:1.4;overflow-wrap:anywhere}
+.files-entry .secondary{margin-top:3px;font-size:14px}
+.files-status{padding:22px 4px}
+.files-error{padding:14px 4px}
+.files-error .outline-button,.files-pagination .outline-button{font-size:15px;padding:8px 15px}
+.files-pagination{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-top:18px}
+.files-pagination>.secondary{font-size:14px}
+@media(max-width:540px){.files-dialog{width:calc(100vw - 24px)}.files-toolbar{padding:12px 18px;gap:14px}.files-listing{padding:4px 18px 18px}.files-name{font-size:16px}.files-entry{gap:12px}}

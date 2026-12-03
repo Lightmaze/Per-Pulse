@@ -47,4 +47,15 @@ export interface Material {
   next_offset: number | null;
   truncated: boolean;
 }
+export interface MaterialEntry {
+  name: string;
+  path: string;
+  kind: 'file' | 'directory' | 'symlink' | 'other';
+  bytes?: number | null;
+}
+export interface MaterialsPage {
+  path: string;
+  entries: MaterialEntry[];
+  next_after: string | null;
+}
 export type Command = 'pause' | 'resume' | 'stop';

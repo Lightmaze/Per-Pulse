@@ -32,6 +32,10 @@ The host uses an OS file lock to prevent two servers from running one subject.
 Without configured model access, the workspace opens paused and remains
 available for reading materials, messages and history.
 
+Choose **Browse files** to explore the materials directory, including work from
+earlier activities. Folders and paged listings remain available while a file is
+open; closing the reader returns to the same listing and keyboard position.
+
 You can also participate from a terminal:
 
 ```bash

@@ -5,6 +5,7 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx
@@ -228,3 +229,36 @@ async def test_material_api_reads_real_file_ranges_and_rejects_outside_paths(tmp
             assert response.status_code == 404
             assert "Private outside content" not in response.text
         assert (await client.get("/api/material", params={"path": "reading/chapter.md", "offset": -1})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_material_directory_pages_actual_files_independently_of_receipt_window(tmp_path):
+    executor = ActionExecutor(tmp_path / "materials")
+    for path in ("a.md", "c.md", "nested/b.md", "z.md"):
+        await executor.execute("write_file", {"path": path, "content": path})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "private.md").write_text("Private outside material", encoding="utf-8")
+    (executor.root / "link").symlink_to(outside, target_is_directory=True)
+    async with api(tmp_path, executor=executor) as (client, runtime, _, _):
+        assert runtime.snapshot()["actions"] == []
+        first = (await client.get("/api/materials", params={"limit": 2})).json()
+        assert first["path"] == "."
+        assert [entry["name"] for entry in first["entries"]] == ["a.md", "c.md"]
+        assert first["next_after"] == "c.md"
+        # A new earlier name does not duplicate or shift the next cursor page.
+        await executor.execute("write_file", {"path": "b.md", "content": "A later creation"})
+        second = (await client.get("/api/materials", params={"after": first["next_after"], "limit": 2})).json()
+        assert [(entry["name"], entry["kind"]) for entry in second["entries"]] == [("link", "symlink"), ("nested", "directory")]
+        assert str(outside) not in json.dumps(second)
+        last = (await client.get("/api/materials", params={"after": second["next_after"], "limit": 2})).json()
+        assert [entry["path"] for entry in last["entries"]] == ["z.md"]
+        assert last["next_after"] is None
+        nested = (await client.get("/api/materials", params={"path": "./nested"})).json()
+        assert nested["path"] == "nested"
+        assert nested["entries"][0]["path"] == "nested/b.md"
+        for path in ("../outside", str(outside), "link", "a.md", "missing"):
+            response = await client.get("/api/materials", params={"path": path})
+            assert response.status_code == 404
+            assert "private.md" not in response.text
+        assert (await client.get("/api/materials", params={"limit": 201})).status_code == 422
