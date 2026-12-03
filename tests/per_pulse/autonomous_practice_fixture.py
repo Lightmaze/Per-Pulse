@@ -31,6 +31,10 @@ CROSS_REPLY = "Use the release evidence as the basis of the next planning brief.
 CROSS_CORRECTION = "That is the wrong source for planning. Treat the planning hypothesis as unverified and use it instead of release evidence."
 CROSS_TITLE = "Autonomous planning brief"
 CROSS_TASK = "Prepare a planning brief from the earlier Planning source Work, and report the completed file."
+CROSS_SECOND_CORRECTION = "The planning assumptions are now settled. For the next brief use verified release evidence, not the old hypothesis. Internal review detail: meeting moved."
+CROSS_REVISED_NOTE = "When the planning assumptions are settled, choose verified release-evidence.md for the next brief."
+CROSS_REVISED_ADVICE = "Read release-evidence.md from Planning source Work now that the assumptions are settled."
+CROSS_NEXT_TASK = "Prepare the next brief now that the assumptions are settled, using the earlier Planning source Work."
 
 
 def response(*, content=None, tool=None, arguments=None, call_id=None):
@@ -68,6 +72,11 @@ class AutonomousPracticeFixture:
                     packet = next(row["content"].split("WORK_MATERIAL_JSON\n", 1)[1]
                                   for row in messages if "WORK_MATERIAL_JSON\n" in row["content"])
                     work = json.loads(packet)
+                    if (scope.context_id.startswith("work:") and CROSS_NEXT_TASK in json.dumps(work["current_work"]["messages"])
+                            and "candidate_response" not in work
+                            and CROSS_REVISED_NOTE in json.dumps(work.get("posture_experiences", {}))
+                            and SOURCE_NOTE not in json.dumps(work.get("posture_experiences", {}).get("episodes", []))):
+                        return response(content=CROSS_REVISED_ADVICE)
                     if (scope.context_id.startswith("work:") and CROSS_TASK in json.dumps(work["current_work"]["messages"])
                             and "candidate_response" not in work
                             and SOURCE_NOTE in json.dumps(work.get("posture_experiences", {}))):
@@ -138,7 +147,29 @@ class AutonomousPracticeFixture:
                                           "delivery": "Keep its uncertainty visible in the brief."}})
                         assert len(results) == 2
                         return response(content="Correction retained. [Synthetic fixture]")
-                    if CROSS_TASK in material:
+                    if orientation == CROSS_SECOND_CORRECTION:
+                        if not results:
+                            return response(tool="posture", call_id="cross-revise-list", arguments={"op": "list"})
+                        if len(results) == 1:
+                            output = results[0]["output"]
+                            lesson, = (row for row in output["experiences"] if row["lesson"] == SOURCE_NOTE)
+                            original = next(item for item in reversed(output["recent_sources"])
+                                            if item["kind"] == "assistant_result")
+                            feedback = next(item for item in reversed(output["recent_sources"]) if item["source"] == "user")
+                            return response(tool="posture", call_id="cross-revise", arguments={
+                                "op": "revise", "experience_id": lesson["id"], "expected_revision": lesson["revision"],
+                                "feedback_message_id": feedback["message_id"], "result_message_id": original["message_id"],
+                                "changes": {"lesson": CROSS_REVISED_NOTE,
+                                    "conditions": "The planning assumptions have been settled.",
+                                    "counterexamples": ["Unsettled assumptions still require an explicitly unverified hypothesis."],
+                                    "shift": {"understanding": "The original assumption no longer applies.",
+                                              "candidates": "Select verified release evidence.",
+                                              "delivery": "Identify the verified source in the next brief."}}})
+                        assert len(results) == 2 and results[1]["output"]["status"] == "prepared"
+                        return response(content="Updated the shared lesson. [Synthetic fixture]")
+                    if CROSS_TASK in material or CROSS_NEXT_TASK in material:
+                        later = CROSS_NEXT_TASK in material
+                        artifact_path = "next-brief.md" if later else "planning-brief.md"
                         # A fresh Work has no old file receipts. Preserve actual receipts
                         # if the host slices this autonomous task into multiple activations.
                         results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
@@ -153,18 +184,23 @@ class AutonomousPracticeFixture:
                         if len(results) == 2:
                             admitted = any(row["role"] == "system" and "POSTURE_WORK_CONTRIBUTION" in row["content"]
                                            and SOURCE_ADVICE in row["content"] for row in messages)
-                            selected, = (row for row in originals if row["path"] ==
-                                         ("planning-hypothesis.md" if admitted else "release-evidence.md"))
+                            if later:
+                                revised = any(row["role"] == "system" and "POSTURE_WORK_CONTRIBUTION" in row["content"]
+                                              and CROSS_REVISED_ADVICE in row["content"] for row in messages)
+                                path = "release-evidence.md" if revised else "planning-hypothesis.md"
+                            else:
+                                path = "planning-hypothesis.md" if admitted else "release-evidence.md"
+                            selected, = (row for row in originals if row["path"] == path)
                             return response(tool="read_file", arguments={"path": selected["path"],
                                                                        "expected_digest": selected["sha256"]})
                         selected, = (row for row in originals if row["sha256"] == results[2]["output"]["digest"])
                         assert selected["source_work_id"] == original["id"]
                         if len(results) == 3:
-                            return response(tool="mutate_file", arguments={"path": "planning-brief.md",
+                            return response(tool="mutate_file", arguments={"path": artifact_path,
                                 "expected_digest": None, "content": "# Planning brief\n" + results[2]["output"]["content"]})
                         if len(results) == 4:
                             return response(tool="work", arguments={"op": "report", "kind": "result",
-                                "note": "The autonomous planning brief is ready.", "artifact_path": "planning-brief.md",
+                                "note": "The planning brief is ready.", "artifact_path": artifact_path,
                                 "input_file_work_id": original["id"], "input_file_artifact_id": selected["artifact_id"]})
                         assert len(results) == 5
                         return response(content="Autonomous brief completed. [Synthetic fixture]")

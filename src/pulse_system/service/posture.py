@@ -426,7 +426,15 @@ class PostureMemory:
         if local:
             item["encounter"] = deepcopy(record["encounter"])
             item["source"]["evidence"] = deepcopy(record["source"])
-            item["feedback"] = deepcopy(record["feedback"][-4:])
+            # The revised guidance travels, not the receiving Work's raw correction.
+            item["feedback"] = [
+                ({"verdict": entry["verdict"], "revision": entry["revision"]}
+                 if entry.get("source", {}).get("kind") in {
+                     "model_interpreted_user_revision", "model_interpreted_user_feedback",
+                 } and entry["source"].get("context_id") not in (None, context_id)
+                 else deepcopy(entry))
+                for entry in record["feedback"][-4:]
+            ]
             if "revision_source" in record:
                 item["revision_source"] = deepcopy(record["revision_source"])
         else:

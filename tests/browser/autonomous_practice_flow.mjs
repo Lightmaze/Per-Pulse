@@ -508,8 +508,8 @@ try {
   await crossPage.getByRole('button', { name: 'Close dialog', exact: true }).click();
   await crossPage.goto(base);
   const crossArticle = crossPage.locator('#message-' + crossReport.id);
-  const downloadCross = async (label, expected, digest) => {
-    const card = crossArticle.locator('[aria-label="' + label + '"]');
+  const downloadCross = async (label, expected, digest, article = crossArticle) => {
+    const card = article.locator('[aria-label="' + label + '"]');
     await card.getByRole('button', { name: 'Open verified file', exact: true }).click();
     const [download] = await Promise.all([crossPage.waitForEvent('download'),
       card.getByRole('button', { name: 'Download file', exact: true }).click()]);
@@ -538,6 +538,49 @@ try {
   assert.equal((await get('/__autonomous/status')).requests, 0);
   assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, crossUsage.usage.consumed);
   checks.push('ordinary user correction becomes native experience; after restart a new SELF Work chooses the pinned hypothesis and returns a distinct downloadable file');
+  // Refine that very lesson from the receiving autonomous Work, not its origin.
+  await crossArticle.locator('.source-line a.session-link').click();
+  await crossPage.getByRole('heading', { name: 'Autonomous planning brief', exact: true }).waitFor();
+  const secondCorrection = 'The planning assumptions are now settled. For the next brief use verified release evidence, not the old hypothesis. Internal review detail: meeting moved.';
+  await crossPage.getByRole('textbox', { name: 'Message Autonomous planning brief', exact: true }).fill(secondCorrection);
+  await crossPage.getByRole('button', { name: 'Send message', exact: true }).click();
+  await crossPage.getByText('Updated the shared lesson. [Synthetic fixture]', { exact: true }).waitFor();
+  const revisedJournal = await wait(() => get(sourcePath + '/posture'), value =>
+    value.experiences.length === 1 && value.experiences[0].revision === lesson.revision + 1,
+    'receiving Work correction commits the original lesson revision');
+  assert.equal(revisedJournal.experiences[0].id, lesson.id);
+  assert.equal(revisedJournal.experiences[0].lesson,
+    'When the planning assumptions are settled, choose verified release-evidence.md for the next brief.');
+  await stop(server);
+  server = start(crossDirectory, false, false, null, true);
+  await wait(() => fetch(base + '/api/health'), value => value.ok, 'revised lesson restart');
+  await crossPage.goto(base);
+  await crossPage.getByRole('button', { name: 'Create a page', exact: true }).click();
+  await crossPage.getByRole('textbox', { name: 'Page name', exact: true }).fill('Next planning brief');
+  await crossPage.getByRole('textbox', { name: 'Where should we begin?', exact: true })
+    .fill('Prepare the next brief now that the assumptions are settled, using the earlier Planning source Work.');
+  await crossPage.getByRole('button', { name: 'Create page', exact: true }).click();
+  await crossPage.getByRole('heading', { name: 'Next planning brief', exact: true }).waitFor();
+  const nextId = decodeURIComponent(new URL(crossPage.url()).pathname.split('/').pop());
+  assert.notEqual(nextId, crossReport.sourcePageId);
+  const nextHome = await wait(() => get('/api/pages/home'), value =>
+    value.messages.some(m => m.activation === 'work_report' && m.reportedArtifact?.path === 'next-brief.md'),
+    'new Work delivers a revised brief');
+  const nextReport = nextHome.messages.find(m => m.activation === 'work_report' &&
+    m.reportedArtifact?.path === 'next-brief.md');
+  assert.equal(nextReport.sourcePageId, nextId);
+  assert.equal(nextReport.inputArtifact.pageId, sourceId);
+  assert.equal(nextReport.inputArtifact.path, 'release-evidence.md');
+  const releaseBytes = await readFile(join(crossDirectory, 'workspace', 'release-evidence.md'));
+  assert.equal(nextReport.inputArtifact.sha256, createHash('sha256').update(releaseBytes).digest('hex'));
+  await crossPage.goto(base);
+  const nextArticle = crossPage.locator('#message-' + nextReport.id);
+  await downloadCross('File delivered from Work', '# Planning brief\n' + releaseBytes.toString('utf8'),
+    nextReport.reportedArtifact.sha256, nextArticle);
+  await downloadCross('File delivered from Work', '# Planning brief\n' + originalBytes.toString('utf8'),
+    crossReport.reportedArtifact.sha256);
+  assert.equal((await stat(finalPath, { bigint: true })).mtimeNs, finalTime);
+  checks.push('a correction in the receiving SELF Work revises the original shared lesson; a fresh Work after restart reads a different pinned source and delivers a separate file without changing history');
   await crossPage.close();
   await stop(server);
   assert.deepEqual(errors, []);
