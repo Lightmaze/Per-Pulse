@@ -155,14 +155,22 @@ def test_return_during_running_reentry_preserves_effect_and_revises_before_next_
         used = controller.snapshot()["budget"]["used"]
         assert used == 1 if hourly_limit == 1 else used in {1, 2}
         assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 1
+        def pending():
+            return pages.pulse_status()["pendingContinuationsByPage"]
+
         if hourly_limit == 2:
             continuation, = eventually(lambda: retained_events(runtime, center),
                                         lambda rows: len(rows) == 1)
             assert continuation.parent_event_id == root.id
             assert continuation.status.value == "queued"
             continuation_id = continuation.id
+            assert pending() == []
         else:
             assert retained_events(runtime, center) == []
+            eventually(pending, lambda rows: rows == [{"pageId": work, "count": 1}])
+            assert pending() == [{"pageId": work, "count": 1}]
+            assert retained_events(runtime, center) == []
+            assert decisions == ["background-first", "revision"]
             continuation_id = None
         assert retained.stat().st_mtime_ns == original_mtime
 
@@ -181,6 +189,7 @@ def test_return_during_running_reentry_preserves_effect_and_revises_before_next_
             assert continuation.id == continuation_id
         assert continuation.parent_event_id == root.id
         assert continuation.status.value == "queued"
+        assert pages.pulse_status()["pendingContinuationsByPage"] == []
         runtime.context_pulse.set_context_paused(center, False)
         eventually(lambda: runtime.causal_ledger.get_event(continuation.id),
                    lambda event: event.status.value == "settled", timeout=20)

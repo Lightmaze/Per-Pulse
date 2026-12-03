@@ -116,6 +116,17 @@ try {
   assert.equal(await readFile(source, 'utf8'), 'Original source receipt.\n');
   assert.equal(await readFile(join(directory, 'workspace', 'revision.txt'), 'utf8'), 'Prepare a planning brief.\n');
   const mtime = (await stat(source, {bigint: true})).mtimeNs;
+  // Inspect the normal Activity view, not only the native fixture trace.
+  const retainedCopy = 'Unfinished background activities kept for continuation: 1. They are waiting to enter the queue.';
+  await page.getByRole('button', {name: 'Activity', exact: true}).click();
+  await page.getByText(retainedCopy, {exact: true}).waitFor();
+  await page.getByRole('button', {name: 'Close dialog', exact: true}).click();
+  await page.goto(base);
+  await page.getByRole('button', {name: 'Activity', exact: true}).click();
+  const otherActivity = page.getByRole('region', {name: 'Unfinished activity on other pages'});
+  await otherActivity.getByText('· ' + retainedCopy, {exact: true}).waitFor();
+  await otherActivity.getByRole('button', {name: title, exact: true}).click();
+  await page.getByRole('heading', {name: title, exact: true}).waitFor();
   await stop();
   await start(true);
   await page.reload();
@@ -130,6 +141,10 @@ try {
   const continuation = restored.events.find(e => e.kind === 'provider_continuation');
   assert.equal(continuation.parent, rootEvent.id);
   assert.equal((await event(user)).status, 'settled');
+  await page.getByRole('button', {name: 'Activity', exact: true}).click();
+  await page.getByText('This page: 1 background queued · 0 running.', {exact: true}).waitFor();
+  assert.equal(await page.getByText(retainedCopy, {exact: true}).count(), 0);
+  await page.getByRole('button', {name: 'Close dialog', exact: true}).click();
   await change('/api/pulse/contexts/' + work, {paused: false});
   await wait(async () => (await event(continuation.id)).status === 'settled', 'original continuation settles');
   const delivered = await wait(async () => {
