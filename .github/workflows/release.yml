@@ -162,7 +162,12 @@ jobs:
           gh release download v0.1.0a43 --repo "$GITHUB_REPOSITORY" --pattern 'per_pulse-0.1.0a43-py3-none-any.whl' --dir "$previous"
           echo "16a0529f34ef80094e213e6f946d2163091981caa30371a443fde74f184fb42b  $previous/per_pulse-0.1.0a43-py3-none-any.whl" | sha256sum -c -
           python -m venv "$previous/venv"
-          "$previous/venv/bin/python" -m pip install --disable-pip-version-check "$previous/"*.whl
+          # The immutable a43 wheel predates the telemetry compatibility bound.
+          # Recreate a working legacy installation before testing World migration;
+          # the candidate wheel above still resolves its own dependencies.
+          "$previous/venv/bin/python" -m pip install --disable-pip-version-check \
+            'opentelemetry-api>=1.45.3,<1.46' "$previous/"*.whl
+          "$previous/venv/bin/python" -m pip check
           "$previous/venv/bin/python" tests/release/installed_upgrade.py seed "$previous"
           "$PER_PULSE_INSTALLED_PYTHON" tests/release/installed_upgrade.py resume "$previous"
       - uses: actions/setup-node@v4
