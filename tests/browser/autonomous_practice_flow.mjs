@@ -594,3 +594,6 @@ try {
 
 // Exercise the live same-Work intervention in its own isolated browser World.
 await import('./inflight_reentry_flow.mjs');
+
+// Exercise the model-controlled native activity plan in an isolated World.
+await import('./native_activity_flow.mjs');
