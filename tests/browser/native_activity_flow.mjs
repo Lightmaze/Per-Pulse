@@ -59,6 +59,7 @@ try {
     return decodeURIComponent(new URL(page.url()).pathname.split('/').pop());
   };
   const source = await createWork('Measurement source', 'BROWSER_BUILD_SOURCE');
+  const sourceUrl = page.url();
   await wait(() => get('/api/pages/' + source), v => v.page.status === 'idle' && v.artifacts.length === 1, 'source Work completed');
   const sourcePath = join(directory, 'workspace', 'activity-browser-source.md');
   assert.equal(await readFile(sourcePath, 'utf8'), 'Verified measurement: 42.\n');
@@ -70,6 +71,34 @@ try {
   assert.ok(original.sourceActionId);
   assert.deepEqual(before.roots, []);
   const wake = original.selected.wake_at;
+  const targetUrl = page.url();
+  assert.equal(original.pageId, target);
+  assert.equal(original.sourcePageId, target);
+  const openPlan = async () => {
+    await page.getByRole('button', { name: 'Activity', exact: true }).click();
+    const region = page.getByRole('region', { name: "This page's activity plan" });
+    await region.waitFor();
+    return region;
+  };
+  const checkRestPlan = async () => {
+    const region = await openPlan();
+    await region.getByText('Rest selected: ' + original.selected.id, { exact: true }).waitFor();
+    assert.equal(await region.locator('time').getAttribute('datetime'), wake);
+    await region.getByText('Activity choices (' + original.options.length + ')', { exact: true }).click();
+    await region.getByText('Weight ' + original.options[0].weight, { exact: false }).first().waitFor();
+    return region;
+  };
+  const planRegion = await checkRestPlan();
+  await planRegion.getByRole('button', { name: original.sourceMessageId ? 'Open original message' : 'Open source page', exact: true }).click();
+  await page.getByRole('heading', { name: 'Activity synthesis', exact: true }).waitFor();
+  if (original.sourceMessageId) await page.locator('#message-' + original.sourceMessageId).waitFor();
+  await page.goto(sourceUrl);
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh', exact: true }).waitFor();
+  assert.equal(await page.getByRole('region', { name: "This page's activity plan" }).count(), 0);
+  await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await page.goto(targetUrl);
+  assert.equal((await get('/__activity/status')).requests, before.requests);
   await stop(server);
   server = start();
   await wait(() => fetch(base + '/api/health'), value => value.ok, 'resting World restart');
@@ -83,6 +112,9 @@ try {
   assert.equal(restarted.world, before.world);
   assert.equal(restarted.subject, before.subject);
   assert.equal(restarted.requests, 0);
+  await checkRestPlan();
+  await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  assert.equal((await get('/__activity/status')).requests, 0);
   await composer.fill('Wake now to review the measurement.');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   const awoken = await wait(planView, p => p?.lastWake?.reason === 'human_input', 'foreground message wakes plan');
@@ -94,7 +126,9 @@ try {
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   const revised = await wait(planView, p => p?.version === original.version + 1 && p.options[0]?.id === 'synthesis', 'revised model plan');
   assert.notEqual(revised.sourceActionId, original.sourceActionId);
-  await page.getByRole('button', { name: 'Activity', exact: true }).click();
+  const revisedRegion = await openPlan();
+  await revisedRegion.getByText('Activity choices (' + revised.options.length + ')', { exact: true }).click();
+  await revisedRegion.getByText('synthesis · Work', { exact: false }).waitFor();
   await page.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('20');
   await page.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
   const home = await wait(() => get('/api/pages/home'), v => v.messages.some(m =>
@@ -139,7 +173,7 @@ try {
   assert.equal((await stat(resultPath, { bigint: true })).mtimeNs, resultTime);
   assert.equal((await stat(sourcePath, { bigint: true })).mtimeNs, sourceTime);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: 1, journey: 'model-selected rest, native foreground wake, revised activity, allowance, cross-Work file and Home download after restart',
+  console.log(JSON.stringify({ passed: 1, journey: 'visible local plan, original source and persisted wake, sibling isolation, native foreground wake, revised activity, allowance, cross-Work file and Home download after restart',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
 } finally {
   await browser?.close();

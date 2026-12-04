@@ -347,12 +347,30 @@ export type WeeklyRequestUsage = {
   };
 };
 
+/** Model-selected local activity, projected from the native Context Body. */
+export type PulseActivityPlan = {
+  center_id: string | null;
+  pageId: string | null;
+  version: number;
+  options: { id: string; kind: 'work' | 'rest'; weight: number; instruction?: string }[];
+  selected: { id: string; kind: 'rest'; wake_at: string } |
+    { id: string; kind: 'work'; remaining_steps: number } | null;
+  blocked: { status: string; eventId: string } | null;
+  lastWake: { reason: 'human_input' | 'biological_clock'; plannedAt: string; observedAt: string; activityId: string } | null;
+  sourceEventId: string;
+  sourceActionId: string;
+  sourceTurnId: string;
+  sourcePageId: string | null;
+  sourceMessageId: string | null;
+};
+
 export type PulseState = {
   enabled: boolean;
   adaptiveConnections?: boolean;
   paused: boolean;
   heldContexts: { center_id: string | null; pageId: string | null }[];
   retainedAttention: PulseRetainedAttention[];
+  activityPlans?: PulseActivityPlan[];
   running: boolean;
   providerConfigured: boolean;
   budget: { limit: number; used: number; remaining: number; windowSeconds: number; unit: string; nextAdmissionAfter?: string | null };
