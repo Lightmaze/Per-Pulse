@@ -108,10 +108,10 @@ def _kl(values, prior):
     return math.fsum(p * math.log(p / prior[k]) for k, p in values.items() if p > 0)
 
 
-def _distribution(candidates, query, evidence):
+def _distribution(candidates, query, evidence, *, max_candidates=8):
     """Bounded feedback-proxy tilt; this is not calibrated causal advantage."""
-    if not isinstance(candidates, dict) or not 2 <= len(candidates) <= 8:
-        raise ValueError("2..8 candidates required")
+    if not isinstance(candidates, dict) or not 2 <= len(candidates) <= max_candidates:
+        raise ValueError(f"2..{max_candidates} candidates required")
     prior_weights = dict(sorted(candidates.items()))
     if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
            for v in prior_weights.values()):

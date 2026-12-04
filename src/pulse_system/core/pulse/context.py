@@ -120,6 +120,7 @@ class ContextPulseController:
                  subject: Callable[[], str], fence: Callable,
                  config: ContextPulseConfig,
                  attention_outcome: Callable[[dict], dict] | None = None,
+                 activity_weights: Callable | None = None,
                  learning_policy: OnlineLearningPolicy | None = None,
                  learning_audit: OnlineLearningAudit | None = None):
         self.storage, self.ledger, self.world = storage, ledger, world
@@ -131,6 +132,7 @@ class ContextPulseController:
         self._spectrum: ContextSpectrum | None = None
         self._last_idle_stamp: tuple[int, int, ContextPulseConfig] | None = None
         self.attention_outcome = attention_outcome
+        self.activity_weights = activity_weights
         self.key = f"pulse-context-dynamics-v1:{world_id}"
         with storage._lock:
             checkpoint = storage.load_component_state(self.key)
@@ -341,7 +343,8 @@ class ContextPulseController:
     def request_intended_activity(self, *, activation_id: str, activity_id: str,
                                   policy_version: int, instruction: str,
                                   center_id: str | None = None,
-                                  policy_source: dict | None = None):
+                                  policy_source: dict | None = None,
+                                  outcome_preference: dict | None = None):
         """Admit one already selected activity as an ordinary native SELF input.
 
         The host supplies a stable activation identity, not a model-selected
@@ -361,6 +364,8 @@ class ContextPulseController:
                      "policy_version": policy_version}
         if policy_source is not None:
             selection["policy_source"] = deepcopy(policy_source)
+        if outcome_preference is not None:
+            selection["outcome_preference"] = deepcopy(outcome_preference)
 
         def guard(conn):
             if not self.config.enabled or self._state["paused"]:
@@ -733,8 +738,13 @@ class ContextPulseController:
             if self._open(center) or not self._ready(center, now):
                 continue
             if plan["selected"] is None:
-                plan["selected"] = activity_policy.sample(plan["options"], now,
-                                                           self._latest_user_seq(center))
+                options = plan["options"]
+                preference = self.activity_weights(center, options, now) if self.activity_weights else None
+                effective = ([{**o, "weight": preference["probabilities"][o["id"]]} for o in options]
+                             if preference is not None else options)
+                plan["selected"] = activity_policy.sample(effective, now, self._latest_user_seq(center))
+                if preference is not None:
+                    plan["selected"]["outcome_preference"] = preference
                 self._save(now)
             selected = plan["selected"]
             if selected["kind"] == "rest":
@@ -756,6 +766,7 @@ class ContextPulseController:
                 policy_version=plan["version"], instruction=option["instruction"],
                 center_id=plan["center_id"],
                 policy_source={k: plan[k] for k in ("sourceEventId", "sourceActionId", "sourceTurnId")},
+                outcome_preference=selected.get("outcome_preference"),
             )
         except TickError as error:
             if error.code not in {"background_budget_held", "background_paused", "context_held"}:

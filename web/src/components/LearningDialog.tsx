@@ -50,7 +50,7 @@ function Experience({ experience, pageId, results, focusedResultId, busy, hidden
   results: Message[];
   focusedResultId?: string;
   revise: (experience: PostureExperience, changes: LessonRevision, evidence?: string) => Promise<void>;
-  feedback: (experience: PostureExperience, verdict: LessonVerdict, evidence: string, resultMessageId?: string, resultOnly?: boolean) => Promise<void>;
+  feedback: (experience: PostureExperience, verdict: LessonVerdict, evidence: string, resultMessageId?: string, resultOnly?: boolean, activityOutcome?: boolean) => Promise<void>;
   navigate: Navigate;
   continueWebWork: (selected: { id: string; title: string; excerpt: string }) => void;
 }) {
@@ -62,6 +62,7 @@ function Experience({ experience, pageId, results, focusedResultId, busy, hidden
   const [feedbackRevision, setFeedbackRevision] = useState(experience.revision);
   const [resultMessageId, setResultMessageId] = useState(focusedResultId ?? '');
   const [resultOnly, setResultOnly] = useState(false);
+  const [activityOutcome, setActivityOutcome] = useState(false);
   const [refineOpen, setRefineOpen] = useState(false);
   const [refineRevision, setRefineRevision] = useState(experience.revision);
   const [lessonDraft, setLessonDraft] = useState(lesson?.lesson ?? '');
@@ -113,6 +114,7 @@ function Experience({ experience, pageId, results, focusedResultId, busy, hidden
         && ['TEST_DOUBLE', 'EXPLICIT_MOCK'].includes(experience.source?.provider_evidence_class ?? '')));
   const originalId = experience.sourceAnchor?.resultMessageId ?? experience.source?.source_message_id;
   const correctionId = experience.sourceAnchor?.feedbackMessageId ?? experience.source?.feedback_message_id;
+  const rateOriginal = Boolean(experience.activityOutcomeEligible && originalId && resultMessageId === originalId);
   // Inspect the original Work without losing the receiving Work's place or draft.
   // Same-page source links need no new return origin.
   const sourceOrigin = experience.sourcePageId && experience.sourcePageId !== pageId ? { pageId } : undefined;
@@ -123,8 +125,8 @@ function Experience({ experience, pageId, results, focusedResultId, busy, hidden
   };
   const submit = async (verdict: LessonVerdict) => {
     if (feedbackStale) return;
-    await feedback({ ...experience, revision: feedbackRevision }, verdict, evidence.trim(), resultMessageId || undefined, resultOnly);
-    setEvidence(''); setResultMessageId(focusedResultId ?? ''); setResultOnly(false); setFeedbackOpen(false);
+    await feedback({ ...experience, revision: feedbackRevision }, verdict, evidence.trim(), resultMessageId || undefined, resultOnly, rateOriginal && activityOutcome);
+    setEvidence(''); setResultMessageId(focusedResultId ?? ''); setResultOnly(false); setActivityOutcome(false); setFeedbackOpen(false);
   };
   return <article hidden={hidden} className={`lesson ${experience.active ? '' : 'lesson-paused'}`}>
     <div className="lesson-heading"><h3>{experience.title}</h3><span>{t(experience.active ? 'learning.active' : 'learning.paused')} · v{experience.revision}</span></div>
@@ -184,6 +186,7 @@ function Experience({ experience, pageId, results, focusedResultId, busy, hidden
           {['TEST_DOUBLE', 'EXPLICIT_MOCK'].includes(entry.source?.result_evidence_class ?? '') ? <> · {t('learning.resultFixture')}</> : null}
           {entry.source?.result_execution_regime === 'replay' ? <> · {t('replay.result')}</> : null}
           {entry.source?.report_scope === 'result_only' ? <> · {t('learning.resultOnlyRecorded')}</> : null}
+          {entry.source?.activity_outcome ? <> · {t('learning.activityOutcomeRecorded')}</> : null}
           {entry.source?.result_offered_revisions?.length ? <> · {t('learning.resultOfferedVersions', { versions: entry.source.result_offered_revisions.map(version => `v${version}`).join(', ') })}</> : null}
         </> : reportedPage ? <> · <button type="button" className="text-button" onClick={() => navigate(reportedPage, { pageId })}>{t('learning.reportedWork')}</button></> : null}
       </p>{entry.evidenceSource ? <ExperienceSourceLink source={entry.evidenceSource} pageId={pageId} navigate={navigate} /> : null}</div>;
@@ -257,12 +260,14 @@ function Experience({ experience, pageId, results, focusedResultId, busy, hidden
       <label className="field-label" htmlFor={`feedback-${experience.id}`}>{t('learning.changed')}</label>
       <textarea id={`feedback-${experience.id}`} rows={3} value={evidence} maxLength={1500} disabled={busy} onChange={event => setEvidence(event.target.value)} placeholder={t('learning.feedbackPlaceholder')} />
       <label className="field-label" htmlFor={`feedback-result-${experience.id}`}>{t('learning.selectResult')}</label>
-      <select id={`feedback-result-${experience.id}`} value={resultMessageId} disabled={busy || Boolean(focusedResultId)} aria-describedby={`feedback-result-help-${experience.id}`} onChange={event => { setResultMessageId(event.target.value); if (!event.target.value) setResultOnly(false); }}>
+      <select id={`feedback-result-${experience.id}`} value={resultMessageId} disabled={busy || Boolean(focusedResultId)} aria-describedby={`feedback-result-help-${experience.id}`} onChange={event => { setResultMessageId(event.target.value); setActivityOutcome(false); if (!event.target.value) setResultOnly(false); }}>
         {!focusedResultId ? <option value="">{t('learning.noResult')}</option> : null}
+        {experience.activityOutcomeEligible && originalId && !results.some(message => message.id === originalId) && !focusedResultId ? <option value={originalId}>{t('learning.originalActivityResult')}</option> : null}
         {results.map((message, index) => <option key={message.id} value={message.id}>{index + 1}. {message.content.replace(/\s+/g, ' ').slice(0, 120)}</option>)}
       </select>
       <p className="lesson-note" id={`feedback-result-help-${experience.id}`}>{t(focusedResultId ? 'learning.focusedResultHelp' : 'learning.resultHelp')}</p>
-      {resultMessageId ? <label className="field-label"><input type="checkbox" checked={resultOnly} disabled={busy} onChange={event => setResultOnly(event.target.checked)} /> {t('learning.resultOnly')}</label> : null}
+      {resultMessageId ? <label className="field-label"><input type="checkbox" checked={resultOnly} disabled={busy} onChange={event => { setResultOnly(event.target.checked); if (!event.target.checked) setActivityOutcome(false); }} /> {t('learning.resultOnly')}</label> : null}
+      {rateOriginal ? <label className="field-label"><input type="checkbox" checked={activityOutcome} disabled={busy} onChange={event => { setActivityOutcome(event.target.checked); if (event.target.checked) setResultOnly(true); }} /> {t('learning.activityOutcome')}</label> : null}
       <div className="lesson-actions">
         <button className="secondary-button" disabled={busy || feedbackStale || !evidence.trim()} onClick={() => void submit('useful').catch(() => {})}>{t('learning.helped')}</button>
         <button className="secondary-button" disabled={busy || feedbackStale || !evidence.trim()} onClick={() => void submit('not_useful').catch(() => {})}>{t('learning.noBenefit')}</button>
@@ -345,6 +350,6 @@ export function LearningDialog({ pageId, pageTitle, messages, focusedResultId, c
         discard unsent reports and refinements when the search changes. */}
     {(!focusedResultId || focusedResult) ? (view?.experiences ?? []).filter(experience => !focusedResultId || experience.canReport).map(experience => <Experience key={experience.id} experience={experience} pageId={pageId} results={results} focusedResultId={focusedResultId} busy={busy || refreshing || focusedReadFailed} hidden={!visibleIds.has(experience.id)} navigate={navigate} continueWebWork={continueWebWork}
       revise={(item, changes, evidence) => update(() => api.reviseExperience(pageId, item, changes, evidence))}
-      feedback={(item, verdict, evidence, resultMessageId, resultOnly) => update(() => api.experienceFeedback(pageId, item, verdict, evidence, resultMessageId, resultOnly))} />) : null}
+      feedback={(item, verdict, evidence, resultMessageId, resultOnly, activityOutcome) => update(() => api.experienceFeedback(pageId, item, verdict, evidence, resultMessageId, resultOnly, activityOutcome))} />) : null}
   </Dialog>;
 }
