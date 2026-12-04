@@ -1,13 +1,22 @@
 import { Arrow, FileIcon } from './Icons';
+import { Direction } from './Direction';
 import { actionDetail, actionTitle, basename } from './format';
-import type { Action, Subject } from './types';
+import type { Action, HumanDirection, Subject } from './types';
 
-export function Sidebar({ subject, actions, onOpen, onBrowse }: { subject: Subject; actions: Action[]; onOpen: (path: string) => void; onBrowse: () => void }) {
+export function Sidebar({ subject, actions, onOpen, onBrowse, onSaveDirection, onRefresh }: {
+  subject: Subject;
+  actions: Action[];
+  onOpen: (path: string) => void;
+  onBrowse: () => void;
+  onSaveDirection: (text: string, expectedVersion: number) => Promise<HumanDirection>;
+  onRefresh: () => Promise<void>;
+}) {
   const pending = actions.filter(a => a.status === 'prepared' || a.status === 'running');
   const artifacts = actions.filter(a => a.status === 'succeeded' && a.name === 'write_file' && typeof a.arguments.path === 'string').reverse();
   const uniqueArtifacts = artifacts.filter((a, i) => artifacts.findIndex(other => other.arguments.path === a.arguments.path) === i);
   const uncertain = actions.filter(a => a.status === 'outcome_unknown');
   return <aside className="sidebar" aria-label="Intentions and ongoing work">
+    <Direction direction={subject.human_direction} onSave={onSaveDirection} onRefresh={onRefresh} />
     <section className="side-section">
       <h2>Intentions</h2>
       {subject.intentions.length ? <ul className="intentions">{subject.intentions.map((intention, index) => <li key={index}>{intention}</li>)}</ul>

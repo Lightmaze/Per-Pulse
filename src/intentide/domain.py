@@ -14,6 +14,7 @@ ACTION_STATUSES = frozenset({
     "prepared", "running", "succeeded", "failed", "cancelled", "outcome_unknown",
 })
 TERMINAL_ACTION_STATUSES = ACTION_STATUSES - {"prepared", "running"}
+MAX_HUMAN_DIRECTION_CHARS = 16_000
 
 
 class ActionOutcomeUnknown(RuntimeError):
@@ -111,6 +112,7 @@ def initial_state() -> dict[str, Any]:
             }],
         },
         "activity": None,
+        "human_direction": {"text": "", "version": 0},
         "intentions": [],
         "wake_at": None,
         "sleep_reason": None,

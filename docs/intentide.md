@@ -36,6 +36,13 @@ Choose **Browse files** to explore the materials directory, including work from
 earlier activities. Folders and paged listings remain available while a file is
 open; closing the reader returns to the same listing and keyboard position.
 
+Use **Direction** to keep a goal or standing preference across activities. You
+can edit or clear it at any time. It stays visible to the model even when the
+original conversation leaves its recent history; the agent's own **Intentions**
+remain separate and revisable. Saving a direction preserves the current mode
+and sleep plan. Messages continue to guide the current work without
+automatically becoming standing instructions.
+
 You can also participate from a terminal:
 
 ```bash
@@ -95,8 +102,15 @@ current activity intact. Every selection records the policy version, candidate
 weights and sampled activity. `finish_activity` requests another selection;
 `sleep` explicitly suspends cognition until the persisted wake time.
 
-`set_intentions` preserves revisable direction. New observations and a contiguous
-working history share a 48,000-character budget, with new observations delivered
+The human direction is saved with its own version and a `human.direction` event.
+Updating or clearing it invalidates an in-flight model decision; already
+submitted actions retain their normal completion semantics. Concurrent editors
+must resolve a version conflict before replacing another edit. The direction is
+included in every model input and can only be changed through the human control
+surface. `set_intentions` changes the agent's own plans.
+
+New observations and a contiguous working history share a 48,000-character
+budget, with new observations delivered
 first. Complete small events retain their original fields; larger events carry
 an explicitly marked JSON excerpt and an exact `recall_event` continuation cursor.
 `recall_event` retrieves any retained event in character ranges. Files provide

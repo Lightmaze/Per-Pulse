@@ -9,7 +9,7 @@ import { timeLabel } from './format';
 import { useSubject } from './useSubject';
 
 export default function App() {
-  const { snapshot, busy, connectionError, actionError, control, message } = useSubject();
+  const { snapshot, busy, connectionError, actionError, control, message, refresh, saveDirection } = useSubject();
   const [material, setMaterial] = useState<string | null>(null);
   const [executionId, setExecutionId] = useState<string | null>(null);
   const [browsingFiles, setBrowsingFiles] = useState(false);
@@ -34,7 +34,7 @@ export default function App() {
         <Journal events={snapshot.events} onOpen={setMaterial} onOpenExecution={setExecutionId} />
         <Composer onSend={message} sending={busy === 'message'} />
       </div>
-      <Sidebar subject={subject} actions={snapshot.actions} onOpen={setMaterial} onBrowse={() => setBrowsingFiles(true)} />
+      <Sidebar subject={subject} actions={snapshot.actions} onOpen={setMaterial} onBrowse={() => setBrowsingFiles(true)} onSaveDirection={saveDirection} onRefresh={refresh} />
     </main> : <main className="connection-state"><h1>{connectionError ? 'Waiting for the workspace' : 'Opening Intentide'}</h1><p>{connectionError ? 'The connection will retry automatically.' : 'Retrieving the current activity and its history…'}</p></main>}
     {browsingFiles && <MaterialsBrowser onOpen={setMaterial} onClose={() => setBrowsingFiles(false)} />}
     {executionId && <ExecutionDialog key={executionId} actionId={executionId} onOpenFile={setMaterial} onClose={() => setExecutionId(null)} />}

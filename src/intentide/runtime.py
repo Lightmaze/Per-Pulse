@@ -176,6 +176,13 @@ class Runtime:
         self._signal.set()
         return self.store.load()
 
+    async def direction(self, text: str, expected_version: int) -> dict:
+        state = self.store.set_human_direction(text, expected_version)
+        if self._model:
+            self._model.cancel()
+        self._signal.set()
+        return state
+
     def snapshot(self) -> dict:
         state = self.store.load()
         return {"subject": state, "events": self.store.recent_event_views(limit=100),

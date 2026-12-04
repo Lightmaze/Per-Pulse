@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any, Iterator
 
-from .domain import ACTION_STATUSES, MODES, TERMINAL_ACTION_STATUSES, initial_state
+from .domain import ACTION_STATUSES, MAX_HUMAN_DIRECTION_CHARS, MODES, TERMINAL_ACTION_STATUSES, initial_state
 
 
 class ConflictError(RuntimeError):
@@ -179,11 +179,34 @@ class Store:
                 raise
 
     def _load(self) -> dict[str, Any]:
-        return json.loads(self._conn.execute("SELECT data FROM subject WHERE singleton = 1").fetchone()[0])
+        state = json.loads(self._conn.execute("SELECT data FROM subject WHERE singleton = 1").fetchone()[0])
+        # Older subjects have no human direction. Reading them does not create
+        # a new instruction or rewrite their existing history.
+        state.setdefault("human_direction", {"text": "", "version": 0})
+        return state
 
     def load(self) -> dict[str, Any]:
         with self._lock:
             return self._load()
+
+    def set_human_direction(self, text: str, expected_version: int) -> dict[str, Any]:
+        """Replace human-owned direction and invalidate older model decisions."""
+        if not isinstance(text, str) or len(text) > MAX_HUMAN_DIRECTION_CHARS:
+            raise ValueError(f"Human direction must be text of at most {MAX_HUMAN_DIRECTION_CHARS} characters")
+        if type(expected_version) is not int or expected_version < 0:
+            raise ValueError("Expected direction version must be a nonnegative integer")
+        with self._transaction():
+            state = self._load()
+            version = state["human_direction"]["version"]
+            if expected_version != version:
+                raise ConflictError(f"Expected direction version {expected_version}; current version is {version}")
+            direction = {"text": text, "version": version + 1}
+            state["human_direction"] = direction
+            state["generation"] += 1
+            state["revision"] += 1
+            self._save(state)
+            self._event("human.direction", direction, time.time())
+            return state
 
     def _save(self, state: dict[str, Any]) -> None:
         self._conn.execute("UPDATE subject SET data = ? WHERE singleton = 1", (_encode(state),))
@@ -285,6 +308,9 @@ class Store:
             current = self._load()
             if candidate["revision"] != current["revision"]:
                 raise ConflictError(f"expected revision {candidate['revision']}, current {current['revision']}")
+            candidate.setdefault("human_direction", current["human_direction"])
+            if candidate["human_direction"] != current["human_direction"]:
+                raise ValueError("Use the human direction operation to change persistent direction")
             candidate["revision"] = current["revision"] + 1
             self._save(candidate)
             for kind, data in events or []:

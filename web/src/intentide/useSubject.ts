@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { describeError, request } from './api';
-import type { Command, Snapshot } from './types';
+import type { Command, HumanDirection, Snapshot, Subject } from './types';
 
 export function useSubject() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -45,8 +45,17 @@ export function useSubject() {
     } finally { setBusy(null); }
   }, [refresh]);
 
+  const saveDirection = useCallback(async (text: string, expectedVersion: number): Promise<HumanDirection> => {
+    const subject = await request<Subject>('/api/direction', {
+      method: 'POST', body: JSON.stringify({ text, expected_version: expectedVersion }),
+    });
+    if (mounted.current) setSnapshot(previous => previous && subject.revision >= previous.subject.revision
+      ? { ...previous, subject } : previous);
+    return subject.human_direction || { text: '', version: 0 };
+  }, []);
+
   return {
-    snapshot, connectionError, actionError, busy,
+    snapshot, connectionError, actionError, busy, refresh, saveDirection,
     control: (command: Command) => mutate(command, '/api/control', { command }),
     message: (text: string) => mutate('message', '/api/message', { text }),
   };

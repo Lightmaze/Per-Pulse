@@ -66,3 +66,29 @@
 .execution-output h3{font-size:16px;line-height:1.4;font-weight:600;margin:0 0 10px}
 .execution-output pre{padding:14px;background:#f6f8f7;border:1px solid var(--line);border-radius:7px}
 .execution-dialog>header>div{min-width:0;flex:1}
+
+.direction-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:12px}
+.direction-heading>h2{font-size:28px;line-height:1.25;letter-spacing:-.8px;font-weight:670}
+.direction-hint{font-size:14px;line-height:1.5;color:var(--muted);margin-bottom:18px}
+.direction-text-button{font-size:14px;line-height:1.4;color:var(--accent);padding:4px 0;text-underline-offset:4px}
+.direction-text-button:hover:not(:disabled){text-decoration:underline}
+.direction-copy{font-size:17px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;scrollbar-width:thin;padding-right:4px}
+.direction-clear{margin-top:13px;color:var(--muted)}
+.direction-editor textarea{width:100%;min-height:150px;max-height:420px;resize:vertical;border:1px solid #aebdb7;border-radius:8px;background:#fff;padding:10px 12px;font-size:16px;line-height:1.5;color:inherit}
+.direction-editor textarea:disabled{opacity:.7}
+.direction-count{font-size:12px;line-height:1.4;color:var(--muted);text-align:right;margin-top:6px}
+.direction-count.over-limit{color:#9a4339}
+.direction-editor-actions{display:flex;align-items:center;gap:20px;margin-top:16px}
+.direction-editor-actions .outline-button{font-size:15px;padding:8px 18px}
+.direction-conflict{border-left:2px solid #b58549;padding-left:12px;margin-top:16px;font-size:14px;line-height:1.5}
+.direction-conflict .direction-current-label{font-weight:600;margin:13px 0 5px}
+.direction-conflict blockquote{margin:0;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);font-size:14px;line-height:1.5}
+.direction-conflict-actions{display:flex;gap:18px;flex-wrap:wrap;margin-top:9px}
+.direction-conflict .secondary{font-size:14px;margin-top:9px}
+.direction-status{font-size:14px;color:var(--muted);line-height:1.5}
+.direction-status:empty{display:none}
+.direction-status:not(:empty){margin-top:12px}
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+@media(max-width:1200px){.direction-heading>h2{font-size:24px}.direction-copy{font-size:16px}}
+@media(max-width:850px){.direction-section{grid-column:1/-1}.direction-copy{max-height:200px}.direction-editor textarea{max-height:300px}}
+@media(max-width:540px){.direction-heading>h2{font-size:23px}.direction-hint{font-size:13px}}

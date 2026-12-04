@@ -4,6 +4,7 @@ import { request, describeError } from './api';
 import { Arrow, ExecutionIcon, FileIcon } from './Icons';
 import { basename, dateLabel, pythonOutcome, timeLabel } from './format';
 import type { Action, LifeEvent } from './types';
+import { directionEventText } from './directionState';
 
 interface Entry { who: string; text: string; kind: 'voice' | 'moment'; path?: string; executionId?: string; plain?: boolean }
 const HISTORY_PAGE_SIZE = 100;
@@ -16,6 +17,7 @@ function mergeEvents(...groups: LifeEvent[][]): LifeEvent[] {
 function entryFor(event: LifeEvent): Entry | null {
   const data = event.data;
   if (event.kind === 'human.message') return { who: 'You', text: String(data.text || ''), kind: 'voice' };
+  if (event.kind === 'human.direction') return { who: 'You', text: directionEventText(data.text), kind: 'moment', plain: true };
   if (event.kind === 'cycle.completed' && data.text) return { who: 'Intentide', text: String(data.text), kind: 'voice' };
   if (event.kind === 'activity.selected') return { who: 'Activity', text: `Started ${(data.activity as { title?: string } | undefined)?.title || 'a new activity'}.`, kind: 'moment' };
   if (event.kind === 'subject.sleeping') return { who: 'Sleep', text: typeof data.reason === 'string' ? data.reason : 'Settled into sleep.', kind: 'moment' };

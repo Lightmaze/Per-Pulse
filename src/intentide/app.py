@@ -11,7 +11,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .domain import MAX_HUMAN_DIRECTION_CHARS
 from .runtime import Runtime
+from .store import ConflictError
 
 
 class Message(BaseModel):
@@ -20,6 +22,11 @@ class Message(BaseModel):
 
 class Control(BaseModel):
     command: str
+
+
+class Direction(BaseModel):
+    text: str = Field(max_length=MAX_HUMAN_DIRECTION_CHARS, strict=True)
+    expected_version: int = Field(ge=0, strict=True)
 
 
 def create_app(runtime: Runtime, *, start_awake: bool = False,
@@ -86,6 +93,15 @@ def create_app(runtime: Runtime, *, start_awake: bool = False,
     async def control(body: Control):
         try:
             return await runtime.control(body.command)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/direction")
+    async def direction(body: Direction):
+        try:
+            return await runtime.direction(body.text, body.expected_version)
+        except ConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 

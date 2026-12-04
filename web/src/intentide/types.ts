@@ -1,4 +1,8 @@
 export type SubjectMode = 'awake' | 'sleeping' | 'paused' | 'stopped';
+export interface HumanDirection {
+  text: string;
+  version: number;
+}
 export interface Activity {
   id: string;
   title: string;
@@ -12,6 +16,7 @@ export interface Subject {
   mode: SubjectMode;
   activity: Activity | null;
   intentions: string[];
+  human_direction?: HumanDirection;
   wake_at: number | null;
   sleep_reason: string | null;
   cycles: number;
