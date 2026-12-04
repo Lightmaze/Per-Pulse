@@ -20,9 +20,9 @@ const port = socket.address().port;
 await new Promise(done => socket.close(done));
 const base = 'http://127.0.0.1:' + port;
 let serverLog = '';
-const start = () => {
+const start = (dataDir = directory, learning = false) => {
   const child = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [
-    join(root, 'tests/browser/native_activity_server.py'), '--data-dir', directory, '--port', String(port),
+    join(root, 'tests/browser/native_activity_server.py'), '--data-dir', dataDir, '--port', String(port), ...(learning ? ['--learning'] : []),
   ], { cwd: root, env: { ...process.env, PYTHONPATH: join(root, 'src') }, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stderr.on('data', data => { serverLog += data; });
   return child;
@@ -172,7 +172,142 @@ try {
   assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, usage.consumed);
   assert.equal((await stat(resultPath, { bigint: true })).mtimeNs, resultTime);
   assert.equal((await stat(sourcePath, { bigint: true })).mtimeNs, sourceTime);
+  // Exercise the explicit rating control and its actual downstream effect
+  // in a fresh, isolated World; use no browser interception or fake UI state.
+  await stop(server);
+  const learningDir = join(directory, 'learning');
+  server = start(learningDir, true);
+  await wait(() => fetch(base + '/api/health'), value => value.ok, 'activity learning World');
+  const learnedPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  learnedPage.on('pageerror', error => errors.push(error.message));
+  await learnedPage.goto(base);
+  const openActivity = () => learnedPage.getByRole('button', { name: 'Activity', exact: true }).click();
+  const closeDialog = () => learnedPage.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  const resumePractice = async () => {
+    await openActivity();
+    await learnedPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('20');
+    await learnedPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
+    await learnedPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).waitFor();
+    await closeDialog();
+  };
+  const pausePractice = async () => {
+    await openActivity();
+    await learnedPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).click();
+    await learnedPage.getByText('Autonomous model requests are disabled.', { exact: true }).waitFor();
+    await closeDialog();
+  };
+  const newWork = async (title, instruction) => {
+    await learnedPage.getByRole('button', { name: 'Create a page', exact: true }).click();
+    await learnedPage.getByRole('textbox', { name: 'Page name', exact: true }).fill(title);
+    await learnedPage.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill(instruction);
+    await learnedPage.getByRole('button', { name: 'Create page', exact: true }).click();
+    await learnedPage.getByRole('heading', { name: title, exact: true }).waitFor();
+    return decodeURIComponent(new URL(learnedPage.url()).pathname.split('/').pop());
+  };
+  const activationFor = async id => (await get('/api/pulse')).recentActivations.find(a =>
+    a.pageId === id && a.status === 'settled' && a.resultMessageId);
+  const clearPlan = async (id, title) => {
+    await learnedPage.getByRole('textbox', { name: 'Message ' + title, exact: true }).fill('BROWSER_RATE_CLEAR');
+    await learnedPage.getByRole('button', { name: 'Send message', exact: true }).click();
+    await wait(async () => (await get('/api/pulse')).activityPlans.find(p => p.pageId === id),
+      p => p && p.options.length === 0, 'clear local activity plan');
+    await wait(() => get('/api/pages/' + id), p => p.page.status === 'idle', 'clear plan settles');
+  };
+  const reopenLearning = async url => {
+    await stop(server);
+    server = start(learningDir, true);
+    await wait(() => fetch(base + '/api/health'), value => value.ok, 'same learning World restart');
+    await learnedPage.goto(url);
+  };
+  await resumePractice();
+  const ratedSource = await newWork('Rated review source', 'BROWSER_RATE_SOURCE');
+  const ratedSourceUrl = learnedPage.url();
+  const sourceActivity = await wait(() => activationFor(ratedSource), Boolean, 'source activity settled');
+  await pausePractice();
+  await openActivity();
+  await learnedPage.getByRole('button', { name: 'Rated review source · Open result', exact: true }).click();
+  await learnedPage.locator('#message-' + sourceActivity.resultMessageId).getByRole('button', { name: 'Save example', exact: true }).click();
+  const editor = learnedPage.getByRole('dialog', { name: 'Save example', exact: true });
+  await editor.getByRole('textbox', { name: 'Example name', exact: true }).fill('Rated source result');
+  await editor.getByRole('button', { name: 'Save example', exact: true }).click();
+  const lesson = learnedPage.locator('.lesson').filter({ has: learnedPage.getByRole('heading', { name: 'Rated source result', exact: true }) });
+  await lesson.waitFor();
+  const beforeRating = await get('/__activity/status');
+  await lesson.getByRole('button', { name: 'Give feedback', exact: true }).click();
+  await lesson.getByRole('textbox', { name: 'What changed in the result?', exact: true }).fill('The original review produced the needed source.');
+  await lesson.getByLabel('Link a result from this page (optional)', { exact: true }).selectOption(sourceActivity.resultMessageId);
+  await lesson.getByRole('checkbox', { name: 'Use this rating of the original activity result in future activity choices', exact: true }).check();
+  assert.ok(await lesson.getByRole('checkbox', { name: 'Record this result only (keep current guidance unchanged)', exact: true }).isChecked());
+  await lesson.getByRole('button', { name: 'It helped', exact: true }).click();
+  await lesson.getByText('Later feedback (1)', { exact: true }).click();
+  await lesson.getByText('Activity outcome rating', { exact: false }).waitFor();
+  const rated = (await get('/api/pages/' + ratedSource + '/posture')).experiences.find(e => e.title === 'Rated source result');
+  assert.equal(rated.feedback.at(-1).source.activity_outcome, true);
+  assert.equal(rated.feedback.at(-1).source.result_message_id, sourceActivity.resultMessageId);
+  assert.equal((await get('/__activity/status')).requests, beforeRating.requests);
+  await closeDialog();
+  await clearPlan(ratedSource, 'Rated review source');
+  await reopenLearning(ratedSourceUrl);
+  assert.equal((await get('/__activity/status')).world, beforeRating.world);
+  await resumePractice();
+  const reviewed = await newWork('Learned review', 'BROWSER_RATE_TARGET');
+  const reviewedUrl = learnedPage.url();
+  const learnedActivity = await wait(() => activationFor(reviewed), Boolean, 'rated later activity settled');
+  assert.equal(learnedActivity.ratedActivitySelection.activityId, 'review');
+  assert.equal(learnedActivity.ratedActivitySelection.prior.review, .5);
+  assert.ok(learnedActivity.ratedActivitySelection.probabilities.review > .623);
+  assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
+  assert.equal(learnedActivity.ratedActivitySelection.evidenceCount, 1);
+  await pausePractice();
+  await clearPlan(reviewed, 'Learned review');
+  const historical = async () => {
+    await openActivity();
+    await learnedPage.getByText('Selected review using 1 rated outcomes', { exact: true }).click();
+    const probability = learnedActivity.ratedActivitySelection.probabilities.review;
+    await learnedPage.getByText('review: 50.0% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
+    await closeDialog();
+  };
+  await historical();
+  const downloadResult = async (id, path, expected) => {
+    const result = await wait(() => get('/api/pages/home'), v => v.messages.some(m =>
+      m.sourcePageId === id && m.reportedArtifact?.path === path), 'Home result ' + path);
+    const message = result.messages.find(m => m.sourcePageId === id && m.reportedArtifact?.path === path);
+    await learnedPage.goto(base);
+    const file = learnedPage.locator('#message-' + message.id).locator('[aria-label="File delivered from Work"]');
+    await file.getByRole('button', { name: 'Open verified file', exact: true }).click();
+    const [download] = await Promise.all([learnedPage.waitForEvent('download'),
+      file.getByRole('button', { name: 'Download file', exact: true }).click()]);
+    const bytes = await readFile(await download.path());
+    assert.equal(bytes.toString('utf8'), expected);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), message.reportedArtifact.sha256);
+  };
+  await downloadResult(reviewed, 'rated-browser-review.md', 'Reviewed source: 42.\n');
+  await reopenLearning(ratedSourceUrl);
+  await learnedPage.getByRole('button', { name: 'Settings', exact: true }).click();
+  await learnedPage.getByRole('button', { name: 'View this page’s experience', exact: true }).click();
+  await lesson.getByRole('button', { name: 'Give feedback', exact: true }).click();
+  await lesson.getByRole('textbox', { name: 'What changed in the result?', exact: true }).fill('Withdraw the review until a fresh observation is available.');
+  await lesson.getByRole('button', { name: 'Withdraw from use', exact: true }).click();
+  await wait(() => get('/api/pages/' + ratedSource + '/posture'), v => v.experiences.some(e =>
+    e.id === rated.id && !e.active), 'withdraw original activity rating');
+  await closeDialog();
+  await reopenLearning(reviewedUrl);
+  await historical();
+  await resumePractice();
+  const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
+  const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
+  assert.ok(!fallbackActivity.ratedActivitySelection);
+  await pausePractice();
+  await clearPlan(fallback, 'Review after withdrawal');
+  await downloadResult(fallback, 'rated-browser-fallback.md', 'Fallback result.\n');
+  await downloadResult(reviewed, 'rated-browser-review.md', 'Reviewed source: 42.\n');
+  assert.equal(await readFile(join(learningDir, 'workspace', 'rated-browser-source.md'), 'utf8'), 'Verified source: 42.\n');
+  assert.equal((await get('/__activity/status')).roots.length, 3);
+  assert.equal((await get('/__activity/status')).subject, beforeRating.subject);
+  await learnedPage.close();
   assert.deepEqual(errors, []);
+  console.log(JSON.stringify({ passed: 1, journey: 'original activity rating through browser, later sampled review and Home download, clear plan, restart, withdrawal, fallback file and immutable history',
+    modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
   console.log(JSON.stringify({ passed: 1, journey: 'visible local plan, original source and persisted wake, sibling isolation, native foreground wake, revised activity, allowance, cross-Work file and Home download after restart',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
 } finally {
