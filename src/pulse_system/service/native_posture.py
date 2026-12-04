@@ -342,6 +342,75 @@ def _settled_result(runtime, subject_id: str, context_id: str, event_id: str):
     return original, prior_turn
 
 
+def _intended_activity_source(runtime, result, turn):
+    """Resolve the actual native activity behind a completed result.
+
+    A provider continuation's orientation is not the original purpose. Walk
+    only native continuation edges within the exact causal activation, never
+    the latest activity plan (which may already have changed).
+    """
+    ledger = runtime.causal_ledger
+    event = ledger.get_event(turn.event_id)
+    terminal_id = turn.event_id
+    if event is None or event.status is not CausalEventStatus.SETTLED:
+        return None
+    for _ in range(256):
+        if (event.world_id != result.world_id or event.engram_id != result.engram_id
+                or event.center_id != result.center_id or event.causal_id != result.causal_id
+                or event.domain is not CausalEventDomain.PULSE
+                or event.kind is not CausalEventKind.SPONTANEOUS
+                or event.source is not CausalEventSource.SELF
+                or event.seq is None or result.seq <= event.seq):
+            return None
+        kind = event.metadata.get("context_pulse")
+        if kind == "intended_activity":
+            selection = event.metadata.get("activity_selection")
+            if not isinstance(selection, dict) or not event.content:
+                return None
+            activation_id = selection.get("activation_id")
+            activity_id = selection.get("activity_id")
+            version = selection.get("policy_version")
+            if (not isinstance(activation_id, str) or not activation_id
+                    or not isinstance(activity_id, str) or not activity_id
+                    or type(version) is not int or version < 1):
+                return None
+            original = ledger.find_causal_event_by_idempotency(
+                runtime.world_id, f"intended-activity-v1:{runtime.world_id}:{activation_id}")
+            if original is None or original.id != event.id:
+                return None
+            return event, {
+                "representation": "native_intended_activity",
+                "root_event_id": event.id, "terminal_event_id": terminal_id,
+                "activation_id": activation_id, "activity_id": activity_id,
+                "policy_version": version,
+            }
+        if kind != "provider_continuation":
+            return None
+        parent = ledger.get_event(event.parent_event_id) if event.parent_event_id else None
+        source_turn_id = event.metadata.get("source_turn_id")
+        if parent is None or not isinstance(source_turn_id, str) or not source_turn_id:
+            return None
+        predecessor = ledger.get_turn_for_world(source_turn_id, runtime.world_id)
+        receipt = ledger.find_causal_event_by_idempotency(
+            runtime.world_id, f"provider-continuation-v1:{runtime.world_id}:{source_turn_id}")
+        if (predecessor is None or predecessor.event_id != parent.id
+                or predecessor.engram_id != result.engram_id
+                or receipt is None or receipt.id != event.id
+                or parent.seq is None or parent.seq >= event.seq):
+            return None
+        event = parent
+    return None
+
+
+def _result_situation(runtime, subject_id, context_id, result, turn):
+    """Keep the original activity purpose in a saved result or correction."""
+    activity = _intended_activity_source(runtime, result, turn)
+    if activity is not None:
+        root, source = activity
+        return root, root.content, source
+    return _input_situation(runtime, subject_id, context_id, result.parent_event_id, turn=turn)
+
+
 def capture_result_anchor(runtime, subject_id: str, context_id: str, result_message_id: str,
                           *, experience_id: str | None = None) -> dict:
     """Bind an operator report to an existing result without copying its text.
@@ -357,6 +426,9 @@ def capture_result_anchor(runtime, subject_id: str, context_id: str, result_mess
         "result_evidence_class": str(result.metadata.get("evidence_class", "UNKNOWN")),
         "result_execution_regime": _result_regime(runtime, result)["execution_regime"],
     }
+    activity = _intended_activity_source(runtime, result, turn)
+    if activity is not None:
+        source["result_activity_source"] = activity[1]
     if experience_id is not None and runtime.kernel_service is not None:
         from .expert_computation import result_posture_offers
         from pulse_harness.core import TurnStatus
@@ -406,8 +478,8 @@ def capture_encounter(runtime, subject_id: str, context_id: str,
                 or latest.center_id != _context_center(context_id)
                 or latest.seq is None or feedback.seq > latest.seq):
             raise ScopeConflict("feedback was not available to the originating turn")
-    situation, situation_text, situation_source = _input_situation(
-        r, subject_id, context_id, original.parent_event_id, turn=prior_turn)
+    situation, situation_text, situation_source = _result_situation(
+        r, subject_id, context_id, original, prior_turn)
     evidence_class = str(original.metadata.get("evidence_class", "UNKNOWN"))
     synthetic = evidence_class in {"TEST_DOUBLE", "EXPLICIT_MOCK"}
     source = {
@@ -463,8 +535,8 @@ def capture_example(runtime, subject_id: str, context_id: str, source_message_id
                                      source_message_id, feedback_message_id,
                                      latest_input_id=latest_input_id)
     else:
-        situation, situation_text, situation_source = _input_situation(
-            runtime, subject_id, context_id, original.parent_event_id, turn=prior_turn)
+        situation, situation_text, situation_source = _result_situation(
+            runtime, subject_id, context_id, original, prior_turn)
         evidence_class = str(original.metadata.get("evidence_class", "UNKNOWN"))
         synthetic = evidence_class in {"TEST_DOUBLE", "EXPLICIT_MOCK"}
         encounter, shortened = {}, []
