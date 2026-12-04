@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
 import { useLanguage } from '../i18n';
 import { PulseActivityRequestGate } from '../pulseActivityRequestGate';
-import { activationMessageTarget, attentionSourceTarget, localRetainedAttention } from '../pulseAttention';
+import { activationMessageTarget, attentionSourceTarget, localActivityPlan, localRetainedAttention } from '../pulseAttention';
 import { pulseActivityLabel } from '../pulseActivityLabels';
 import { pulseAdmissionHold, pulseWorkerPressure } from '../pulseAdmission';
 import { otherPendingPulseContexts, pulseQueueForPage } from '../pulseQueue';
@@ -176,6 +176,8 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
   // Model-retained notes are private to their original local context, not a
   // global cross-Work summary. An unknown older center stays unresolved.
   const retained = localRetainedAttention(pulse, pageId);
+  const plan = localActivityPlan(pulse, pageId);
+  const planSource = plan ? attentionSourceTarget(plan, validIds) : null;
   const recent = pulse?.recentActivations ?? [];
   const thisPageHeld = pulse?.heldContexts.some(held => held.pageId === pageId) ?? false;
   const admissionHold = pulse ? pulseAdmissionHold(pulse) : null;
@@ -263,6 +265,34 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
         {pulse.queue.oldestQueuedAt ? <p className="pulse-activity-detail">{t('pulse.oldest', { time: eventTime(pulse.queue.oldestQueuedAt) })}</p> : null}
         {!pulse.providerConfigured ? <p className="pulse-activity-detail">{t('pulse.noProvider')}</p> : null}
       </section>
+      {plan ? <section className="pulse-activity-section" aria-label={t('pulse.planTitle')}>
+        <h3>{t('pulse.planTitle')}</h3>
+        <p className="pulse-activity-detail">{t('pulse.planInfo')}</p>
+        {plan.selected?.kind === 'rest' ? <>
+          <p className="pulse-activity-summary">{t('pulse.planRest', { id: plan.selected.id })}</p>
+          <p className="pulse-activity-detail">{t('pulse.planWake')}{' '}
+            <time dateTime={plan.selected.wake_at}>{eventTime(plan.selected.wake_at)}</time></p>
+        </> : plan.selected?.kind === 'work' ?
+          <p className="pulse-activity-summary">{t('pulse.planWork', { id: plan.selected.id, steps: plan.selected.remaining_steps })}</p>
+          : <p className="pulse-activity-summary">{t('pulse.planAwaiting')}</p>}
+        {plan.blocked ? <p className="pulse-activity-detail">{t('pulse.waiting', {
+          reason: plan.blocked.status === 'awaiting_native_continuation' ? t('pulse.planContinuation')
+            : pulseActivityLabel(t, 'status', plan.blocked.status),
+        })}</p> : null}
+        {plan.lastWake ? <p className="pulse-activity-detail">{t(plan.lastWake.reason === 'human_input'
+          ? 'pulse.planHumanWake' : 'pulse.planClockWake', { time: eventTime(plan.lastWake.observedAt) })}</p> : null}
+        <details className="pulse-activity-disclosure">
+          <summary>{t('pulse.planChoices', { count: plan.options.length })}</summary>
+          <ul className="pulse-activity-list">{plan.options.map(option => <li key={option.id}>
+            <p className="pulse-activity-detail">{option.id} · {t(option.kind === 'rest' ? 'pulse.planRestChoice' : 'pulse.planWorkChoice')} · {t('pulse.planWeight', { weight: option.weight })}</p>
+            {option.instruction ? <p className="pulse-activity-thought">{option.instruction}</p> : null}
+          </li>)}</ul>
+        </details>
+        {planSource ? <button className="pulse-activity-link" type="button"
+          onClick={() => jump(planSource.pageId, planSource.messageId)}>
+          {t(planSource.messageId ? 'pulse.thoughtsOpenSource' : 'pulse.thoughtsOpenPage')}
+        </button> : <p className="pulse-activity-detail">{t('pulse.thoughtsUnavailable')}</p>}
+      </section> : null}
       {weekly ? <section className="pulse-activity-section" aria-label={t('pulse.weeklyTitle')}>
         <h3>{t('pulse.weeklyTitle')}</h3>
         <p className="pulse-activity-detail">{t('pulse.weeklyDescription')}</p>

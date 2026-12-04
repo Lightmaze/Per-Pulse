@@ -325,10 +325,10 @@ class PageService:
             ]
             for run in state.get("tickRuns", []):
                 run["pageId"] = page_id_for(run["center_id"])
-            for retained in state.get("retainedAttention", []):
-                # A model's retained local thought has its own original causal
-                # source. Do not infer a navigable message from a turn/action
-                # identifier, or remap an unavailable historical Work to Home.
+            for retained in [*state.get("retainedAttention", []), *state.get("activityPlans", [])]:
+                # Local thoughts and activity plans share the original causal
+                # source contract. An unavailable Work is not Home; a native
+                # action or turn is not automatically a displayable message.
                 retained["pageId"] = page_id_for(retained["center_id"])
                 retained["sourcePageId"] = None
                 retained["sourceMessageId"] = None
