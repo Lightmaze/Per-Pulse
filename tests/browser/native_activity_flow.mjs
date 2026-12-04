@@ -38,7 +38,19 @@ const wait = async (read, ready, label) => {
     try { const value = await read(); if (ready(value)) return value; } catch {}
     await new Promise(done => setTimeout(done, 80));
   }
-  throw new Error('Timed out: ' + label + '\n' + serverLog);
+  // Read-only diagnostics from the real host distinguish an allowance hold,
+  // a pending or failed activation, and a missing plan from a UI timing error.
+  const diagnostics = {};
+  for (const path of ['/api/pulse', '/api/pulse/weekly-usage', '/__activity/status']) {
+    try {
+      const response = await fetch(base + path, { signal: AbortSignal.timeout(1500) });
+      const value = await response.json();
+      diagnostics[path] = path === '/api/pulse'
+        ? { budget: value.budget, activityPlans: value.activityPlans, recentActivations: value.recentActivations }
+        : value;
+    } catch (error) { diagnostics[path] = String(error); }
+  }
+  throw new Error('Timed out: ' + label + '\n' + JSON.stringify(diagnostics) + '\n' + serverLog);
 };
 let server = start();
 let browser;
@@ -206,6 +218,12 @@ try {
   };
   const activationFor = async id => (await get('/api/pulse')).recentActivations.find(a =>
     a.pageId === id && a.status === 'settled' && a.resultMessageId);
+  const restAfterWork = async (id, rootCount) => {
+    const plan = await wait(async () => (await get('/api/pulse')).activityPlans.find(p => p.pageId === id),
+      p => p?.selected?.kind === 'rest', 'completed activity chooses local rest');
+    assert.ok(Date.parse(plan.selected.wake_at) > Date.now());
+    assert.equal((await get('/__activity/status')).roots.length, rootCount);
+  };
   const clearPlan = async (id, title) => {
     await learnedPage.getByRole('textbox', { name: 'Message ' + title, exact: true }).fill('BROWSER_RATE_CLEAR');
     await learnedPage.getByRole('button', { name: 'Send message', exact: true }).click();
@@ -223,6 +241,7 @@ try {
   const ratedSource = await newWork('Rated review source', 'BROWSER_RATE_SOURCE');
   const ratedSourceUrl = learnedPage.url();
   const sourceActivity = await wait(() => activationFor(ratedSource), Boolean, 'source activity settled');
+  await restAfterWork(ratedSource, 1);
   await pausePractice();
   await openActivity();
   // An intended activity has a real SELF input message, unlike an empty
@@ -269,6 +288,7 @@ try {
   assert.ok(learnedActivity.ratedActivitySelection.probabilities.review > .623);
   assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
   assert.equal(learnedActivity.ratedActivitySelection.evidenceCount, 1);
+  await restAfterWork(reviewed, 2);
   await pausePractice();
   await clearPlan(reviewed, 'Learned review');
   const historical = async () => {
@@ -308,6 +328,7 @@ try {
   const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
   const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
   assert.ok(!fallbackActivity.ratedActivitySelection);
+  await restAfterWork(fallback, 3);
   await pausePractice();
   await clearPlan(fallback, 'Review after withdrawal');
   await downloadResult(fallback, 'rated-browser-fallback.md', 'Fallback result.\n');

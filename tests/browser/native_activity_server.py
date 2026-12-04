@@ -48,6 +48,9 @@ def decide(text, results):
 def learning_decider(directory):
     # The first process creates the source. Reopened processes exercise the
     # same activity purpose with the actual source available to read.
+    # After a completed piece of work, the fixture chooses a real local rest
+    # plan before replying. Otherwise the repeating work plan may admit another
+    # activation in the interval between completion and the human's Pause click.
     source_phase = not (directory / "workspace" / "rated-browser-source.md").exists()
 
     def choose(text, results):
@@ -66,6 +69,8 @@ def learning_decider(directory):
                 return "mutate_file", {"path": "rated-browser-source.md",
                                        "expected_digest": None,
                                        "content": "Verified source: 42.\n"}
+            if source_phase and len(results) == 1:
+                return "attention", {"op": "plan", "options": [rest(300)]}
             if not source_phase:
                 if not results:
                     return "read_file", {"path": "rated-browser-source.md"}
@@ -75,6 +80,8 @@ def learning_decider(directory):
                                            "expected_digest": None,
                                            "content": "Reviewed source: 42.\n"}
                 if len(results) == 2:
+                    return "attention", {"op": "plan", "options": [rest(300)]}
+                if len(results) == 3:
                     return "work", {"op": "report", "kind": "result",
                                     "note": "Review complete.",
                                     "artifact_path": "rated-browser-review.md"}
@@ -84,6 +91,8 @@ def learning_decider(directory):
                                        "expected_digest": None,
                                        "content": "Fallback result.\n"}
             if len(results) == 1:
+                return "attention", {"op": "plan", "options": [rest(300)]}
+            if len(results) == 2:
                 return "work", {"op": "report", "kind": "result",
                                 "note": "Fallback complete.",
                                 "artifact_path": "rated-browser-fallback.md"}
