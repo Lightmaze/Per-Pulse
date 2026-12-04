@@ -148,16 +148,122 @@ async def test_http_failures_are_classified_without_echoing_response_secrets(sta
 
 
 @pytest.mark.asyncio
-async def test_exhausted_quota_is_permanent_until_billing_changes():
+@pytest.mark.parametrize("failure", [
+    {"code": "insufficient_quota"},
+    {"code": "billing_hard_limit_reached"},
+    {"code": "api_key_spend_limit_exceeded"},
+    {"code": "api_key_spend_limit_exceeded", "type": "insufficient_quota"},
+    {"code": "new_quota_code", "type": "insufficient_quota"},
+    {"type": "insufficient_quota"},
+])
+async def test_exhausted_quota_is_permanent_until_billing_changes(failure):
     async with httpx.AsyncClient(transport=httpx.MockTransport(
         lambda request: httpx.Response(429, json={"error": {
-            "code": "insufficient_quota", "message": "test-secret private body"}})
+            **failure, "message": "test-secret private body"}})
     )) as client:
         with pytest.raises(ProviderError) as caught:
             await OpenAIResponsesProvider("test-secret", "test-model", client=client).respond({}, [])
     assert caught.value.code == "quota_exhausted"
     assert not caught.value.retryable
+    assert caught.value.status_code == 429
+    assert caught.value.retry_after is None
+    assert "spending limit" in str(caught.value)
+    assert "billing" in str(caught.value)
+    assert "resume Intentide" in str(caught.value)
     assert "test-secret" not in str(caught.value)
+    assert "private body" not in repr(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    b"A non-JSON response mentioning insufficient_quota",
+    b'[]',
+    b'{"error":null}',
+    b'{"error":[]}',
+    b'{"error":{"code":["insufficient_quota"],"type":{"name":"insufficient_quota"}}}',
+    b'{"error":{"code":"new_limit_code","type":"requests"}}',
+    b'{"error":{"code":"rate_limit_exceeded","type":"requests","message":"Quota temporarily limited"}}',
+])
+async def test_temporary_unknown_or_malformed_429_remains_retryable(body):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(429, content=body, headers={"retry-after": "3"})
+    )) as client:
+        with pytest.raises(ProviderError) as caught:
+            await OpenAIResponsesProvider("test-secret", "test-model", client=client).respond({}, [])
+    assert caught.value.code == "http_error"
+    assert caught.value.retryable
+    assert caught.value.retry_after == 3
+    assert "resume Intentide" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("temporary_first", [False, True], ids=["immediate-quota", "after-rate-limit"])
+async def test_key_spend_limit_response_pauses_runtime_without_scheduling_a_retry(tmp_path, temporary_first):
+    from intentide.actions import ActionExecutor
+    from intentide.runtime import Runtime
+    from intentide.store import Store
+
+    requests = []
+    now = [1000.0]
+
+    def handle(request):
+        requests.append(request)
+        if temporary_first and len(requests) == 1:
+            return httpx.Response(429, headers={"retry-after": "3"}, json={"error": {
+                "code": "rate_limit_exceeded", "type": "requests",
+                "message": "test-secret temporary provider details",
+            }})
+        return httpx.Response(429, json={"error": {
+            "code": "api_key_spend_limit_exceeded", "type": "insufficient_quota",
+            "message": "test-secret private provider details",
+        }})
+
+    store = Store(tmp_path / "quota.sqlite3")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAIResponsesProvider("test-secret", "test-model", client=client)
+        runtime = Runtime(store, provider, ActionExecutor(tmp_path / "materials"), clock=lambda: now[0])
+        try:
+            await runtime.start()
+            await runtime.control("resume")
+            if temporary_first:
+                async with asyncio.timeout(2):
+                    while runtime.snapshot()["retry_at"] is None:
+                        await asyncio.sleep(0)
+                assert len(requests) == 1
+                assert store.load()["mode"] == "awake"
+                assert runtime.snapshot()["retry_at"] == 1003.0
+                now[0] = 1003.0
+                runtime._signal.set()
+            async with asyncio.timeout(2):
+                while store.load()["mode"] != "paused":
+                    await asyncio.sleep(0)
+            state = store.load()
+            assert len(requests) == 1 + int(temporary_first)
+            assert state["cycles"] == 0
+            assert "spending limit" in state["last_error"]
+            assert runtime.snapshot()["retry_at"] is None
+            failures = [event for event in store.events() if event["kind"] == "provider.error"]
+            assert len(failures) == 1 + int(temporary_first)
+            if temporary_first:
+                assert failures[0]["data"]["retryable"] is True
+                assert failures[0]["data"]["retry_at"] == 1003.0
+            assert failures[-1]["data"]["retryable"] is False
+            assert failures[-1]["data"]["retry_at"] is None
+            # Even after the old deadline, another pass through the event loop
+            # must remain paused instead of issuing a third provider request.
+            now[0] += 60
+            runtime._signal.set()
+            async with asyncio.timeout(2):
+                while runtime._signal.is_set():
+                    await asyncio.sleep(0)
+            assert runtime.snapshot()["model_running"] is False
+            assert len(requests) == 1 + int(temporary_first)
+            retained = json.dumps({"state": state, "events": store.events()})
+            assert "test-secret" not in retained
+            assert "private provider details" not in retained
+        finally:
+            await runtime.shutdown()
+            store.close()
 
 
 @pytest.mark.asyncio

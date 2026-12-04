@@ -249,9 +249,13 @@ class OpenAIResponsesProvider:
             if status == 429:
                 try:
                     failure = response.json().get("error", {})
-                    quota_exhausted = failure.get("code") in {
-                        "insufficient_quota", "billing_hard_limit_reached",
-                    }
+                    quota_exhausted = isinstance(failure, dict) and (
+                        failure.get("type") == "insufficient_quota"
+                        or failure.get("code") in (
+                            "insufficient_quota", "billing_hard_limit_reached",
+                            "api_key_spend_limit_exceeded",
+                        )
+                    )
                 except (ValueError, TypeError, AttributeError):
                     quota_exhausted = False
                 if quota_exhausted:
@@ -262,6 +266,9 @@ class OpenAIResponsesProvider:
                 404: "The configured model or API endpoint was not found.",
                 429: "The model service is rate limited or has no remaining quota.",
             }.get(status, f"The model service returned HTTP {status}.")
+            if code == "quota_exhausted":
+                message = ("The API key or project quota is exhausted. Check the key's spending "
+                           "limit and project billing, then resume Intentide.")
             raise ProviderError(message, code=code, retryable=retryable,
                                 status_code=status,
                                 retry_after=_retry_after(response.headers.get("retry-after")))

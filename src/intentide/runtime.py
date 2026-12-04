@@ -391,6 +391,7 @@ class Runtime:
             self._retry_at = self.clock() + delay
         else:
             state["mode"] = "paused"
+            self._retry_at = 0.0
         self._commit(state, ("provider.error", {"message": message, "retryable": retryable,
                                                "retry_at": self._retry_at or None,
                                                **self._model_receipt()}))
