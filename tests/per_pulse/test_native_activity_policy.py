@@ -57,12 +57,12 @@ def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous
             "native-plan-fixture", credential_env="PER_PULSE_PLAN_FIXTURE_KEY", max_retries=0),
             transport=httpx.MockTransport(handler))
 
-    def app():
+    def app(*, posture=False):
         return create_app(tmp_path, pulse=PulseSettings(enabled=True, spontaneous_rate=spontaneous_rate,
             refractory_seconds=0, check_interval_seconds=.01, max_background_pulses_per_hour=limit,
             max_background_provider_tokens_per_hour=800, background_provider_token_reservation=60,
             max_background_main_model_rounds_per_turn=rounds),
-            posture=False, model_factory=factory, allow_workspace_actions=True, auto_apply_edits=True)
+            posture=posture, model_factory=factory, allow_workspace_actions=True, auto_apply_edits=True)
     return app, requests
 
 
@@ -218,6 +218,45 @@ def test_plan_step_follows_native_round_slice_receipt(tmp_path, monkeypatch):
         with sqlite3.connect(tmp_path / "kernel.db") as conn:
             assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 1
         assert len(requests) == 4
+        from per_pulse.background_results import background_result_message
+        answer_id = background_result_message(runtime, child.id, center)
+        assert answer_id
+        answer = runtime.causal_ledger.get_event(answer_id)
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(requests)
+
+    # Enable the existing journal when reopening the same World. Saving the
+    # actual result must recover the original activity, not the continuation
+    # prompt or a later selected activity. No provider request is necessary.
+    with TestClient(app(posture=True), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        from pulse_system.service.native_posture import capture_result_anchor
+        anchor = capture_result_anchor(runtime, runtime.continuity_engram_id,
+                                       "work:" + center, answer_id)
+        assert anchor["result_activity_source"]["root_event_id"] == root.id
+        assert anchor["result_activity_source"]["terminal_event_id"] == child.id
+        saved = client.post(f"/api/pages/{target}/posture/examples", json={
+            "sourceMessageId": answer_id, "title": "Sliced activity result",
+            "excerpt": answer.content, "note": "Retain the actual completed activity.",
+        })
+        assert saved.status_code == 201, saved.text
+        record = saved.json()["experience"]
+        experience_id = record["id"]
+        assert record["encounter"]["situation"] == "ACTIVITY_SLICE"
+        assert record["source"]["situation_source"] == anchor["result_activity_source"]
+        assert record["sourceAnchor"]["resultMessageId"] == answer_id
+        wrong = client.post("/api/pages/home/posture/examples", json={
+            "sourceMessageId": answer_id, "title": "Wrong source", "excerpt": answer.content,
+        })
+        assert wrong.status_code >= 400
+        assert len(requests) == before
+    with TestClient(app(posture=True), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        record = runtime.harness.posture_memory.get_experience(experience_id)
+        assert record["encounter"]["situation"] == "ACTIVITY_SLICE"
+        assert record["source"]["situation_source"]["root_event_id"] == root.id
+        assert (tmp_path / "workspace" / "slice.md").read_text() == "Once.\n"
+        assert len(requests) == before
 
 
 def test_human_input_wakes_local_rest_without_waiting_for_deadline(tmp_path, monkeypatch):
