@@ -18,7 +18,7 @@ def permits_round_slice(event):
 
     return (event.kind is CausalEventKind.SPONTANEOUS
             and event.source is CausalEventSource.SELF
-            and event.metadata.get("context_pulse") in {"first_departure", "provider_continuation", "reentry"})
+            and event.metadata.get("context_pulse") in {"first_departure", "provider_continuation", "reentry", "intended_activity"})
 
 
 ROUND_SLICE_CONTINUATION_ORIENTATION = (

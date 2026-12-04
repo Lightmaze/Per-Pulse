@@ -23,9 +23,17 @@ NAME = "attention"
 SCHEMA = {
     "type": "object",
     "properties": {
-        "op": {"type": "string", "enum": ["inspect", "hold", "release"]},
+        "op": {"type": "string", "enum": ["inspect", "hold", "release", "plan", "clear_plan"]},
         "note": {"type": "string", "maxLength": 4096},
         "drive": {"type": "number", "minimum": 0, "maximum": 1},
+        "options": {"type": "array", "minItems": 1, "maxItems": 16, "items": {
+            "type": "object", "properties": {
+                "id": {"type": "string"}, "kind": {"type": "string", "enum": ["work", "rest"]},
+                "weight": {"type": "number"}, "instruction": {"type": "string"},
+                "min_steps": {"type": "integer"}, "max_steps": {"type": "integer"},
+                "min_seconds": {"type": "integer"}, "max_seconds": {"type": "integer"},
+            }, "required": ["id", "kind", "weight"], "additionalProperties": False,
+        }},
     },
     "required": ["op"],
     "additionalProperties": False,
@@ -39,7 +47,10 @@ def descriptor() -> ToolDescriptor:
         "Home or Work. inspect returns only this context's note, drive, causal "
         "source and operator admission state. hold(note,drive) records a bounded "
         "thought and its prospective local motivation; release clears it. "
-        "Both changes are staged until the exact action and whole original "
+        "plan(options) sets weighted local work or rest choices: work uses instruction, "
+        "min_steps/max_steps (native activations); rest uses min_seconds/max_seconds. "
+        "clear_plan returns to ordinary local Pulse. Inspect shows the selected activity. "
+        "Changes are staged until the exact action and whole original "
         "turn succeed. Later human input or operator edits take precedence. "
         "A retained thought does not create a new human instruction, grant "
         "tools, escape this context or bypass Pulse pauses, quotas, inhibition "
@@ -53,7 +64,11 @@ def validate(arguments: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(arguments, Mapping):
         raise ValueError("attention arguments must be an object")
     values = dict(arguments)
-    if values == {"op": "inspect"} or values == {"op": "release"}:
+    if values in ({"op": "inspect"}, {"op": "release"}, {"op": "clear_plan"}):
+        return values
+    if set(values) == {"op", "options"} and values["op"] == "plan":
+        from pulse_system.core.pulse.activity_policy import validate_options
+        validate_options(values["options"])
         return values
     if set(values) != {"op", "note", "drive"} or values["op"] != "hold":
         raise ValueError("attention expects inspect, hold(note, drive), or release")

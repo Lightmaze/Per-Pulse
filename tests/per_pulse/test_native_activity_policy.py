@@ -1,0 +1,320 @@
+"""Real native policy journeys with explicit HTTP model-response fixtures.
+
+Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
+"""
+from __future__ import annotations
+
+import json
+import random
+import time
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from per_pulse.app import create_app
+from per_pulse.service import PulseSettings
+from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+from pulse_system.core.pulse import activity_policy
+from test_pulse_integration import eventually
+from test_weekly_host import _settled
+
+
+def work(id, instruction, steps=1):
+    return {"id": id, "kind": "work", "instruction": instruction, "weight": 1,
+            "min_steps": steps, "max_steps": steps}
+
+
+def rest(seconds):
+    return {"id": "rest", "kind": "rest", "weight": 1,
+            "min_seconds": seconds, "max_seconds": seconds}
+
+
+def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous_rate=0):
+    monkeypatch.setenv("PER_PULSE_PLAN_FIXTURE_KEY", "synthetic-credential")
+    requests = []
+
+    def factory(scope):
+        def handler(request):
+            messages = json.loads(request.content)["messages"]
+            current = messages[max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0):]
+            results = [json.loads(m["content"]) for m in current if m["role"] == "tool"]
+            requests.append((scope, json.dumps(current[0])))
+            action = decide(json.dumps(current[0]), results)
+            if action:
+                name, arguments = action
+                delta = {"tool_calls": [{"index": 0, "id": f"fixture-{len(requests)}",
+                    "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": "Completed this fixture step."}, "stop"
+            frames = [{"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                      {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+                      {"choices": [], "usage": {"prompt_tokens": 32, "completion_tokens": 8, "total_tokens": 40}}]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(
+                "data: " + json.dumps(f) + "\n\n" for f in frames) + "data: [DONE]\n\n")
+        return ChatHTTPModelAdapter(ChatHTTPConfig("https://fixture.invalid/chat/completions",
+            "native-plan-fixture", credential_env="PER_PULSE_PLAN_FIXTURE_KEY", max_retries=0),
+            transport=httpx.MockTransport(handler))
+
+    def app():
+        return create_app(tmp_path, pulse=PulseSettings(enabled=True, spontaneous_rate=spontaneous_rate,
+            refractory_seconds=0, check_interval_seconds=.01, max_background_pulses_per_hour=limit,
+            max_background_provider_tokens_per_hour=800, background_provider_token_reservation=60,
+            max_background_main_model_rounds_per_turn=rounds),
+            posture=False, model_factory=factory, allow_workspace_actions=True, auto_apply_edits=True)
+    return app, requests
+
+
+def local_plan(client, center):
+    return next((p for p in client.get("/api/pulse").json().get("activityPlans", [])
+                 if p["center_id"] == center), None)
+
+
+def test_sampled_rest_survives_restart_then_native_work_creates_and_returns_artifact(tmp_path, monkeypatch):
+    rng = random.Random(0)  # actual scaled-weight sampler: rest, then work
+    original = activity_policy.sample
+    monkeypatch.setattr(activity_policy, "sample", lambda options, now, seq: original(options, now, seq, rng))
+    options = [work("synthesis", "ACTIVITY_SYNTHESIZE"), rest(4)]
+
+    def decide(text, results):
+        if "ACTIVITY_SYNTHESIZE" in text:
+            if not results:
+                return "read_file", {"path": "verified-source.md"}
+            if len(results) == 1:
+                assert "Verified measurement: 42." in json.dumps(results[-1])
+                return "mutate_file", {"path": "verified-result.md", "expected_digest": None,
+                                       "content": "Measured result: 42.\n"}
+            if len(results) == 2:
+                return "work", {"op": "report", "kind": "result", "note": "Verified result ready.",
+                                "artifact_path": "verified-result.md"}
+        elif "BUILD_SOURCE" in text and not results:
+            return "mutate_file", {"path": "verified-source.md", "expected_digest": None,
+                                   "content": "Verified measurement: 42.\n"}
+        elif "SET_ACTIVITY_PLAN" in text and not results:
+            return "attention", {"op": "plan", "options": options}
+        return None
+
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1)
+    with TestClient(app(), base_url="http://localhost") as client:
+        source = client.post("/api/pages", json={"title": "Measurement", "instruction": "BUILD_SOURCE"}).json()["page"]["id"]
+        _settled(client, source)
+        assert (tmp_path / "workspace" / "verified-source.md").read_text() == "Verified measurement: 42.\n"
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 8}).status_code == 200
+        target = client.post("/api/pages", json={"title": "Synthesis", "instruction": "SET_ACTIVITY_PLAN"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+        plan = eventually(lambda: local_plan(client, center), lambda p: p and (p.get("selected") or {}).get("kind") == "rest")
+        wake_at = plan["selected"]["wake_at"]
+        source_action = plan["sourceActionId"]
+        assert source_action and plan["sourceEventId"]
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(requests)
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert runtime.world_id == world and runtime.continuity_engram_id == subject
+        assert local_plan(client, center)["selected"]["wake_at"] == wake_at
+        assert local_plan(client, center)["sourceActionId"] == source_action
+        assert len(requests) == before
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+            lambda v: any(m.get("reportedArtifact") and m.get("sourcePageId") == target for m in v["messages"]), timeout=20)
+        plan = local_plan(client, center)
+        assert plan["lastWake"]["reason"] == "biological_clock"
+        assert plan["lastWake"]["plannedAt"] == wake_at
+        assert plan["lastWake"]["observedAt"] >= wake_at
+        report = next(m for m in home["messages"] if m.get("sourcePageId") == target and m.get("reportedArtifact"))
+        assert report["sourceMessageId"] and report["reportedArtifact"]["path"] == "verified-result.md"
+        artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"] if a["path"] == "verified-result.md")
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == b"Measured result: 42.\n"
+        roots = [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                 if e.metadata.get("context_pulse") == "intended_activity"]
+        assert len(roots) == 1
+        assert roots[0].center_id == center and roots[0].engram_id == subject
+        assert roots[0].metadata["activity_selection"]["policy_source"]["sourceActionId"] == source_action
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] >= 3
+        assert all(scope.engram_id == subject for scope, _ in requests)
+
+
+def test_replacing_policy_cancels_only_queued_previous_activation(tmp_path, monkeypatch):
+    def decide(text, results):
+        if "SET_OLD" in text and not results:
+            return "attention", {"op": "plan", "options": [work("old", "ACTIVITY_OLD", 2)]}
+        if "SET_NEW" in text and not results:
+            return "attention", {"op": "plan", "options": [work("new", "ACTIVITY_NEW")]}
+        if "ACTIVITY_NEW" in text and not results:
+            return "mutate_file", {"path": "new-plan.md", "expected_digest": None, "content": "New choice.\n"}
+        return None
+    app, requests = fixture_app(tmp_path, monkeypatch, decide)
+    with TestClient(app(), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 1}).status_code == 200
+        target = client.post("/api/pages", json={"title": "Choice", "instruction": "SET_OLD"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        def queued_old():
+            return next((e for e in runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
+                         if e.metadata.get("context_pulse") == "intended_activity" and e.status.value == "queued"
+                         and e.content == "ACTIVITY_OLD"), None)
+        old = eventually(queued_old, lambda e: e is not None and
+            client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 1 and
+            any(r.status.value == "settled" and r.content == "ACTIVITY_OLD"
+                for r in runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)), timeout=15)
+        assert sum("ACTIVITY_OLD" in text for _, text in requests if "SET_OLD" not in text) == 1
+        assert client.post(f"/api/pages/{target}/messages", json={"content": "SET_NEW"}).status_code == 202
+        plan = eventually(lambda: local_plan(client, center), lambda p: p and p["version"] == 2)
+        assert plan["options"][0]["id"] == "new"
+        assert runtime.causal_ledger.get_event(old.id).status.value == "cancelled"
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 4}).status_code == 200
+        eventually(lambda: (tmp_path / "workspace" / "new-plan.md").exists(), bool, timeout=15)
+        assert (tmp_path / "workspace" / "new-plan.md").read_text() == "New choice.\n"
+        assert runtime.causal_ledger.get_event(old.id).status.value == "cancelled"
+
+
+@pytest.mark.parametrize("options", [[work("x", "test", 0)], [dict(rest(1), weight=True)],
+    [dict(rest(1), weight=0)], [rest(1), rest(1)], [dict(rest(1), max_seconds=86401)]])
+def test_policy_validation(options):
+    with pytest.raises(ValueError):
+        activity_policy.validate_options(options)
+
+
+def test_scaled_weights_and_zero_weight():
+    from datetime import datetime, timezone
+    rng = random.Random(8)
+    opts = [dict(work("a", "test"), weight=1e308), dict(work("b", "test"), weight=1e308),
+            dict(rest(1), weight=0)]
+    activity_policy.validate_options(opts)
+    counts = {"a": 0, "b": 0}
+    for _ in range(1000):
+        counts[activity_policy.sample(opts, datetime.now(timezone.utc), 0, rng)["id"]] += 1
+    assert 400 < counts["a"] < 600
+
+
+def test_plan_step_follows_native_round_slice_receipt(tmp_path, monkeypatch):
+    def decide(text, results):
+        if "SET_SLICE" in text and not results:
+            return "attention", {"op": "plan", "options": [work("write", "ACTIVITY_SLICE")]}
+        if "ACTIVITY_SLICE" in text and not results:
+            return "mutate_file", {"path": "slice.md", "expected_digest": None, "content": "Once.\n"}
+        return None
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=2, rounds=1)
+    with TestClient(app(), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 2}).status_code == 200
+        target = client.post("/api/pages", json={"title": "Sliced work", "instruction": "SET_SLICE"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        plan = eventually(lambda: local_plan(client, center), lambda p: p and p.get("lastCompleted"), timeout=20)
+        completed = plan["lastCompleted"]
+        assert completed["rootEventId"] != completed["terminalEventId"]
+        root = runtime.causal_ledger.get_event(completed["rootEventId"])
+        child = runtime.causal_ledger.get_event(completed["terminalEventId"])
+        assert child.parent_event_id == root.id and child.status.value == "settled"
+        assert child.metadata["context_pulse"] == "provider_continuation"
+        assert (tmp_path / "workspace" / "slice.md").read_text() == "Once.\n"
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 2
+        # Continuation input retains the activity text. Check physical effects
+        # and actual requests, not substring occurrences in its transcript.
+        import sqlite3
+        with sqlite3.connect(tmp_path / "kernel.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 1
+        assert len(requests) == 4
+
+
+def test_human_input_wakes_local_rest_without_waiting_for_deadline(tmp_path, monkeypatch):
+    def decide(text, results):
+        if "SET_REST" in text and not results:
+            return "attention", {"op": "plan", "options": [rest(300)]}
+        return None
+    app, requests = fixture_app(tmp_path, monkeypatch, decide)
+    with TestClient(app(), base_url="http://localhost") as client:
+        target = client.post("/api/pages", json={"title": "Rest", "instruction": "SET_REST"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        plan = eventually(lambda: local_plan(client, center), lambda p: p and (p.get("selected") or {}).get("kind") == "rest")
+        first_deadline = plan["selected"]["wake_at"]
+        before = len(requests)
+        assert client.post(f"/api/pages/{target}/messages", json={"content": "A new foreground question."}).status_code == 202
+        plan = eventually(lambda: local_plan(client, center), lambda p: p and p.get("lastWake"))
+        assert plan["lastWake"]["reason"] == "human_input"
+        assert plan["lastWake"]["plannedAt"] == first_deadline
+        assert plan["lastWake"]["observedAt"] < first_deadline
+        eventually(lambda: len(requests), lambda n: n > before)
+        assert any("A new foreground question." in text for _, text in requests)
+        assert client.get("/api/pulse").json()["budget"]["used"] == 0
+
+
+@pytest.mark.parametrize("ordinary_first", [False, True], ids=["two-plans", "ordinary-and-plan"])
+def test_two_local_plans_share_new_allowance_after_restart(tmp_path, monkeypatch, ordinary_first):
+    """An older busy Work cannot repeatedly take the only newly available slot."""
+    if ordinary_first:
+        from types import SimpleNamespace
+        from pulse_system.core.pulse import context
+        monkeypatch.setattr(context, "random", SimpleNamespace(random=lambda: 0.0))
+
+    def decide(text, results):
+        if "SET_FIRST_PLAN" in text and not results:
+            return "attention", {"op": "plan", "options": [work("source", "ACTIVITY_FIRST_PLAN", 8)]}
+        if "SET_SECOND_PLAN" in text and not results:
+            return "attention", {"op": "plan", "options": [work("synthesis", "ACTIVITY_SECOND_PLAN", 8)]}
+        if ("ACTIVITY_FIRST_PLAN" in text or "BUILD_ORDINARY_SOURCE" in text) and not results:
+            return "mutate_file", {"path": "fair-source.md", "expected_digest": None, "content": "Verified measurement: 42.\n"}
+        if "ACTIVITY_SECOND_PLAN" in text:
+            if not results:
+                return "read_file", {"path": "fair-source.md"}
+            if len(results) == 1:
+                assert "Verified measurement: 42." in json.dumps(results[-1])
+                return "mutate_file", {"path": "fair-result.md", "expected_digest": None, "content": "Measured result: 42.\n"}
+            if len(results) == 2:
+                return "work", {"op": "report", "kind": "result", "note": "Measurement synthesis ready.", "artifact_path": "fair-result.md"}
+        return None
+
+    app, _ = fixture_app(tmp_path, monkeypatch, decide, limit=1, spontaneous_rate=int(ordinary_first))
+    def roots(runtime):
+        return [e for e in runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
+                if e.metadata.get("context_pulse") in {"intended_activity", "reentry"}]
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 12}).status_code == 200
+        first = client.post("/api/pages", json={"title": "Source", "instruction": "BUILD_ORDINARY_SOURCE" if ordinary_first else "SET_FIRST_PLAN"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        a = runtime.world.get_task_front(first).center_id
+        if ordinary_first:
+            _settled(client, first)
+        else:
+            eventually(lambda: local_plan(client, a), bool)
+        second = client.post("/api/pages", json={"title": "Synthesis", "instruction": "SET_SECOND_PLAN"}).json()["page"]["id"]
+        b = runtime.world.get_task_front(second).center_id
+        eventually(lambda: local_plan(client, b), bool)
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        eventually(lambda: roots(runtime), lambda r: len(r) == 1 and r[0].status.value == "settled")
+        assert roots(runtime)[0].center_id == a
+        if not ordinary_first:
+            eventually(lambda: local_plan(client, a), lambda p: bool(p.get("lastCompleted")))
+        pending = eventually(lambda: local_plan(client, b), lambda p: bool((p.get("selected") or {}).get("activation_id")))
+        pending_id = pending["selected"]["activation_id"]
+        assert (tmp_path / "workspace" / "fair-source.md").read_text() == "Verified measurement: 42.\n"
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        assert client.get("/api/pulse").json()["budget"]["used"] == 1
+
+    # Restart with one additional native admission slot, retaining the original
+    # World, waiting choice, usage and already created source artifact.
+    app, _ = fixture_app(tmp_path, monkeypatch, decide, limit=2, spontaneous_rate=int(ordinary_first))
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert local_plan(client, b)["selected"]["activation_id"] == pending_id
+        assert client.get("/api/pulse").json()["budget"]["used"] == 1
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        admitted = eventually(lambda: roots(runtime), lambda r: len(r) == 2)
+        assert [e.center_id for e in admitted] == [a, b]
+        assert admitted[1].metadata["activity_selection"]["activation_id"] == pending_id
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+            lambda v: any(m.get("reportedArtifact") and m.get("sourcePageId") == second for m in v["messages"]), timeout=15)
+        result = next(m for m in home["messages"] if m.get("sourcePageId") == second and m.get("reportedArtifact"))
+        assert result["sourceMessageId"]
+        artifact = next(a for a in client.get(f"/api/pages/{second}").json()["artifacts"] if a["path"] == "fair-result.md")
+        assert client.get(f"/api/pages/{second}/artifacts/{artifact['actionId']}/download").content == b"Measured result: 42.\n"
+        assert client.get("/api/pulse").json()["budget"]["used"] == 2
+        assert all(e.engram_id == subject for e in roots(runtime))

@@ -23,6 +23,7 @@ from pulse_system.core.claustrum.context import ContextSpectrum
 from pulse_system.core.claustrum.modulator import EngramState
 from pulse_system.core.learning_policy import OnlineLearningAudit, OnlineLearningPolicy
 from pulse_system.core.causality import may_emit_content_propagation
+from . import activity_policy
 from pulse_system.core.types import (
     ActivityCenterStatus, CausalEventDomain, CausalEventKind,
     CausalEventSource, CausalEventStatus, EngramStatus,
@@ -137,7 +138,7 @@ class ContextPulseController:
                 "version": 1, "world_id": world_id, "cursor": 0,
                 "observed_cursor": 0, "last_check_at": None, "contexts": {},
                 "paused": False, "held_contexts": [],
-                "retained_attention": {}, "pending_attention": {}, "tick_runs": {},
+                "retained_attention": {}, "pending_attention": {}, "tick_runs": {}, "activity_plans": {},
             }
             if config.enabled and config.adaptive_connections:
                 self.connections.start_learning()
@@ -163,7 +164,7 @@ class ContextPulseController:
         """
         required = {"version", "world_id", "cursor", "last_check_at", "contexts"}
         optional = {"observed_cursor", "paused", "held_contexts",
-                    "retained_attention", "pending_attention", "tick_runs"}
+                    "retained_attention", "pending_attention", "tick_runs", "activity_plans"}
         if (not isinstance(checkpoint, dict)
                 or set(checkpoint) - optional != required
                 or type(checkpoint.get("paused", False)) is not bool
@@ -180,6 +181,36 @@ class ContextPulseController:
         state.setdefault("retained_attention", {})
         state.setdefault("pending_attention", {})
         state.setdefault("tick_runs", {})
+        state.setdefault("activity_plans", {})
+        plans = state["activity_plans"]
+        if not isinstance(plans, dict) or len(plans) > 4096:
+            raise ValueError("invalid local activity plans")
+        for key, plan in plans.items():
+            if (not isinstance(plan, dict) or key != self._key(plan.get("center_id"))
+                    or type(plan.get("version")) is not int or plan["version"] < 1
+                    or type(plan.get("ordinal")) is not int or plan["ordinal"] < 0
+                    or not isinstance(plan.get("plan_id"), str)
+                    or not isinstance(plan.get("sourceEventId"), str)
+                    or not isinstance(plan.get("sourceActionId"), str)
+                    or not isinstance(plan.get("sourceTurnId"), str)):
+                raise ValueError("invalid local activity plan checkpoint")
+            if plan.get("options") != []:
+                activity_policy.validate_options(plan.get("options"))
+            selected = plan.get("selected")
+            if selected is not None:
+                if not isinstance(selected, dict):
+                    raise ValueError("invalid local activity selection")
+                option = next((o for o in plan["options"] if o["id"] == selected.get("id")), None)
+                if option is None or option["kind"] != selected.get("kind"):
+                    raise ValueError("activity selection has no original choice")
+                if selected["kind"] == "rest":
+                    self._checkpoint_time(selected.get("wake_at"))
+                    if type(selected.get("user_seq")) is not int or selected["user_seq"] < 0:
+                        raise ValueError("invalid rest wake cursor")
+                elif (type(selected.get("remaining_steps")) is not int
+                      or not 1 <= selected["remaining_steps"] <= option["max_steps"]
+                      or selected.get("activation_id") not in (None, f'{plan["plan_id"]}:{plan["ordinal"]}')):
+                    raise ValueError("invalid activity progress")
         if not isinstance(state["tick_runs"], dict) or len(state["tick_runs"]) > 4096:
             raise ValueError("invalid context pulse tick checkpoint")
         for key, run in state["tick_runs"].items():
@@ -307,6 +338,55 @@ class ContextPulseController:
             except _QuotaReached as exc:
                 raise TickError("background_budget_held", "Background allowance is held. Start again when allowance is available.") from exc
 
+    def request_intended_activity(self, *, activation_id: str, activity_id: str,
+                                  policy_version: int, instruction: str,
+                                  center_id: str | None = None,
+                                  policy_source: dict | None = None):
+        """Admit one already selected activity as an ordinary native SELF input.
+
+        The host supplies a stable activation identity, not a model-selected
+        capability. The original event retains the selection and its Work;
+        retries recover that event rather than dispatch another model call.
+        This boundary does not sample the activity policy or grant effects.
+        """
+        for name, value in (("activation_id", activation_id), ("activity_id", activity_id)):
+            if not isinstance(value, str) or not value.strip() or len(value) > 128:
+                raise ValueError(f"{name} must contain 1..128 characters")
+        if type(policy_version) is not int or policy_version < 1:
+            raise ValueError("policy_version must be a positive integer")
+        if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
+            raise ValueError("instruction must contain 1..16000 characters")
+        key = f"intended-activity-v1:{self.world_id}:{activation_id}"
+        selection = {"activation_id": activation_id, "activity_id": activity_id,
+                     "policy_version": policy_version}
+        if policy_source is not None:
+            selection["policy_source"] = deepcopy(policy_source)
+
+        def guard(conn):
+            if not self.config.enabled or self._state["paused"]:
+                raise TickError("background_paused", "Background activity is paused.")
+            if (not self._current_context(center_id)
+                    or self._key(center_id) in self._state["held_contexts"]):
+                raise TickError("context_held", "This activity's context is held or inactive.")
+            self._guard(conn)
+
+        with self.storage._lock:
+            try:
+                event = self.ledger.enqueue(
+                    world_id=self.world_id, flow=None, domain=CausalEventDomain.PULSE,
+                    kind=CausalEventKind.SPONTANEOUS, source=CausalEventSource.SELF,
+                    content=instruction, engram_id=self.subject(), center_id=center_id,
+                    metadata={"context_pulse": "intended_activity", "activity_selection": selection,
+                              "depth": 0}, idempotency_key=key,
+                    admission_guard=guard, runtime_fence=self.fence(),
+                )
+            except _QuotaReached as exc:
+                raise TickError("background_budget_held", "Background allowance is held.") from exc
+            if (event.center_id != center_id or event.content != instruction
+                    or event.metadata.get("activity_selection") != selection):
+                raise ValueError("activation identity already belongs to a different selection")
+            return event
+
     def request_provider_continuation(self, event, turn_id, *, round_slice=False):
         """Retain safe unfinished work with its confirmed state as SELF input."""
         from .autonomy import (PROVIDER_CONTINUATION_ORIENTATION,
@@ -405,6 +485,7 @@ class ContextPulseController:
             return {
                 "centerId": center_id,
                 "retained": state,
+                "activityPlan": deepcopy(self._state["activity_plans"].get(key)),
                 "operatorPaused": self._state["paused"],
                 "contextPaused": key in self._state["held_contexts"],
                 "backgroundEnabled": self.config.enabled,
@@ -465,7 +546,7 @@ class ContextPulseController:
         if self.attention_outcome is None or not self._state["pending_attention"]:
             return
         before = deepcopy(self._state)
-        winners: dict[str, tuple[dict, dict]] = {}
+        winners: dict[tuple[str, str], tuple[dict, dict]] = {}
         for request_id, pending in list(self._state["pending_attention"].items()):
             outcome = self.attention_outcome(pending)
             if outcome["state"] == "pending":
@@ -474,10 +555,11 @@ class ContextPulseController:
             if outcome["state"] == "succeeded":
                 # Ordered successful actions from one turn: the last hold or
                 # release wins, without being suppressed by its own revision.
-                winners[pending["key"]] = (pending, outcome)
-        for key, (pending, outcome) in winners.items():
+                lane = "plan" if pending["arguments"]["op"] in {"plan", "clear_plan"} else "thought"
+                winners[(pending["key"], lane)] = (pending, outcome)
+        for (key, lane), (pending, outcome) in winners.items():
             entry = self._state["retained_attention"].get(key, self._empty_attention())
-            if entry["revision"] != pending["revision"]:
+            if before["retained_attention"].get(key, self._empty_attention())["revision"] != pending["revision"]:
                 continue
             source = self.ledger.get_event(pending["sourceEventId"])
             if source is None or source.id != outcome["sourceEventId"]:
@@ -495,6 +577,9 @@ class ContextPulseController:
                     or (edited and self._checkpoint_time(edited) > source.created_at)):
                 continue
             args = pending["arguments"]
+            if lane == "plan":
+                self._adopt_activity_plan(key, pending)
+                continue
             entry.update(
                 note=args["note"] if args["op"] == "hold" else "",
                 drive=args["drive"] if args["op"] == "hold" else 0.0,
@@ -510,6 +595,186 @@ class ContextPulseController:
             except BaseException:
                 self._state = before
                 raise
+
+    def _adopt_activity_plan(self, key: str, pending: dict) -> None:
+        """The original settled attention action owns the policy revision."""
+        previous = self._state["activity_plans"].get(key)
+        if previous:
+            selection = previous.get("selected") or {}
+            event = self._activity_event(selection.get("activation_id"))
+            if event is not None and event.status is CausalEventStatus.QUEUED:
+                self.ledger.cancel_intended_activity(event.id, world_id=self.world_id,
+                                                     runtime_fence=self.fence())
+        if not previous and len(self._state["activity_plans"]) >= 4096:
+            raise ValueError("too many local activity plans")
+        self._state["activity_plans"][key] = {
+            "center_id": pending["centerId"],
+            "plan_id": hashlib.sha256(json.dumps([pending["scope"], pending["actionId"]],
+                                                   sort_keys=True).encode()).hexdigest(),
+            "version": previous["version"] + 1 if previous else 1,
+            "options": deepcopy(pending["arguments"].get("options", [])),
+            "sourceEventId": pending["sourceEventId"], "sourceActionId": pending["actionId"],
+            "sourceTurnId": pending["scope"]["turn_id"],
+            "ordinal": 0, "selected": None, "blocked": None, "lastWake": None,
+            "lastCompleted": None,
+        }
+
+    def _activity_event(self, activation_id):
+        if activation_id is None:
+            return None
+        return self.ledger.find_causal_event_by_idempotency(
+            self.world_id, f"intended-activity-v1:{self.world_id}:{activation_id}")
+
+    def _latest_user_seq(self, center_id):
+        return self.storage._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM causal_events WHERE world_id=? AND engram_id=? "
+            "AND center_id IS ? AND kind='stimulus' AND source='user'",
+            (self.world_id, self.subject(), center_id),
+        ).fetchone()[0]
+
+    def _wake_reason(self, plan, now):
+        selected = plan.get("selected") or {}
+        if selected.get("kind") != "rest":
+            return None
+        if self._latest_user_seq(plan["center_id"]) > selected["user_seq"]:
+            return "human_input"
+        if now >= self._checkpoint_time(selected["wake_at"]):
+            return "biological_clock"
+        return None
+
+    def _activity_terminal(self, root, selection):
+        """Follow only native continuation receipts; never replay a failed root.
+
+        A round slice or weekly allowance hold can leave an uncertain World
+        carrier even though the Kernel has retained safe continuation work.
+        The native runtime decides if and when that child can be admitted.
+        Persist its exact identity as the next observation point.
+        """
+        event = root
+        if selection.get("continuation_id"):
+            candidate = self.ledger.get_event(selection["continuation_id"])
+            if (candidate is not None and candidate.world_id == root.world_id
+                    and candidate.center_id == root.center_id and candidate.causal_id == root.causal_id
+                    and candidate.metadata.get("context_pulse") == "provider_continuation"):
+                event = candidate
+        while True:
+            if event.status in {CausalEventStatus.QUEUED, CausalEventStatus.RUNNING}:
+                return event, "pending"
+            if event.status is CausalEventStatus.SETTLED:
+                return event, "settled"
+            rows = self.storage._conn.execute(
+                "SELECT id, error_code FROM harness_turns WHERE event_id=? "
+                "ORDER BY started_at DESC, rowid DESC LIMIT 1", (event.id,),
+            ).fetchall()
+            if not rows or rows[0][1] not in {"autonomous_weekly_requests_exhausted",
+                    "autonomous_weekly_requests_paused", "autonomous_round_slice_complete"}:
+                return event, event.status.value
+            child = self.ledger.find_causal_event_by_idempotency(
+                self.world_id, f"provider-continuation-v1:{self.world_id}:{rows[0][0]}")
+            if (child is None or child.parent_event_id != event.id
+                    or child.causal_id != root.causal_id or child.center_id != root.center_id
+                    or child.metadata.get("context_pulse") != "provider_continuation"):
+                return event, "awaiting_native_continuation"
+            selection["continuation_id"] = child.id
+            event = child
+
+    def _advance_activity_plans(self, now: datetime) -> list[str]:
+        """Sample local intents inside the native tick; settle via its ledger.
+
+        Save the selected activity, sampled deadline and activation identity
+        before enqueue. A restart after enqueue but before further progress
+        finds that exact event, not another model call. Other local contexts
+        retain their normal Pulse dynamics.
+        """
+        ready = []
+        for key, plan in self._state["activity_plans"].items():
+            center = plan["center_id"]
+            if (not plan["options"] or (plan["blocked"] and plan["blocked"]["status"] != "awaiting_native_continuation")
+                    or not self._current_context(center)):
+                continue
+            if key in self._state["held_contexts"]:
+                continue
+            selected = plan["selected"]
+            if selected and selected["kind"] == "rest":
+                reason = self._wake_reason(plan, now)
+                if not reason:
+                    continue
+                plan["lastWake"] = {"reason": reason, "plannedAt": selected["wake_at"],
+                                    "observedAt": now.isoformat(), "activityId": selected["id"]}
+                plan["selected"] = None
+                self._save(now)
+                # Let an already queued foreground turn or incoming local
+                # computation run before selecting another activity.
+                continue
+            if selected and selected["activation_id"] is not None:
+                event = self._activity_event(selected["activation_id"])
+                if event is not None:
+                    terminal, status = self._activity_terminal(event, selected)
+                    if status == "pending":
+                        plan["blocked"] = None
+                        self._save(now)
+                        continue
+                    if status != "settled":
+                        plan["blocked"] = {"status": status, "eventId": terminal.id}
+                        self._save(now)
+                        continue
+                    if self._open(center):
+                        continue
+                    plan["blocked"] = None
+                    plan["lastCompleted"] = {"rootEventId": event.id, "terminalEventId": terminal.id,
+                                             "activityId": selected["id"]}
+                    selected["remaining_steps"] -= 1
+                    selected["activation_id"] = None
+                    selected.pop("continuation_id", None)
+                    if not selected["remaining_steps"]:
+                        plan["selected"] = None
+                    self._save(now)
+                    continue
+            if self._open(center) or not self._ready(center, now):
+                continue
+            if plan["selected"] is None:
+                plan["selected"] = activity_policy.sample(plan["options"], now,
+                                                           self._latest_user_seq(center))
+                self._save(now)
+            selected = plan["selected"]
+            if selected["kind"] == "rest":
+                continue
+            if selected["activation_id"] is None:
+                plan["ordinal"] += 1
+                selected["activation_id"] = f'{plan["plan_id"]}:{plan["ordinal"]}'
+                self._save(now)
+            ready.append(key)
+        return ready
+
+    def _admit_activity_plan(self, key: str) -> bool:
+        plan = self._state["activity_plans"][key]
+        selected = plan["selected"]
+        option = next(o for o in plan["options"] if o["id"] == selected["id"])
+        try:
+            self.request_intended_activity(
+                activation_id=selected["activation_id"], activity_id=selected["id"],
+                policy_version=plan["version"], instruction=option["instruction"],
+                center_id=plan["center_id"],
+                policy_source={k: plan[k] for k in ("sourceEventId", "sourceActionId", "sourceTurnId")},
+            )
+        except TickError as error:
+            if error.code not in {"background_budget_held", "background_paused", "context_held"}:
+                raise
+            return error.code != "background_budget_held"
+        return True
+
+    def _last_background_admission(self, center_id: str | None) -> int:
+        # Original causal admission sequence survives restart, policy changes
+        # and foreground messages. Never give a recently served local context
+        # precedence just because its plan happens to be first in a JSON map.
+        return self.storage._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM causal_events WHERE world_id = ? "
+            "AND center_id IS ? AND kind IN ('spontaneous', 'propagation') "
+            "AND (json_extract(metadata, '$.context_pulse') IN "
+            "('reentry', 'first_departure', 'provider_continuation', 'intended_activity') "
+            "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL)",
+            (self.world_id, center_id),
+        ).fetchone()[0]
 
     def _current_context(self, center_id: str | None, *, retain_paused: bool = False) -> bool:
         """Check body membership separately from permission to execute.
@@ -557,7 +822,7 @@ class ContextPulseController:
         return (
             "FROM causal_events WHERE world_id = ? "
             "AND kind IN ('spontaneous', 'propagation') "
-            "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'first_departure', 'provider_continuation') "
+            "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'first_departure', 'provider_continuation', 'intended_activity') "
             "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL) "
             "AND julianday(created_at) >= julianday(?)"
         )
@@ -606,7 +871,7 @@ class ContextPulseController:
             "AND result.kind = 'assistant_result' AND result.status = 'settled' "
             "WHERE root.world_id = ? "
             "AND ((root.kind IN ('spontaneous', 'propagation') "
-            "AND (json_extract(root.metadata, '$.context_pulse') IN ('reentry', 'first_departure', 'provider_continuation') "
+            "AND (json_extract(root.metadata, '$.context_pulse') IN ('reentry', 'first_departure', 'provider_continuation', 'intended_activity') "
             "OR json_extract(root.metadata, '$.context_connection_id') IS NOT NULL)) "
             "OR (root.kind = 'pulse' AND json_extract(root.metadata, '$.context_pulse') = 'convergence')) "
             "AND root.status <> 'reconciled' "
@@ -700,6 +965,10 @@ class ContextPulseController:
             return "context_inactive"
         if self._key(center_id) in self._state["held_contexts"]:
             return "attention_held"
+        plan = self._state["activity_plans"].get(self._key(center_id))
+        if (plan and (plan.get("selected") or {}).get("kind") == "rest"
+                and not self._wake_reason(plan, now)):
+            return "activity_rest"
         entry = self._state["contexts"].get(self._key(center_id))
         settled_at = datetime.fromisoformat(entry["settled_at"]) if entry else None
         # Workers may settle after the observation pass and before this tick's
@@ -788,7 +1057,7 @@ class ContextPulseController:
         """
         if (event.engram_id == self.subject() and
                 (event.metadata.get("context_connection_id") or
-                 event.metadata.get("context_pulse") in {"reentry", "convergence", "first_departure", "provider_continuation"})):
+                 event.metadata.get("context_pulse") in {"reentry", "convergence", "first_departure", "provider_continuation", "intended_activity"})):
             return self._factors(event.center_id)[1]
         return 1.0
 
@@ -1050,7 +1319,7 @@ class ContextPulseController:
         if event.event_id is None:
             return None
         fact = self.ledger.get_event(event.event_id)
-        if fact is None or not (fact.metadata.get("context_pulse") in {"reentry", "convergence", "first_departure", "provider_continuation"}
+        if fact is None or not (fact.metadata.get("context_pulse") in {"reentry", "convergence", "first_departure", "provider_continuation", "intended_activity"}
                                 or fact.metadata.get("context_connection_id")):
             return None
         if not self.config.enabled:
@@ -1224,9 +1493,9 @@ class ContextPulseController:
                 if elapsed < self.config.check_interval_seconds:
                     return
             self._state["last_check_at"] = now.isoformat()
+            ready_plans = self._advance_activity_plans(now)
             token_window = self._token_window(now)
-            if (self.config.spontaneous_rate == 0
-                    or self._used(now) >= self.config.max_background_pulses_per_hour
+            if (self._used(now) >= self.config.max_background_pulses_per_hour
                     or (token_window is not None
                         and token_window["remaining"] < self.config.background_provider_token_reservation)):
                 self._save(now)
@@ -1234,11 +1503,26 @@ class ContextPulseController:
             if inhibition_changed:
                 graph = self.connections.snapshot(now=now)
             inhibition_by_center = {trace["center_id"]: trace["level"] for trace in graph["inhibition"]}
-            # Oldest eligible local result gets first opportunity; newly
-            # settled results move to the end instead of monopolizing budget.
-            entries = sorted(self._state["contexts"].values(), key=lambda item: (item["settled_at"], item["center_id"] or ""))
-            for entry in entries:
-                center_id = entry["center_id"]
+            # Planned and ordinary local activity compete for the same fresh
+            # admission opportunities. Preserve the old ordinary-only ordering
+            # when no plan is ready. Use durable service order when both lanes
+            # compete; foreground work does not count as background service.
+            entries = [(key, entry["center_id"], entry["settled_at"], entry)
+                       for key, entry in self._state["contexts"].items()
+                       if self.config.spontaneous_rate > 0
+                       and not self._state["activity_plans"].get(key, {}).get("options")]
+            entries.extend((key, self._state["activity_plans"][key]["center_id"],
+                            self._state["contexts"].get(key, {}).get("settled_at", ""), None)
+                           for key in ready_plans)
+            if ready_plans:
+                entries.sort(key=lambda item: (self._last_background_admission(item[1]), item[2], item[1] or ""))
+            else:
+                entries.sort(key=lambda item: (item[2], item[1] or ""))
+            for key, center_id, _, entry in entries:
+                if entry is None:
+                    if not self._admit_activity_plan(key):
+                        break
+                    continue
                 inhibition = inhibition_by_center.get(center_id, 0.0)
                 if not self._ready(center_id, now, inhibition=inhibition) or self._open(center_id):
                     continue
@@ -1284,7 +1568,7 @@ class ContextPulseController:
             recent = self.storage._conn.execute(
                 "SELECT id, center_id, kind, status, created_at, parent_event_id FROM causal_events "
                 "WHERE world_id = ? AND kind IN ('spontaneous', 'propagation', 'pulse') "
-                "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'convergence', 'first_departure', 'provider_continuation') "
+                "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'convergence', 'first_departure', 'provider_continuation', 'intended_activity') "
                 "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL) "
                 "ORDER BY seq DESC LIMIT 20", (self.world_id,),
             ).fetchall()
@@ -1301,7 +1585,7 @@ class ContextPulseController:
                 "MIN(CASE WHEN status = 'queued' THEN seq END) "
                 "FROM causal_events WHERE world_id = ? AND status IN ('queued', 'running') "
                 "AND kind IN ('spontaneous', 'propagation', 'pulse') "
-                "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'convergence', 'first_departure', 'provider_continuation') "
+                "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'convergence', 'first_departure', 'provider_continuation', 'intended_activity') "
                 "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL) "
                 "GROUP BY center_id",
                 (self.world_id,),
@@ -1386,4 +1670,5 @@ class ContextPulseController:
                 "queueByContext": queue_by_context,
                 "recentActivations": activations,
                 "tickRuns": [deepcopy(run) for run in self._state["tick_runs"].values()],
+                "activityPlans": deepcopy(list(self._state["activity_plans"].values())),
             }
