@@ -1577,7 +1577,8 @@ class ContextPulseController:
             graph = self.connections.snapshot(now=now)
             inhibition_by_center = {trace["center_id"]: trace["level"] for trace in graph["inhibition"]}
             recent = self.storage._conn.execute(
-                "SELECT id, center_id, kind, status, created_at, parent_event_id FROM causal_events "
+                "SELECT id, center_id, kind, status, created_at, parent_event_id, "
+                "json_extract(metadata, '$.activity_selection') FROM causal_events "
                 "WHERE world_id = ? AND kind IN ('spontaneous', 'propagation', 'pulse') "
                 "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'convergence', 'first_departure', 'provider_continuation', 'intended_activity') "
                 "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL) "
@@ -1639,6 +1640,18 @@ class ContextPulseController:
             # complete durable per-context backlog and its oldest-event gate.
             for row in recent:
                 item = dict(zip(("eventId", "centerId", "kind", "status", "createdAt", "sourceEventId"), row))
+                # Read the distribution from the original admission, not the
+                # current plan, which may have completed or been replaced.
+                if row[6]:
+                    selection = json.loads(row[6])
+                    preference = selection.get("outcome_preference")
+                    if preference is not None:
+                        item["ratedActivitySelection"] = {
+                            "activityId": selection["activity_id"],
+                            "prior": preference["prior"],
+                            "probabilities": preference["probabilities"],
+                            "evidenceCount": len(preference["evidence"]),
+                        }
                 if item["status"] == "queued":
                     event = self.ledger.get_event(item["eventId"])
                     item["deferredReason"] = self.deferred_reason(PulseEvent.from_causal_event(event), now)

@@ -468,4 +468,23 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         else:
             assert "outcome_preference" not in receipt
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        root_id = roots[0].id
+        expected_projection = ({
+            "activityId": receipt["activity_id"], "prior": preference["prior"],
+            "probabilities": preference["probabilities"],
+            "evidenceCount": len(preference["evidence"]),
+        } if rating == "explicit" else None)
+        assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
+        eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
+        observed = next(a for a in client.get("/api/pulse").json()["recentActivations"]
+                        if a["eventId"] == root_id)
+        assert observed.get("ratedActivitySelection") == expected_projection
         assert (tmp_path / "workspace" / "rated-source.md").read_bytes() == b"Verified source: 42.\n"
+    with TestClient(app(posture=True), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        observed = next(a for a in client.get("/api/pulse").json()["recentActivations"]
+                        if a["eventId"] == root_id)
+        assert observed["pageId"] == target
+        assert observed.get("ratedActivitySelection") == expected_projection
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected

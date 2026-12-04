@@ -312,6 +312,12 @@ export type PulseActivation = {
   sourceCenterId: string | null;
   sourcePageId: string | null;
   deferredReason: string | null;
+  ratedActivitySelection?: {
+    activityId: string;
+    prior: Record<string, number>;
+    probabilities: Record<string, number>;
+    evidenceCount: number;
+  };
 };
 
 export type PulseRetainedAttention = {

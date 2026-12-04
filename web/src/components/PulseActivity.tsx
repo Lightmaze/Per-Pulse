@@ -451,6 +451,14 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
               : <span>{nameFor(activity.sourcePageId, activity.sourceCenterId)}</span>}
               <span className="pulse-activity-identity" title={activity.sourceEventId}>{t('pulse.source', { id: shortId(activity.sourceEventId) })}</span>
             </span> : null}
+            {activity.pageId === pageId && activity.ratedActivitySelection ? <details className="pulse-activity-disclosure">
+              <summary>{t('pulse.ratedSelection', { id: activity.ratedActivitySelection.activityId, count: activity.ratedActivitySelection.evidenceCount })}</summary>
+              <ul className="pulse-activity-list">{Object.entries(activity.ratedActivitySelection.probabilities).map(([id, probability]) =>
+                <li key={id} className="pulse-activity-detail">{t('pulse.ratedProbability', {
+                  id, prior: (100 * (activity.ratedActivitySelection!.prior[id] ?? 0)).toFixed(1),
+                  probability: (100 * probability).toFixed(1),
+                })}</li>)}</ul>
+            </details> : null}
             <span className="pulse-activity-identity" title={activity.eventId}>{t('pulse.event', { id: shortId(activity.eventId) })}</span>
           </li>)}
         </ol>}
