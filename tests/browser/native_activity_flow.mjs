@@ -225,10 +225,21 @@ try {
   const sourceActivity = await wait(() => activationFor(ratedSource), Boolean, 'source activity settled');
   await pausePractice();
   await openActivity();
-  await learnedPage.getByRole('button', { name: 'Rated review source · Open result', exact: true }).click();
+  // An intended activity has a real SELF input message, unlike an empty
+  // autonomous departure. The Activity link may open that input, while the
+  // separately verified result is the assistant message we must actually rate.
+  const recent = learnedPage.getByRole('region', { name: 'Recent activity', exact: true });
+  const sourceRow = recent.locator('li').filter({ has: learnedPage.locator('.pulse-activity-identity[title=' + JSON.stringify(sourceActivity.eventId) + ']') });
+  const sourceLink = sourceActivity.messageId === sourceActivity.eventId ? 'Open local message' : 'Open result';
+  await sourceRow.getByRole('button', { name: 'Rated review source · ' + sourceLink, exact: true }).click();
+  await learnedPage.getByRole('heading', { name: 'Rated review source', exact: true }).waitFor();
+  const sourceResult = (await get('/api/pages/' + ratedSource)).messages.find(m => m.id === sourceActivity.resultMessageId);
+  assert.equal(sourceResult?.role, 'assistant');
+  assert.equal(sourceResult?.status, 'settled');
   await learnedPage.locator('#message-' + sourceActivity.resultMessageId).getByRole('button', { name: 'Save example', exact: true }).click();
   const editor = learnedPage.getByRole('dialog', { name: 'Save example', exact: true });
   await editor.getByRole('textbox', { name: 'Example name', exact: true }).fill('Rated source result');
+  await editor.getByRole('textbox', { name: 'Original passage', exact: true }).fill(sourceResult.content);
   await editor.getByRole('button', { name: 'Save example', exact: true }).click();
   const lesson = learnedPage.locator('.lesson').filter({ has: learnedPage.getByRole('heading', { name: 'Rated source result', exact: true }) });
   await lesson.waitFor();
