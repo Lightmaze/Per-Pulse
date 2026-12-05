@@ -62,12 +62,17 @@ def learning_decider(directory):
         if "BROWSER_RATE_REST" in text and not results:
             return "attention", {"op": "plan", "options": [
                 work("review", "ACTIVITY_BROWSER_REVIEW"), dict(rest(300), weight=3)]}
-        if "BROWSER_RATE_TARGET" in text and not results:
-            return "attention", {"op": "plan", "options": [
-                work("review", "ACTIVITY_BROWSER_REVIEW"),
-                work("fallback", "ACTIVITY_BROWSER_FALLBACK"),
-                dict(rest(60), weight=0)]}
-        if "ACTIVITY_BROWSER_REVIEW" in text:
+        if "BROWSER_RATE_TARGET" in text:
+            if not results:
+                return "posture", {"op": "find", "query": "Rated source result"}
+            if len(results) == 1:
+                source = results[0]["output"]["experiences"][0]
+                return "attention", {"op": "plan", "options": [
+                    dict(work("recheck", "ACTIVITY_BROWSER_RECHECK"),
+                         rated_experience_id=source["id"]),
+                    work("fallback", "ACTIVITY_BROWSER_FALLBACK"),
+                    dict(rest(60), weight=0)]}
+        if "ACTIVITY_BROWSER_REVIEW" in text or "ACTIVITY_BROWSER_RECHECK" in text:
             if source_phase and not results:
                 return "mutate_file", {"path": "rated-browser-source.md",
                                        "expected_digest": None,
@@ -131,6 +136,14 @@ if __name__ == "__main__":
             roots = runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
             return {"requests": len(requests), "world": runtime.world_id,
                     "subject": runtime.continuity_engram_id,
+                    "admissions": [{"id": event.id, "center": event.center_id,
+                                    "status": event.status.value,
+                                    "lane": event.metadata.get("context_pulse"),
+                                    "connection": event.metadata.get("context_connection_id")}
+                                   for event in roots
+                                   if event.metadata.get("context_pulse") in
+                                   {"reentry", "first_departure", "provider_continuation", "intended_activity"}
+                                   or event.metadata.get("context_connection_id")],
                     "roots": [{"id": event.id, "center": event.center_id,
                                "subject": event.engram_id, "status": event.status.value,
                                "selection": event.metadata["activity_selection"]}

@@ -195,14 +195,25 @@ try {
   await learnedPage.goto(base);
   const openActivity = () => learnedPage.getByRole('button', { name: 'Activity', exact: true }).click();
   const closeDialog = () => learnedPage.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  // Weekly spending permission and native admission are separate controls.
+  // Stage each next plan while admission is held, then use the real practice
+  // UI before releasing the hold. Disabling spending alone can still leave
+  // an unrelated queued admission in the rolling hourly window.
+  const setBackgroundPaused = async paused => {
+    const response = await fetch(base + '/api/pulse', { method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) });
+    assert.ok(response.ok, await response.text());
+  };
   const resumePractice = async () => {
     await openActivity();
     await learnedPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('20');
     await learnedPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
     await learnedPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).waitFor();
     await closeDialog();
+    await setBackgroundPaused(false);
   };
   const pausePractice = async () => {
+    await setBackgroundPaused(true);
     await openActivity();
     await learnedPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).click();
     await learnedPage.getByText('Autonomous model requests are disabled.', { exact: true }).waitFor();
@@ -215,6 +226,13 @@ try {
     await learnedPage.getByRole('button', { name: 'Create page', exact: true }).click();
     await learnedPage.getByRole('heading', { name: title, exact: true }).waitFor();
     return decodeURIComponent(new URL(learnedPage.url()).pathname.split('/').pop());
+  };
+  const stagedPlan = async id => {
+    const plan = await wait(async () => (await get('/api/pulse')).activityPlans.find(p => p.pageId === id),
+      p => p?.options?.length > 0, 'foreground plan is durable before resume');
+    assert.equal(plan.selected, null);
+    await wait(() => get('/api/pages/' + id), p => p.page.status === 'idle', 'plan-setting turn settles');
+    return plan;
   };
   const activationFor = async id => (await get('/api/pulse')).recentActivations.find(a =>
     a.pageId === id && a.status === 'settled' && a.resultMessageId);
@@ -237,8 +255,10 @@ try {
     await wait(() => fetch(base + '/api/health'), value => value.ok, 'same learning World restart');
     await learnedPage.goto(url);
   };
-  await resumePractice();
+  await setBackgroundPaused(true);
   const ratedSource = await newWork('Rated review source', 'BROWSER_RATE_SOURCE');
+  await stagedPlan(ratedSource);
+  await resumePractice();
   const ratedSourceUrl = learnedPage.url();
   const sourceActivity = await wait(() => activationFor(ratedSource), Boolean, 'source activity settled');
   await restAfterWork(ratedSource, 1);
@@ -279,13 +299,24 @@ try {
   await clearPlan(ratedSource, 'Rated review source');
   await reopenLearning(ratedSourceUrl);
   assert.equal((await get('/__activity/status')).world, beforeRating.world);
-  await resumePractice();
   const reviewed = await newWork('Learned review', 'BROWSER_RATE_TARGET');
   const reviewedUrl = learnedPage.url();
+  const linkedPlan = await stagedPlan(reviewed);
+  assert.equal(linkedPlan.options[0].rated_experience_id, rated.id);
+  assert.equal(linkedPlan.options[0].id, 'recheck');
+  assert.equal(linkedPlan.options[0].instruction, 'ACTIVITY_BROWSER_RECHECK');
+  await resumePractice();
   const learnedActivity = await wait(() => activationFor(reviewed), Boolean, 'rated later activity settled');
-  assert.equal(learnedActivity.ratedActivitySelection.activityId, 'review');
-  assert.equal(learnedActivity.ratedActivitySelection.prior.review, .5);
-  assert.ok(learnedActivity.ratedActivitySelection.probabilities.review > .623);
+  assert.equal(learnedActivity.ratedActivitySelection.activityId, 'recheck');
+  assert.equal(learnedActivity.ratedActivitySelection.prior.recheck, .5);
+  assert.ok(learnedActivity.ratedActivitySelection.probabilities.recheck > .623);
+  const learnedRoot = (await get('/__activity/status')).roots.find(r => r.id === learnedActivity.eventId);
+  const linkedEvidence = learnedRoot.selection.outcome_preference.evidence[0];
+  assert.equal(linkedEvidence.match_kind, 'model_linked_experience');
+  assert.equal(linkedEvidence.source_activity_id, 'review');
+  assert.equal(linkedEvidence.activity_id, 'recheck');
+  assert.equal(linkedEvidence.experience_id, rated.id);
+  assert.equal(linkedEvidence.root_event_id, sourceActivity.eventId);
   assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
   assert.equal(learnedActivity.ratedActivitySelection.evidenceCount, 1);
   await restAfterWork(reviewed, 2);
@@ -293,9 +324,9 @@ try {
   await clearPlan(reviewed, 'Learned review');
   const historical = async () => {
     await openActivity();
-    await learnedPage.getByText('Selected review using 1 rated outcomes', { exact: true }).click();
-    const probability = learnedActivity.ratedActivitySelection.probabilities.review;
-    await learnedPage.getByText('review: 50.0% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
+    await learnedPage.getByText('Selected recheck using 1 rated outcomes', { exact: true }).click();
+    const probability = learnedActivity.ratedActivitySelection.probabilities.recheck;
+    await learnedPage.getByText('recheck: 50.0% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
     await closeDialog();
   };
   await historical();
@@ -313,9 +344,10 @@ try {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), message.reportedArtifact.sha256);
   };
   await downloadResult(reviewed, 'rated-browser-review.md', 'Reviewed source: 42.\n');
-  await resumePractice();
   const resting = await newWork('Rated local rest', 'BROWSER_RATE_REST');
   const restingUrl = learnedPage.url();
+  await stagedPlan(resting);
+  await resumePractice();
   const restingPlan = () => get('/api/pulse').then(v => v.activityPlans.find(p => p.pageId === resting));
   const sampledRest = await wait(restingPlan, p => p?.selected?.kind === 'rest', 'rated rest selected');
   const restPreference = sampledRest.selected.outcome_preference;
@@ -323,6 +355,12 @@ try {
   assert.ok(restPreference.probabilities.rest < .75);
   assert.equal(restPreference.evidence.length, 1);
   await pausePractice();
+  // Establish the second model-proposed applicability relation before
+  // withdrawal. Restart and draw only after the original rating is revoked.
+  const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
+  const fallbackUrl = learnedPage.url();
+  const fallbackPlan = await stagedPlan(fallback);
+  assert.deepEqual(fallbackPlan.options, linkedPlan.options);
   await reopenLearning(ratedSourceUrl);
   await learnedPage.getByRole('button', { name: 'Settings', exact: true }).click();
   await learnedPage.getByRole('button', { name: 'View this page’s experience', exact: true }).click();
@@ -358,9 +396,12 @@ try {
   // consumed admission. Leave capacity for the final withdrawal control.
   const beforeFallback = (await get('/api/pulse')).budget;
   assert.equal(beforeFallback.limit, 4);
-  assert.ok(beforeFallback.remaining >= 1, JSON.stringify(beforeFallback));
+  assert.ok(beforeFallback.remaining >= 1, JSON.stringify({
+    budget: beforeFallback, ledger: await get('/__activity/status'),
+  }));
+  await learnedPage.goto(fallbackUrl);
+  assert.deepEqual((await stagedPlan(fallback)).options, linkedPlan.options);
   await resumePractice();
-  const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
   const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
   assert.ok(!fallbackActivity.ratedActivitySelection);
   await restAfterWork(fallback, 3);
@@ -373,7 +414,7 @@ try {
   assert.equal((await get('/__activity/status')).subject, beforeRating.subject);
   await learnedPage.close();
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: 1, journey: 'original activity rating through browser, later sampled review and Home download, clear plan, restart, withdrawal, fallback file and immutable history',
+  console.log(JSON.stringify({ passed: 1, journey: 'original activity rating through browser, Posture discovery, rephrased sampled work and Home download, pre-draw withdrawal, restart, fallback file and immutable history',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
   console.log(JSON.stringify({ passed: 1, journey: 'visible local plan, original source and persisted wake, sibling isolation, native foreground wake, revised activity, allowance, cross-Work file and Home download after restart',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
