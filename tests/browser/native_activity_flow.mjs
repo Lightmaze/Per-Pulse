@@ -333,6 +333,14 @@ try {
   assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
   assert.equal(learnedActivity.ratedActivitySelection.evidenceCount, 1);
   await restAfterWork(reviewed, 2);
+  // Home receives the Work report as its own SELF stimulus. A visible
+  // report card may still be queued or running. Let the original Home
+  // turn finish before disabling spending, rather than accidentally
+  // creating a safe provider continuation for that unrelated turn.
+  await wait(() => get('/api/pages/home'), v => v.page.status === 'idle' &&
+    v.messages.some(m => m.sourcePageId === reviewed &&
+      m.reportedArtifact?.path === 'rated-browser-review.md' && m.status === 'settled'),
+    'Home consumes the original review report before Pause');
   await pausePractice();
   await clearPlan(reviewed, 'Learned review');
   const historical = async () => {

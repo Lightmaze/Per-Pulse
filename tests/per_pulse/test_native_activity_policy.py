@@ -368,7 +368,8 @@ def test_two_local_plans_share_new_allowance_after_restart(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("rating", ["explicit", "ordinary", "withdrawn", "changed-purpose", "harmful-rest",
-                                    "linked", "linked-withdrawn", "linked-unrated", "linked-private"])
+                                    "linked", "linked-withdrawn", "linked-unrated", "linked-private",
+                                    "linked-revised"])
 def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypatch, rating):
     """An actual rated result changes a later draw, not an already selected activity."""
     original = activity_policy.sample
@@ -487,6 +488,27 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
                 assert not any(e["id"] == record["id"] for e in
                     client.get(f"/api/pages/{target}/posture").json()["experiences"])
                 assert local_plan(client, target_center)["options"][0]["rated_experience_id"] == record["id"]
+        if rating == "linked-revised":
+            # The saved plan names the first example, but a later judgment
+            # of the very same original result must govern the next draw.
+            _settled(client, target)
+            duplicate = client.post(f"/api/pages/{source}/posture/examples", json={
+                "sourceMessageId": answer_id, "title": "Reconsidered original result",
+                "excerpt": answer.content,
+            })
+            assert duplicate.status_code == 201, duplicate.text
+            replacement = duplicate.json()["experience"]
+            assert replacement["id"] != record["id"]
+            rerated = client.post(
+                f"/api/pages/{source}/posture/experiences/{replacement['id']}/feedback", json={
+                    "expectedRevision": replacement["revision"], "verdict": "harmful",
+                    "evidence": "The same source is now judged inappropriate for this purpose.",
+                    "resultMessageId": answer_id, "resultOnly": True, "activityOutcome": True,
+                })
+            assert rerated.status_code == 200, rerated.text
+            latest = rerated.json()["experience"]["feedback"][-1]
+            assert latest["created_at"] > revised["feedback"][-1]["created_at"]
+            assert local_plan(client, target_center)["options"][0]["rated_experience_id"] == record["id"]
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
         historical_rest = None
         if rating == "harmful-rest":
@@ -549,6 +571,16 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         elif rating == "harmful-rest":
             preference = receipt["outcome_preference"]
             assert preference["probabilities"]["rest"] > .623
+        elif rating == "linked-revised":
+            preference = receipt["outcome_preference"]
+            assert preference["prior"][target_id] == .5
+            assert preference["probabilities"][target_id] < .377
+            assert len(preference["evidence"]) == 1
+            evidence = preference["evidence"][0]
+            assert evidence["feedback_id"] == latest["id"]
+            assert evidence["experience_id"] == replacement["id"]
+            assert evidence["applicability_experience_id"] == record["id"]
+            assert evidence["root_event_id"] == completed["rootEventId"]
         else:
             assert "outcome_preference" not in receipt
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
@@ -557,7 +589,7 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             "activityId": receipt["activity_id"], "prior": preference["prior"],
             "probabilities": preference["probabilities"],
             "evidenceCount": len(preference["evidence"]),
-        } if learned else None)
+        } if learned or rating == "linked-revised" else None)
         assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
         eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
         observed = next(a for a in client.get("/api/pulse").json()["recentActivations"]
