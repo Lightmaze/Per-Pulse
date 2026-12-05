@@ -19,6 +19,7 @@ def validate_options(options):
     if not isinstance(options, list) or not 1 <= len(options) <= 16:
         raise ValueError("activity plan requires 1..16 choices")
     seen = set()
+    rated_experiences = set()
     for option in options:
         if not isinstance(option, dict) or option.get("kind") not in LIMITS:
             raise ValueError("activity kind must be work or rest")
@@ -27,6 +28,13 @@ def validate_options(options):
         expected = {"id", "kind", "weight", low, high}
         if kind == "work":
             expected.add("instruction")
+        if kind == "work" and "rated_experience_id" in option:
+            expected.add("rated_experience_id")
+            reference = option["rated_experience_id"]
+            if (not isinstance(reference, str) or not reference.strip()
+                    or len(reference) > 128 or reference in rated_experiences):
+                raise ValueError("rated experience IDs must be nonempty and unique within a plan")
+            rated_experiences.add(reference)
         if set(option) != expected:
             raise ValueError("activity choice has unexpected or missing fields")
         name = option["id"]
