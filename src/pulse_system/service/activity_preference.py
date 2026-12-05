@@ -38,8 +38,11 @@ def choose_weights(runtime, center_id, options, now):
     # A model may explicitly relate a visible rated experience to a new work
     # choice. This is a proposed applicability relation, not a new rating.
     # Exact matches retain precedence; never count the same root twice.
-    references = {o["rated_experience_id"]: o["id"] for o in options
-                  if o["kind"] == "work" and o["weight"] > 0 and "rated_experience_id" in o}
+    references = {}
+    for option in options:
+        if (option["kind"] == "work" and option["weight"] > 0
+                and "rated_experience_id" in option):
+            references.setdefault(option["rated_experience_id"], []).append(option["id"])
     exact = {pair: pair[0] for pair in candidates}
     reference_marks = ",".join("?" for _ in references)
     link = "NULL"
@@ -121,9 +124,10 @@ def choose_weights(runtime, center_id, options, now):
         if target is None:
             # Ambiguous links from two different choices to one root
             # are not a reason to arbitrarily favor one of those choices.
-            target = references.get(first_link) if first_link == last_link else None
-            if target is None:
+            targets = references.get(first_link, []) if first_link == last_link else []
+            if len(targets) != 1:
                 continue
+            target = targets[0]
             linked[feedback["id"]] = {"match_kind": "model_linked_experience",
                                       "source_activity_id": source["activity_id"],
                                       "applicability_experience_id": first_link}
