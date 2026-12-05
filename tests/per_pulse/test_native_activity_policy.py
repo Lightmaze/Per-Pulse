@@ -179,8 +179,7 @@ def test_replacing_policy_cancels_only_queued_previous_activation(tmp_path, monk
     [dict(rest(1), weight=0)], [rest(1), rest(1)], [dict(rest(1), max_seconds=86401)],
     [dict(rest(1), rated_experience_id="x")],
     [dict(work("x", "test"), rated_experience_id="")],
-    [dict(work("x", "test"), rated_experience_id="same"),
-     dict(work("y", "other"), rated_experience_id="same")]])
+    [dict(work("x", "test"), rated_experience_id="x" * 129)]])
 def test_policy_validation(options):
     with pytest.raises(ValueError):
         activity_policy.validate_options(options)
@@ -369,7 +368,7 @@ def test_two_local_plans_share_new_allowance_after_restart(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("rating", ["explicit", "ordinary", "withdrawn", "changed-purpose", "harmful-rest",
                                     "linked", "linked-withdrawn", "linked-unrated", "linked-private",
-                                    "linked-revised"])
+                                    "linked-revised", "linked-shared", "linked-shared-exact"])
 def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypatch, rating):
     """An actual rated result changes a later draw, not an already selected activity."""
     original = activity_policy.sample
@@ -378,7 +377,10 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         lambda options, now, seq: original(options, now, seq, random.Random(0 if wake_requested else 5)))
     phase = "source"
     linked = rating.startswith("linked")
-    target_id = "recheck" if linked else "review"
+    shared = rating in ("linked-shared", "linked-shared-exact")
+    exact_shared = rating == "linked-shared-exact"
+    target_id = "recheck" if linked and not exact_shared else "review"
+    target_instruction = "ACTIVITY_RECHECK" if linked and not exact_shared else "ACTIVITY_REVIEW"
     rated_outcome = rating not in ("ordinary", "linked-unrated")
     def decide(text, results):
         if "SET_SOURCE_PLAN" in text and not results:
@@ -390,9 +392,12 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
                 return "posture", {"op": "find", "query": "Reviewed original result"}
             if len(results) == 1:
                 source = results[0]["output"]["experiences"][0]
+                fallback = work("fallback", "ACTIVITY_FALLBACK")
+                if shared:
+                    fallback["rated_experience_id"] = source["id"]
                 return "attention", {"op": "plan", "options": [
-                    dict(work(target_id, "ACTIVITY_RECHECK"), rated_experience_id=source["id"]),
-                    work("fallback", "ACTIVITY_FALLBACK"), dict(rest(60), weight=0)]}
+                    dict(work(target_id, target_instruction), rated_experience_id=source["id"]),
+                    fallback, dict(rest(60), weight=0)]}
         if "SET_TARGET_PLAN" in text and not results:
             instruction = "ACTIVITY_OTHER_PURPOSE" if rating == "changed-purpose" else "ACTIVITY_REVIEW"
             if rating == "harmful-rest":
@@ -472,7 +477,9 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         planned = eventually(lambda: local_plan(client, target_center), bool)
         if linked:
             assert planned["options"][0]["rated_experience_id"] == record["id"]
-            assert planned["options"][0]["instruction"] == "ACTIVITY_RECHECK"
+            assert planned["options"][0]["instruction"] == target_instruction
+            if shared:
+                assert planned["options"][1]["rated_experience_id"] == record["id"]
         if rating in ("linked-withdrawn", "linked-private"):
             # The plan already contains the source identity. Revalidate both
             # activity rating withdrawal and a change to local-only scope at
@@ -546,7 +553,7 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         eventually(lambda: client.get("/api/pages/home").json(),
             lambda v: any(m.get("reportedArtifact") and m.get("sourcePageId") == target
                           for m in v["messages"]), timeout=20)
-        learned = rating in ("explicit", "harmful-rest", "linked")
+        learned = rating in ("explicit", "harmful-rest", "linked", "linked-shared-exact")
         expected = b"Reviewed source: 42.\n" if learned else b"Fallback result.\n"
         artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"]
                         if a["path"] == "rated-result.md")
@@ -556,14 +563,18 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         assert len(roots) == 1
         receipt = roots[0].metadata["activity_selection"]
         assert receipt["activity_id"] == (target_id if learned else "fallback")
-        if rating in ("explicit", "linked"):
+        if rating in ("explicit", "linked", "linked-shared-exact"):
             preference = receipt["outcome_preference"]
             assert preference["prior"][target_id] == .5
             assert preference["probabilities"][target_id] > .623
             assert preference["probabilities"]["rest"] == 0
             assert preference["evidence"][0]["root_event_id"] == completed["rootEventId"]
             assert preference["kl"] <= .15
-            if linked:
+            if exact_shared:
+                assert len(preference["evidence"]) == 1
+                assert preference["evidence"][0]["activity_id"] == target_id
+                assert "match_kind" not in preference["evidence"][0]
+            elif linked:
                 assert preference["evidence"][0]["match_kind"] == "model_linked_experience"
                 assert preference["evidence"][0]["source_activity_id"] == "review"
                 assert preference["evidence"][0]["activity_id"] == target_id
