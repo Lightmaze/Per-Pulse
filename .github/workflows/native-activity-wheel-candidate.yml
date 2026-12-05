@@ -1,0 +1,43 @@
+# Temporary branch-only acceptance for PR #457. Remove before merge; the
+# permanent invocation belongs in the existing release/Verify workflows.
+name: Native activity wheel candidate
+on:
+  push:
+    branches: ['verify/native-activity-installed-wheel']
+permissions:
+  contents: read
+jobs:
+  installed-activity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the candidate distribution
+        run: |
+          git rev-parse HEAD
+          npm --prefix web ci
+          npm --prefix web run build
+          python -m pip install 'build>=1,<2' 'hatchling>=1.27'
+          python -m build --wheel --no-isolation
+          sha256sum dist/*.whl
+      - name: Cold install the native wheel before test dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/native-activity-wheel"
+          "$RUNNER_TEMP/native-activity-wheel/bin/python" -m pip install --disable-pip-version-check dist/*.whl
+          "$RUNNER_TEMP/native-activity-wheel/bin/python" -m pip check
+          "$RUNNER_TEMP/native-activity-wheel/bin/python" tests/release/installed_wheel_smoke.py
+          "$RUNNER_TEMP/native-activity-wheel/bin/python" -m pip install 'pytest>=8,<10'
+          "$RUNNER_TEMP/native-activity-wheel/bin/python" -m pip check
+      - name: Run both complete native activity journeys from installed product
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser-tools" playwright@1.62.1 --no-audit --no-fund
+          node "$RUNNER_TEMP/browser-tools/node_modules/playwright/cli.js" install chromium
+          PER_PULSE_INSTALLED_WHEEL=1 PER_PULSE_PYTHON="$RUNNER_TEMP/native-activity-wheel/bin/python" PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" node tests/browser/native_activity_flow.mjs
