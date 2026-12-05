@@ -1,0 +1,29 @@
+name: Native shared-experience candidate acceptance
+on:
+  push:
+    branches: [fix/native-activity-shared-experience]
+permissions:
+  contents: read
+jobs:
+  activity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and install the native workspace
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+          python -m pip install -e '.[dev]'
+          npm install --prefix "$RUNNER_TEMP/browser-tools" playwright@1.62.1 --no-audit --no-fund
+          node "$RUNNER_TEMP/browser-tools/node_modules/playwright/cli.js" install chromium
+      - name: Exercise original cross-context and shared-reference browser journeys
+        run: |
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python node tests/browser/native_activity_flow.mjs
+          PER_PULSE_SHARED_ACTIVITY_EXPERIENCE=1 PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python node tests/browser/native_activity_flow.mjs
