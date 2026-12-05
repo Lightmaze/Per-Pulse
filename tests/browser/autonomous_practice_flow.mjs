@@ -595,5 +595,19 @@ try {
 // Exercise the live same-Work intervention in its own isolated browser World.
 await import('./inflight_reentry_flow.mjs');
 
-// Exercise the model-controlled native activity plan in an isolated World.
-await import('./native_activity_flow.mjs');
+// Exercise both activity applicability cases in separate processes and Worlds.
+// The normal browser gate must cover shared references, not only rephrasing.
+for (const shared of ['0', '1']) {
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(root, 'tests/browser/native_activity_flow.mjs')], {
+      env: { ...process.env, PER_PULSE_SHARED_ACTIVITY_EXPERIENCE: shared },
+      stdio: 'inherit',
+    });
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error('Native activity journey failed (shared=' + shared +
+        ', exit=' + code + ', signal=' + signal + ')'));
+    });
+  });
+}

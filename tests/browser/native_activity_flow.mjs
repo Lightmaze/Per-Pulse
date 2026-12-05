@@ -325,15 +325,15 @@ try {
   const linkedPlan = await stagedPlan(reviewed);
   assert.equal(linkedPlan.options[0].rated_experience_id, rated.id);
   const shared = process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE === '1';
-  const target = shared ? 'review' : 'recheck';
-  assert.equal(linkedPlan.options[0].id, target);
+  const learnedActivityId = shared ? 'review' : 'recheck';
+  assert.equal(linkedPlan.options[0].id, learnedActivityId);
   assert.equal(linkedPlan.options[0].instruction, shared ? 'ACTIVITY_BROWSER_REVIEW' : 'ACTIVITY_BROWSER_RECHECK');
   if (shared) assert.equal(linkedPlan.options[1].rated_experience_id, rated.id);
   await resumePractice();
   const learnedActivity = await wait(() => activationFor(reviewed), Boolean, 'rated later activity settled');
-  assert.equal(learnedActivity.ratedActivitySelection.activityId, target);
-  assert.equal(learnedActivity.ratedActivitySelection.prior[target], .5);
-  assert.ok(learnedActivity.ratedActivitySelection.probabilities[target] > .623);
+  assert.equal(learnedActivity.ratedActivitySelection.activityId, learnedActivityId);
+  assert.equal(learnedActivity.ratedActivitySelection.prior[learnedActivityId], .5);
+  assert.ok(learnedActivity.ratedActivitySelection.probabilities[learnedActivityId] > .623);
   const learnedRoot = (await get('/__activity/status')).roots.find(r => r.id === learnedActivity.eventId);
   const linkedEvidence = learnedRoot.selection.outcome_preference.evidence[0];
   if (shared) {
@@ -343,7 +343,7 @@ try {
     assert.equal(linkedEvidence.match_kind, 'model_linked_experience');
     assert.equal(linkedEvidence.source_activity_id, 'review');
   }
-  assert.equal(linkedEvidence.activity_id, target);
+  assert.equal(linkedEvidence.activity_id, learnedActivityId);
   assert.equal(linkedEvidence.experience_id, rated.id);
   assert.equal(linkedEvidence.root_event_id, sourceActivity.eventId);
   assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
@@ -361,9 +361,9 @@ try {
   await clearPlan(reviewed, 'Learned review');
   const historical = async () => {
     await openActivity();
-    await learnedPage.getByText('Selected ' + target + ' using 1 rated outcomes', { exact: true }).click();
-    const probability = learnedActivity.ratedActivitySelection.probabilities[target];
-    await learnedPage.getByText(target + ': 50.0% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
+    await learnedPage.getByText('Selected ' + learnedActivityId + ' using 1 rated outcomes', { exact: true }).click();
+    const probability = learnedActivity.ratedActivitySelection.probabilities[learnedActivityId];
+    await learnedPage.getByText(learnedActivityId + ': 50.0% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
     await closeDialog();
   };
   await historical();
