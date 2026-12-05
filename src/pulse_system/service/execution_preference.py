@@ -124,17 +124,25 @@ def _distribution(candidates, query, evidence, *, max_candidates=8):
     value_sum = dict(mass)
     admitted = []
     for item in evidence:
-        k = item["action"]
-        if k not in prior:
+        actions = item.get("actions")
+        if actions is None:
+            actions = (item["action"],)
+        if not actions or any(k not in prior for k in actions):
             continue
         score = math.fsum(a * b for a, b in zip(query, item["features"]))
         relevance = min(1.0, max(0.0, (score - 0.35) / 0.65))
         weight = relevance * 2 ** (-item["age_seconds"] / _HALF_LIFE)
         if weight <= 0:
             continue
-        mass[k] += weight
-        value_sum[k] += weight * item["value"]
-        admitted.append({"id": item["id"], "sources": item["sources"], "action": k,
+        # One source can support a set of alternatives equally. Retain
+        # one evidence receipt, and apply the same conditional observation
+        # to each member rather than assigning it to an arbitrary winner.
+        for k in actions:
+            mass[k] += weight
+            value_sum[k] += weight * item["value"]
+        applicability = ({"action": actions[0]} if len(actions) == 1
+                         else {"actions": tuple(actions)})
+        admitted.append({"id": item["id"], "sources": item["sources"], **applicability,
                          "value": item["value"], "mass": weight,
                          "source_work_id": item.get("source_work_id")})
     values = {k: value_sum[k] / (2.0 + mass[k]) for k in prior}
