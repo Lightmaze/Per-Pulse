@@ -1411,6 +1411,20 @@ class ContextPulseController:
             # traversing local contexts instead of reloading every edge list.
             graph = self.connections.snapshot(now=now)
             self._repair_revocations(graph)
+            # A person's message can wake a resting context even when the
+            # operator holds background admission. Observe that existing
+            # stimulus before reconciling a possible replacement plan; do not
+            # start a new activity or manufacture a clock wake while held.
+            if self.config.enabled:
+                woke = False
+                for key, plan in self._state["activity_plans"].items():
+                    if (self._state["paused"] or key in self._state["held_contexts"]):
+                        if (self._current_context(plan["center_id"], retain_paused=True)
+                                and self._wake_reason(plan, now) == "human_input"):
+                            self._record_rest_wake(plan, now, "human_input")
+                            woke = True
+                if woke:
+                    self._save(now)
             # Commit/discard staged model intents even when autonomous
             # admission is held. No background model is started here.
             self._reconcile_attention(now)

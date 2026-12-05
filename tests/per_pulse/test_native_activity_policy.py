@@ -30,7 +30,8 @@ def rest(seconds):
             "min_seconds": seconds, "max_seconds": seconds}
 
 
-def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous_rate=0):
+def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous_rate=0,
+                adaptive_connections=True):
     monkeypatch.setenv("PER_PULSE_PLAN_FIXTURE_KEY", "synthetic-credential")
     requests = []
 
@@ -60,6 +61,7 @@ def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous
     def app(*, posture=False):
         return create_app(tmp_path, pulse=PulseSettings(enabled=True, spontaneous_rate=spontaneous_rate,
             refractory_seconds=0, check_interval_seconds=.01, max_background_pulses_per_hour=limit,
+            adaptive_connections=adaptive_connections,
             max_background_provider_tokens_per_hour=800, background_provider_token_reservation=60,
             max_background_main_model_rounds_per_turn=rounds),
             posture=posture, model_factory=factory, allow_workspace_actions=True, auto_apply_edits=True)
@@ -460,11 +462,16 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             assert preference["prior"]["rest"] == .5
             assert preference["probabilities"]["rest"] > .623
             assert preference["evidence"][0]["root_event_id"] == completed["rootEventId"]
-            # The foreground turn replaces the plan under a global hold.
-            # It must settle the original wake without admitting another root.
+            # Ordinary foreground input must wake the original rest even
+            # under a global hold, without requiring a replacement plan or
+            # admitting another background root.
             assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
-            assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
-            woke = eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
+            assert client.post(f"/api/pages/{target}/messages", json={"content": "Wake to review."}).status_code == 202
+            _settled(client, target)
+            woke = eventually(lambda: local_plan(client, target_center),
+                              lambda p: p and p.get("lastWake") and p["selected"] is None)
+            assert woke["options"] == sleeping["options"]
+            assert woke["sourceActionId"] == sleeping["sourceActionId"]
             historical_rest = woke["lastWake"]
             assert historical_rest["reason"] == "human_input"
             assert historical_rest["plannedAt"] == sleeping["selected"]["wake_at"]
@@ -472,6 +479,10 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             assert historical_rest["policy_source"]["sourceActionId"] == sleeping["sourceActionId"]
             assert not any(e.center_id == target_center and e.metadata.get("context_pulse") == "intended_activity"
                            for e in runtime.causal_ledger.list_events(world_id=world, limit=100))
+            assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
+            cleared = eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
+            assert cleared["lastWake"] == historical_rest
+            _settled(client, target)
             wake_requested = True
             assert client.post(f"/api/pages/{target}/messages", json={"content": "SET_TARGET_PLAN"}).status_code == 202
             eventually(lambda: local_plan(client, target_center), lambda p: p and p["options"])

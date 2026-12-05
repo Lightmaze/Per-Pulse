@@ -354,6 +354,11 @@ try {
   await lastRest.getByText('rest: 75.0% before ratings → ' + (100 * restPreference.probabilities.rest).toFixed(1) + '% at selection', { exact: true }).waitFor();
   await closeDialog();
   assert.equal((await get('/__activity/status')).requests, 0);
+  // Two intended roots and at most one initial Home departure may have
+  // consumed admission. Leave capacity for the final withdrawal control.
+  const beforeFallback = (await get('/api/pulse')).budget;
+  assert.equal(beforeFallback.limit, 4);
+  assert.ok(beforeFallback.remaining >= 1, JSON.stringify(beforeFallback));
   await resumePractice();
   const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
   const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
