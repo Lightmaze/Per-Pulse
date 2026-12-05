@@ -35,12 +35,34 @@ def choose_weights(runtime, center_id, options, now):
     pairs = " OR ".join(
         "(json_extract(root.metadata,'$.activity_selection.activity_id')=? AND root.content=?)"
         for _ in candidates)
-    # Filter by exact purpose and current visibility before the bound. A
-    # revised rating supersedes an older one for the same activation, even
-    # if the result was saved as more than one example.
+    # A model may explicitly relate a visible rated experience to a new work
+    # choice. This is a proposed applicability relation, not a new rating.
+    # Exact matches retain precedence; never count the same root twice.
+    references = {o["rated_experience_id"]: o["id"] for o in options
+                  if o["kind"] == "work" and o["weight"] > 0 and "rated_experience_id" in o}
+    exact = {pair: pair[0] for pair in candidates}
+    reference_marks = ",".join("?" for _ in references)
+    link = "NULL"
+    if references:
+        # Expand only to the original roots named by the plan. The outer
+        # evidence checks still have to prove that the linked example itself
+        # is currently visible and rated. Other visible examples of that
+        # root may carry a newer rating.
+        pairs += (
+            " OR root.id IN (SELECT json_extract(record,'$.source.situation_source.root_event_id')"
+            " FROM posture_experiences WHERE world_id=? AND experience_id IN ("
+            + reference_marks + "))"
+        )
+        link = ("CASE WHEN e.experience_id IN (" + reference_marks
+                + ") THEN e.experience_id END")
+    # Rank all eligible ratings for a matched root, not just the example
+    # the model named. Multiple links to the same root do not multiply it.
     sql = """
-        SELECT feedback, experience_id, root_id FROM (
+        SELECT feedback, experience_id, root_id, original_instruction, first_link, last_link FROM (
           SELECT f.record AS feedback, e.experience_id, root.id AS root_id,
+            root.content AS original_instruction,
+            MIN(""" + link + """) OVER (PARTITION BY root.id) AS first_link,
+            MAX(""" + link + """) OVER (PARTITION BY root.id) AS last_link,
             ROW_NUMBER() OVER (PARTITION BY root.id
               ORDER BY json_extract(f.record,'$.created_at') DESC,
                        f.position DESC, e.experience_id DESC) AS rank
@@ -76,21 +98,36 @@ def choose_weights(runtime, center_id, options, now):
             AND terminal.status='settled' AND result.status='settled'
             AND result.kind='assistant_result' AND result.parent_event_id=terminal.id
             AND (""" + pairs + """)
-        ) WHERE rank=1
+        ) WHERE rank=1 AND ((""" + " OR ".join(
+            "(json_extract(feedback,'$.source.result_activity_source.activity_id')=? AND original_instruction=?)"
+            for _ in candidates) + """) OR (first_link IS NOT NULL AND first_link=last_link))
         ORDER BY json_extract(feedback,'$.created_at') DESC, root_id LIMIT ?
     """
-    args = (runtime.world_id, *subjects, context,
-            *(value for pair in candidates for value in pair), _LIMIT)
+    candidate_args = tuple(value for pair in candidates for value in pair)
+    root_args = (runtime.world_id, *references) if references else ()
+    args = (*references, *references, runtime.world_id, *subjects, context,
+            *candidate_args, *root_args, *candidate_args, _LIMIT)
     with runtime.storage._lock:
         rows = runtime.storage._conn.execute(sql, args).fetchall()
     evidence = []
-    for raw, experience_id, root_id in rows:
+    linked = {}
+    for raw, experience_id, root_id, instruction, first_link, last_link in rows:
         feedback = json.loads(raw)
         source = feedback["source"]["result_activity_source"]
         age = (now - datetime.fromisoformat(feedback["created_at"])).total_seconds()
         if age < 0:
             continue
-        evidence.append({"id": feedback["id"], "action": source["activity_id"],
+        target = exact.get((source["activity_id"], instruction))
+        if target is None:
+            # Ambiguous links from two different choices to one root
+            # are not a reason to arbitrarily favor one of those choices.
+            target = references.get(first_link) if first_link == last_link else None
+            if target is None:
+                continue
+            linked[feedback["id"]] = {"match_kind": "model_linked_experience",
+                                      "source_activity_id": source["activity_id"],
+                                      "applicability_experience_id": first_link}
+        evidence.append({"id": feedback["id"], "action": target,
                          "features": (1.0,), "value": _VALUES[feedback["verdict"]],
                          "age_seconds": age, "sources": [experience_id, root_id]})
     if not evidence:
@@ -99,7 +136,8 @@ def choose_weights(runtime, center_id, options, now):
     return {"prior": {o["id"]: choice["prior"].get(o["id"], 0.0) for o in options},
             "probabilities": {o["id"]: choice["probabilities"].get(o["id"], 0.0) for o in options},
             "evidence": [{"feedback_id": x["id"], "experience_id": x["sources"][0],
-                          "root_event_id": x["sources"][1], "activity_id": x["action"]}
+                          "root_event_id": x["sources"][1], "activity_id": x["action"],
+                          **linked.get(x["id"], {})}
                          for x in choice["evidence"]],
             "kl": choice["kl"], "version": 1,
             "value_kind": "explicit_original_activity_result_rating"}

@@ -30,6 +30,8 @@ SCHEMA = {
             "type": "object", "properties": {
                 "id": {"type": "string"}, "kind": {"type": "string", "enum": ["work", "rest"]},
                 "weight": {"type": "number"}, "instruction": {"type": "string"},
+                "rated_experience_id": {"type": "string", "maxLength": 128,
+                    "description": "An existing Posture experience whose rated original activity is relevant to this work choice."},
                 "min_steps": {"type": "integer"}, "max_steps": {"type": "integer"},
                 "min_seconds": {"type": "integer"}, "max_seconds": {"type": "integer"},
             }, "required": ["id", "kind", "weight"], "additionalProperties": False,
@@ -49,6 +51,9 @@ def descriptor() -> ToolDescriptor:
         "thought and its prospective local motivation; release clears it. "
         "plan(options) sets weighted local work or rest choices: work uses instruction, "
         "min_steps/max_steps (native activations); rest uses min_seconds/max_seconds. "
+        "A work choice may cite rated_experience_id from posture when its original rated "
+        "activity is applicable despite a different instruction. This is your interpretation; "
+        "the runtime checks active visible source ratings at the next draw. "
         "clear_plan returns to ordinary local Pulse. Inspect shows the selected activity. "
         "Changes are staged until the exact action and whole original "
         "turn succeed. Later human input or operator edits take precedence. "
