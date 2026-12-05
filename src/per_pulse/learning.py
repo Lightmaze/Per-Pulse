@@ -369,6 +369,11 @@ class PageLearning:
         # Shared experiences expose only the original message anchors so the
         # reader can inspect their provenance without copying the raw episode.
         source = record.get("source", {})
+        result["activityOutcomeEligible"] = bool(local and record["active"]
+            and record.get("representation") == "example"
+            and source.get("capture_kind") == "operator_selected_example"
+            and source.get("situation_source", {}).get("representation") == "native_intended_activity"
+            and source.get("execution_regime") == "ordinary")
         reading = source.get("kind") == "native_reading_example"
         command = source.get("kind") == "native_command_example"
         web = source.get("kind") == "native_web_example"
@@ -607,7 +612,8 @@ class PageLearning:
                 raise self._invalid(error) from error
             return {"experience": self._public(updated, record["context_id"], page_id)}
 
-    def feedback(self, page_id, experience_id, revision, verdict, evidence, *, result_message_id=None, result_only=False):
+    def feedback(self, page_id, experience_id, revision, verdict, evidence, *,
+                 result_message_id=None, result_only=False, activity_outcome=False):
         """Let a receiving Work report an outcome of shared guidance.
 
         Editing and sharing remain source-Work-only. A recipient can only rate
@@ -643,6 +649,20 @@ class PageLearning:
                     ))
                 except ScopeConflict as error:
                     raise PageError("invalid_experience_source", str(error), 422) from error
+            if activity_outcome:
+                original = record.get("source", {})
+                if (not local or not record["active"] or not result_only
+                        or verdict == "withdrawn" or not result_message_id
+                        or record.get("representation") != "example"
+                        or original.get("capture_kind") != "operator_selected_example"
+                        or original.get("source_message_id") != result_message_id
+                        or original.get("execution_regime") != "ordinary"
+                        or source.get("result_execution_regime") != "ordinary"
+                        or not source.get("result_activity_source")
+                        or source["result_activity_source"] != original.get("situation_source")):
+                    raise PageError("invalid_experience_source",
+                        "Rate the original completed activity in its own saved result.", 422)
+                source["activity_outcome"] = True
             try:
                 updated = memory.record_feedback(
                     experience_id, expected_revision=revision, verdict=verdict, evidence=evidence,

@@ -120,6 +120,7 @@ class ContextPulseController:
                  subject: Callable[[], str], fence: Callable,
                  config: ContextPulseConfig,
                  attention_outcome: Callable[[dict], dict] | None = None,
+                 activity_weights: Callable | None = None,
                  learning_policy: OnlineLearningPolicy | None = None,
                  learning_audit: OnlineLearningAudit | None = None):
         self.storage, self.ledger, self.world = storage, ledger, world
@@ -131,6 +132,7 @@ class ContextPulseController:
         self._spectrum: ContextSpectrum | None = None
         self._last_idle_stamp: tuple[int, int, ContextPulseConfig] | None = None
         self.attention_outcome = attention_outcome
+        self.activity_weights = activity_weights
         self.key = f"pulse-context-dynamics-v1:{world_id}"
         with storage._lock:
             checkpoint = storage.load_component_state(self.key)
@@ -341,7 +343,8 @@ class ContextPulseController:
     def request_intended_activity(self, *, activation_id: str, activity_id: str,
                                   policy_version: int, instruction: str,
                                   center_id: str | None = None,
-                                  policy_source: dict | None = None):
+                                  policy_source: dict | None = None,
+                                  outcome_preference: dict | None = None):
         """Admit one already selected activity as an ordinary native SELF input.
 
         The host supplies a stable activation identity, not a model-selected
@@ -361,6 +364,8 @@ class ContextPulseController:
                      "policy_version": policy_version}
         if policy_source is not None:
             selection["policy_source"] = deepcopy(policy_source)
+        if outcome_preference is not None:
+            selection["outcome_preference"] = deepcopy(outcome_preference)
 
         def guard(conn):
             if not self.config.enabled or self._state["paused"]:
@@ -733,8 +738,13 @@ class ContextPulseController:
             if self._open(center) or not self._ready(center, now):
                 continue
             if plan["selected"] is None:
-                plan["selected"] = activity_policy.sample(plan["options"], now,
-                                                           self._latest_user_seq(center))
+                options = plan["options"]
+                preference = self.activity_weights(center, options, now) if self.activity_weights else None
+                effective = ([{**o, "weight": preference["probabilities"][o["id"]]} for o in options]
+                             if preference is not None else options)
+                plan["selected"] = activity_policy.sample(effective, now, self._latest_user_seq(center))
+                if preference is not None:
+                    plan["selected"]["outcome_preference"] = preference
                 self._save(now)
             selected = plan["selected"]
             if selected["kind"] == "rest":
@@ -756,6 +766,7 @@ class ContextPulseController:
                 policy_version=plan["version"], instruction=option["instruction"],
                 center_id=plan["center_id"],
                 policy_source={k: plan[k] for k in ("sourceEventId", "sourceActionId", "sourceTurnId")},
+                outcome_preference=selected.get("outcome_preference"),
             )
         except TickError as error:
             if error.code not in {"background_budget_held", "background_paused", "context_held"}:
@@ -1566,7 +1577,8 @@ class ContextPulseController:
             graph = self.connections.snapshot(now=now)
             inhibition_by_center = {trace["center_id"]: trace["level"] for trace in graph["inhibition"]}
             recent = self.storage._conn.execute(
-                "SELECT id, center_id, kind, status, created_at, parent_event_id FROM causal_events "
+                "SELECT id, center_id, kind, status, created_at, parent_event_id, "
+                "json_extract(metadata, '$.activity_selection') FROM causal_events "
                 "WHERE world_id = ? AND kind IN ('spontaneous', 'propagation', 'pulse') "
                 "AND (json_extract(metadata, '$.context_pulse') IN ('reentry', 'convergence', 'first_departure', 'provider_continuation', 'intended_activity') "
                 "OR json_extract(metadata, '$.context_connection_id') IS NOT NULL) "
@@ -1628,6 +1640,18 @@ class ContextPulseController:
             # complete durable per-context backlog and its oldest-event gate.
             for row in recent:
                 item = dict(zip(("eventId", "centerId", "kind", "status", "createdAt", "sourceEventId"), row))
+                # Read the distribution from the original admission, not the
+                # current plan, which may have completed or been replaced.
+                if row[6]:
+                    selection = json.loads(row[6])
+                    preference = selection.get("outcome_preference")
+                    if preference is not None:
+                        item["ratedActivitySelection"] = {
+                            "activityId": selection["activity_id"],
+                            "prior": preference["prior"],
+                            "probabilities": preference["probabilities"],
+                            "evidenceCount": len(preference["evidence"]),
+                        }
                 if item["status"] == "queued":
                     event = self.ledger.get_event(item["eventId"])
                     item["deferredReason"] = self.deferred_reason(PulseEvent.from_causal_event(event), now)

@@ -5,6 +5,8 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 from __future__ import annotations
 
 import argparse
+import json
+import random
 from pathlib import Path
 import sys
 
@@ -43,15 +45,77 @@ def decide(text, results):
     return None
 
 
+def learning_decider(directory):
+    # The first process creates the source. Reopened processes exercise the
+    # same activity purpose with the actual source available to read.
+    # After a completed piece of work, the fixture chooses a real local rest
+    # plan before replying. Otherwise the repeating work plan may admit another
+    # activation in the interval between completion and the human's Pause click.
+    source_phase = not (directory / "workspace" / "rated-browser-source.md").exists()
+
+    def choose(text, results):
+        if "BROWSER_RATE_CLEAR" in text and not results:
+            return "attention", {"op": "clear_plan"}
+        if "BROWSER_RATE_SOURCE" in text and not results:
+            return "attention", {"op": "plan", "options": [
+                work("review", "ACTIVITY_BROWSER_REVIEW")]}
+        if "BROWSER_RATE_TARGET" in text and not results:
+            return "attention", {"op": "plan", "options": [
+                work("review", "ACTIVITY_BROWSER_REVIEW"),
+                work("fallback", "ACTIVITY_BROWSER_FALLBACK"),
+                dict(rest(60), weight=0)]}
+        if "ACTIVITY_BROWSER_REVIEW" in text:
+            if source_phase and not results:
+                return "mutate_file", {"path": "rated-browser-source.md",
+                                       "expected_digest": None,
+                                       "content": "Verified source: 42.\n"}
+            if source_phase and len(results) == 1:
+                return "attention", {"op": "plan", "options": [rest(300)]}
+            if not source_phase:
+                if not results:
+                    return "read_file", {"path": "rated-browser-source.md"}
+                if len(results) == 1:
+                    assert "Verified source: 42." in json.dumps(results[-1])
+                    return "mutate_file", {"path": "rated-browser-review.md",
+                                           "expected_digest": None,
+                                           "content": "Reviewed source: 42.\n"}
+                if len(results) == 2:
+                    return "attention", {"op": "plan", "options": [rest(300)]}
+                if len(results) == 3:
+                    return "work", {"op": "report", "kind": "result",
+                                    "note": "Review complete.",
+                                    "artifact_path": "rated-browser-review.md"}
+        if "ACTIVITY_BROWSER_FALLBACK" in text:
+            if not results:
+                return "mutate_file", {"path": "rated-browser-fallback.md",
+                                       "expected_digest": None,
+                                       "content": "Fallback result.\n"}
+            if len(results) == 1:
+                return "attention", {"op": "plan", "options": [rest(300)]}
+            if len(results) == 2:
+                return "work", {"op": "report", "kind": "result",
+                                "note": "Fallback complete.",
+                                "artifact_path": "rated-browser-fallback.md"}
+        return None
+    return choose
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--learning", action="store_true")
     args = parser.parse_args()
     with pytest.MonkeyPatch.context() as patch:
-        make_app, requests = fixture_app(Path(args.data_dir), patch, decide,
+        if args.learning:
+            from pulse_system.core.pulse import activity_policy
+            original = activity_policy.sample
+            patch.setattr(activity_policy, "sample",
+                          lambda options, now, seq: original(options, now, seq, random.Random(5)))
+        choose = learning_decider(Path(args.data_dir)) if args.learning else decide
+        make_app, requests = fixture_app(Path(args.data_dir), patch, choose,
                                          limit=4, rounds=6)
-        app = make_app()
+        app = make_app(posture=args.learning)
 
         @app.get("/__activity/status")
         def status():

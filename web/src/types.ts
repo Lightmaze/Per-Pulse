@@ -246,6 +246,7 @@ type ExperienceBase = {
   commandSource?: { stream: 'stdout' | 'stderr'; exitCode: number; captureComplete: boolean };
   readingSource?: { path: string; digest: string; receiptId: string; observedAt: string };
   sourceAnchor?: { resultMessageId: string; feedbackMessageId?: string };
+  activityOutcomeEligible?: boolean;
   record_type: 'observed_episode' | 'constructed_fixture';
   encounter?: { situation: string; action: string; outcome?: string };
   encounterSources?: Partial<Record<'situation' | 'action' | 'outcome', ExperienceMessageSource>>;
@@ -256,7 +257,7 @@ type ExperienceBase = {
     kind?: string; page_id?: string; relation?: string;
     result_message_id?: string; result_evidence_class?: string;
     result_execution_regime?: 'ordinary' | 'replay';
-    report_scope?: 'result_only'; result_offered_revisions?: number[];
+    report_scope?: 'result_only'; result_offered_revisions?: number[]; activity_outcome?: boolean;
   } }[];
 };
 export type PostureLesson = ExperienceBase & {
@@ -311,6 +312,12 @@ export type PulseActivation = {
   sourceCenterId: string | null;
   sourcePageId: string | null;
   deferredReason: string | null;
+  ratedActivitySelection?: {
+    activityId: string;
+    prior: Record<string, number>;
+    probabilities: Record<string, number>;
+    evidenceCount: number;
+  };
 };
 
 export type PulseRetainedAttention = {
@@ -353,8 +360,10 @@ export type PulseActivityPlan = {
   pageId: string | null;
   version: number;
   options: { id: string; kind: 'work' | 'rest'; weight: number; instruction?: string }[];
-  selected: { id: string; kind: 'rest'; wake_at: string } |
-    { id: string; kind: 'work'; remaining_steps: number } | null;
+  selected: (({ id: string; kind: 'rest'; wake_at: string } |
+    { id: string; kind: 'work'; remaining_steps: number }) & {
+      outcome_preference?: { probabilities: Record<string, number>; evidence: unknown[] };
+    }) | null;
   blocked: { status: string; eventId: string } | null;
   lastWake: { reason: 'human_input' | 'biological_clock'; plannedAt: string; observedAt: string; activityId: string } | null;
   sourceEventId: string;

@@ -220,6 +220,7 @@ class ExperienceFeedback(Input):
     evidence: Content
     resultMessageId: Identifier | None = None
     resultOnly: bool = Field(default=False, strict=True)
+    activityOutcome: bool = Field(default=False, strict=True)
 
 
 def _error(code: str, message: str, status: int) -> JSONResponse:
@@ -680,6 +681,7 @@ def create_app(
         return pages(request).learning.feedback(
             page_id, experience_id, body.expectedRevision, body.verdict, body.evidence,
             result_message_id=body.resultMessageId, result_only=body.resultOnly,
+            activity_outcome=body.activityOutcome,
         )
 
     @app.get("/api/pages/{page_id}/execution")

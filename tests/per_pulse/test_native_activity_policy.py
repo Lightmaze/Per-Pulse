@@ -357,3 +357,134 @@ def test_two_local_plans_share_new_allowance_after_restart(tmp_path, monkeypatch
         assert client.get(f"/api/pages/{second}/artifacts/{artifact['actionId']}/download").content == b"Measured result: 42.\n"
         assert client.get("/api/pulse").json()["budget"]["used"] == 2
         assert all(e.engram_id == subject for e in roots(runtime))
+
+
+@pytest.mark.parametrize("rating", ["explicit", "ordinary", "withdrawn", "changed-purpose"])
+def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypatch, rating):
+    """An actual rated result changes a later draw, not an already selected activity."""
+    original = activity_policy.sample
+    monkeypatch.setattr(activity_policy, "sample",
+        lambda options, now, seq: original(options, now, seq, random.Random(5)))
+    phase = "source"
+    def decide(text, results):
+        if "SET_SOURCE_PLAN" in text and not results:
+            return "attention", {"op": "plan", "options": [work("review", "ACTIVITY_REVIEW")]}
+        if "CLEAR_SOURCE_PLAN" in text and not results:
+            return "attention", {"op": "clear_plan"}
+        if "SET_TARGET_PLAN" in text and not results:
+            instruction = "ACTIVITY_OTHER_PURPOSE" if rating == "changed-purpose" else "ACTIVITY_REVIEW"
+            return "attention", {"op": "plan", "options": [
+                work("review", instruction), work("fallback", "ACTIVITY_FALLBACK"),
+                dict(rest(60), weight=0)]}
+        if "ACTIVITY_REVIEW" in text:
+            if phase == "source" and not results:
+                return "mutate_file", {"path": "rated-source.md", "expected_digest": None,
+                                       "content": "Verified source: 42.\n"}
+            if phase == "target":
+                if not results:
+                    return "read_file", {"path": "rated-source.md"}
+                if len(results) == 1:
+                    assert "Verified source: 42." in json.dumps(results[-1])
+                    return "mutate_file", {"path": "rated-result.md", "expected_digest": None,
+                                           "content": "Reviewed source: 42.\n"}
+                if len(results) == 2:
+                    return "work", {"op": "report", "kind": "result", "note": "Review complete.",
+                                    "artifact_path": "rated-result.md"}
+        if "ACTIVITY_FALLBACK" in text:
+            if not results:
+                return "mutate_file", {"path": "rated-result.md", "expected_digest": None,
+                                       "content": "Fallback result.\n"}
+            if len(results) == 1:
+                return "work", {"op": "report", "kind": "result", "note": "Fallback complete.",
+                                "artifact_path": "rated-result.md"}
+        return None
+
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1)
+    with TestClient(app(posture=True), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 12}).status_code == 200
+        source = client.post("/api/pages", json={"title": "Review source",
+            "instruction": "SET_SOURCE_PLAN"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(source).center_id
+        plan = eventually(lambda: local_plan(client, center), lambda p: p and p.get("lastCompleted"))
+        completed = plan["lastCompleted"]
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        from per_pulse.background_results import background_result_message
+        answer_id = background_result_message(runtime, completed["terminalEventId"], center)
+        answer = runtime.causal_ledger.get_event(answer_id)
+        assert answer and (tmp_path / "workspace" / "rated-source.md").exists()
+        saved = client.post(f"/api/pages/{source}/posture/examples", json={
+            "sourceMessageId": answer_id, "title": "Reviewed original result", "excerpt": answer.content,
+        })
+        assert saved.status_code == 201, saved.text
+        record = saved.json()["experience"]
+        assert record["activityOutcomeEligible"]
+        endpoint = f"/api/pages/{source}/posture/experiences/{record['id']}/feedback"
+        before = len(requests)
+        rated = client.post(endpoint, json={"expectedRevision": record["revision"],
+            "verdict": "useful", "evidence": "The original review produced the needed source.",
+            "resultMessageId": answer_id, "resultOnly": True, "activityOutcome": rating != "ordinary"})
+        assert rated.status_code == 200, rated.text
+        revised = rated.json()["experience"]
+        assert bool(revised["feedback"][-1]["source"].get("activity_outcome")) == (rating != "ordinary")
+        if rating == "withdrawn":
+            withdrawn = client.patch(f"/api/pages/{source}/posture/experiences/{record['id']}", json={
+                "expectedRevision": revised["revision"], "changes": {"active": False}})
+            assert withdrawn.status_code == 200, withdrawn.text
+        assert len(requests) == before
+        assert client.post(f"/api/pages/{source}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
+        eventually(lambda: local_plan(client, center), lambda p: p and not p["options"])
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+
+    phase = "target"
+    app, _ = fixture_app(tmp_path, monkeypatch, decide, limit=2)
+    with TestClient(app(posture=True), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        target = client.post("/api/pages", json={"title": "Next review",
+            "instruction": "SET_TARGET_PLAN"}).json()["page"]["id"]
+        target_center = runtime.world.get_task_front(target).center_id
+        eventually(lambda: local_plan(client, target_center), bool)
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        eventually(lambda: client.get("/api/pages/home").json(),
+            lambda v: any(m.get("reportedArtifact") and m.get("sourcePageId") == target
+                          for m in v["messages"]), timeout=20)
+        expected = b"Reviewed source: 42.\n" if rating == "explicit" else b"Fallback result.\n"
+        artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"]
+                        if a["path"] == "rated-result.md")
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected
+        roots = [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                 if e.center_id == target_center and e.metadata.get("context_pulse") == "intended_activity"]
+        assert len(roots) == 1
+        receipt = roots[0].metadata["activity_selection"]
+        assert receipt["activity_id"] == ("review" if rating == "explicit" else "fallback")
+        if rating == "explicit":
+            preference = receipt["outcome_preference"]
+            assert preference["prior"]["review"] == .5
+            assert preference["probabilities"]["review"] > .623
+            assert preference["probabilities"]["rest"] == 0
+            assert preference["evidence"][0]["root_event_id"] == completed["rootEventId"]
+            assert preference["kl"] <= .15
+        else:
+            assert "outcome_preference" not in receipt
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        root_id = roots[0].id
+        expected_projection = ({
+            "activityId": receipt["activity_id"], "prior": preference["prior"],
+            "probabilities": preference["probabilities"],
+            "evidenceCount": len(preference["evidence"]),
+        } if rating == "explicit" else None)
+        assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
+        eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
+        observed = next(a for a in client.get("/api/pulse").json()["recentActivations"]
+                        if a["eventId"] == root_id)
+        assert observed.get("ratedActivitySelection") == expected_projection
+        assert (tmp_path / "workspace" / "rated-source.md").read_bytes() == b"Verified source: 42.\n"
+    with TestClient(app(posture=True), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        observed = next(a for a in client.get("/api/pulse").json()["recentActivations"]
+                        if a["eventId"] == root_id)
+        assert observed["pageId"] == target
+        assert observed.get("ratedActivitySelection") == expected_projection
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected

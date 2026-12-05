@@ -6594,6 +6594,8 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 reservation_history_limit=c.center_reservation_history_limit,
             ),
         )
+        from .activity_preference import choose_weights
+
         self._context_pulse = (
             ContextPulseController(
                 self._storage, self._causal_ledger, self._world,
@@ -6601,6 +6603,8 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 fence=lambda: self._current_runtime_fence(), config=c.context_pulse,
                 learning_policy=c.online_learning_policy,
                 learning_audit=self._online_learning_audit,
+                activity_weights=(lambda center, options, now: choose_weights(self, center, options, now))
+                    if self._harness_kind == "kernel" and self._native_posture is not None else None,
                 attention_outcome=(self._native_attention.outcome
                     if self._harness_kind == "kernel" and c.context_pulse.enabled else None),
             ) if c.context_pulse is not None else None
