@@ -313,6 +313,16 @@ try {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), message.reportedArtifact.sha256);
   };
   await downloadResult(reviewed, 'rated-browser-review.md', 'Reviewed source: 42.\n');
+  await resumePractice();
+  const resting = await newWork('Rated local rest', 'BROWSER_RATE_REST');
+  const restingUrl = learnedPage.url();
+  const restingPlan = () => get('/api/pulse').then(v => v.activityPlans.find(p => p.pageId === resting));
+  const sampledRest = await wait(restingPlan, p => p?.selected?.kind === 'rest', 'rated rest selected');
+  const restPreference = sampledRest.selected.outcome_preference;
+  assert.equal(restPreference.prior.rest, .75);
+  assert.ok(restPreference.probabilities.rest < .75);
+  assert.equal(restPreference.evidence.length, 1);
+  await pausePractice();
   await reopenLearning(ratedSourceUrl);
   await learnedPage.getByRole('button', { name: 'Settings', exact: true }).click();
   await learnedPage.getByRole('button', { name: 'View this page’s experience', exact: true }).click();
@@ -324,6 +334,31 @@ try {
   await closeDialog();
   await reopenLearning(reviewedUrl);
   await historical();
+  await learnedPage.goto(restingUrl);
+  assert.deepEqual((await restingPlan()).selected.outcome_preference, restPreference);
+  const beforeWake = await get('/__activity/status');
+  // One foreground turn wakes and clears the plan while practice remains
+  // disabled. Do not allow a second genuine rest to replace the first receipt.
+  await clearPlan(resting, 'Rated local rest');
+  const woke = await wait(restingPlan, p => p?.lastWake?.reason === 'human_input', 'rated rest wakes on clear');
+  assert.equal(woke.lastWake.plannedAt, sampledRest.selected.wake_at);
+  assert.deepEqual(woke.lastWake.outcome_preference, restPreference);
+  assert.equal(woke.lastWake.policy_source.sourceActionId, sampledRest.sourceActionId);
+  assert.equal((await get('/api/pulse/weekly-usage')).usage.enabled, false);
+  assert.deepEqual((await get('/__activity/status')).roots, beforeWake.roots);
+  await reopenLearning(restingUrl);
+  assert.deepEqual((await restingPlan()).lastWake, woke.lastWake);
+  await openActivity();
+  const lastRest = learnedPage.getByRole('region', { name: 'Last completed rest' });
+  await lastRest.getByText('Selected rest using 1 rated outcomes', { exact: true }).click();
+  await lastRest.getByText('rest: 75.0% before ratings → ' + (100 * restPreference.probabilities.rest).toFixed(1) + '% at selection', { exact: true }).waitFor();
+  await closeDialog();
+  assert.equal((await get('/__activity/status')).requests, 0);
+  // Two intended roots and at most one initial Home departure may have
+  // consumed admission. Leave capacity for the final withdrawal control.
+  const beforeFallback = (await get('/api/pulse')).budget;
+  assert.equal(beforeFallback.limit, 4);
+  assert.ok(beforeFallback.remaining >= 1, JSON.stringify(beforeFallback));
   await resumePractice();
   const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
   const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');

@@ -59,6 +59,9 @@ def learning_decider(directory):
         if "BROWSER_RATE_SOURCE" in text and not results:
             return "attention", {"op": "plan", "options": [
                 work("review", "ACTIVITY_BROWSER_REVIEW")]}
+        if "BROWSER_RATE_REST" in text and not results:
+            return "attention", {"op": "plan", "options": [
+                work("review", "ACTIVITY_BROWSER_REVIEW"), dict(rest(300), weight=3)]}
         if "BROWSER_RATE_TARGET" in text and not results:
             return "attention", {"op": "plan", "options": [
                 work("review", "ACTIVITY_BROWSER_REVIEW"),
@@ -113,8 +116,13 @@ if __name__ == "__main__":
             patch.setattr(activity_policy, "sample",
                           lambda options, now, seq: original(options, now, seq, random.Random(5)))
         choose = learning_decider(Path(args.data_dir)) if args.learning else decide
+        # The learning journey isolates the three intended activity roots
+        # under the same finite admission limit. Learned cross-context edges
+        # can otherwise admit a genuine unrelated Home propagation between
+        # browser actions. Dedicated propagation journeys exercise that lane.
         make_app, requests = fixture_app(Path(args.data_dir), patch, choose,
-                                         limit=4, rounds=6)
+                                         limit=4, rounds=6,
+                                         adaptive_connections=not args.learning)
         app = make_app(posture=args.learning)
 
         @app.get("/__activity/status")

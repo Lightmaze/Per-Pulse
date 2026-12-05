@@ -178,6 +178,7 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
   const retained = localRetainedAttention(pulse, pageId);
   const plan = localActivityPlan(pulse, pageId);
   const planSource = plan ? attentionSourceTarget(plan, validIds) : null;
+  const lastWake = pulse?.activityPlans?.find(entry => entry.pageId === pageId)?.lastWake;
   const recent = pulse?.recentActivations ?? [];
   const thisPageHeld = pulse?.heldContexts.some(held => held.pageId === pageId) ?? false;
   const admissionHold = pulse ? pulseAdmissionHold(pulse) : null;
@@ -279,8 +280,6 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
           reason: plan.blocked.status === 'awaiting_native_continuation' ? t('pulse.planContinuation')
             : pulseActivityLabel(t, 'status', plan.blocked.status),
         })}</p> : null}
-        {plan.lastWake ? <p className="pulse-activity-detail">{t(plan.lastWake.reason === 'human_input'
-          ? 'pulse.planHumanWake' : 'pulse.planClockWake', { time: eventTime(plan.lastWake.observedAt) })}</p> : null}
         <details className="pulse-activity-disclosure">
           <summary>{t('pulse.planChoices', { count: plan.options.length })}</summary>
           <ul className="pulse-activity-list">{plan.options.map(option => <li key={option.id}>
@@ -293,6 +292,19 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
           onClick={() => jump(planSource.pageId, planSource.messageId)}>
           {t(planSource.messageId ? 'pulse.thoughtsOpenSource' : 'pulse.thoughtsOpenPage')}
         </button> : <p className="pulse-activity-detail">{t('pulse.thoughtsUnavailable')}</p>}
+      </section> : null}
+      {lastWake ? <section className="pulse-activity-section" aria-label={t('pulse.lastRestTitle')}>
+        <h3>{t('pulse.lastRestTitle')}</h3>
+        <p className="pulse-activity-detail">{t(lastWake.reason === 'human_input'
+          ? 'pulse.planHumanWake' : 'pulse.planClockWake', { time: eventTime(lastWake.observedAt) })}</p>
+        {lastWake.outcome_preference ? <details className="pulse-activity-disclosure">
+          <summary>{t('pulse.ratedSelection', { id: lastWake.activityId, count: lastWake.outcome_preference.evidence.length })}</summary>
+          <ul className="pulse-activity-list">{Object.entries(lastWake.outcome_preference.probabilities).map(([id, probability]) =>
+            <li key={id} className="pulse-activity-detail">{t('pulse.ratedProbability', {
+              id, prior: (100 * (lastWake.outcome_preference!.prior[id] ?? 0)).toFixed(1),
+              probability: (100 * probability).toFixed(1),
+            })}</li>)}</ul>
+        </details> : null}
       </section> : null}
       {weekly ? <section className="pulse-activity-section" aria-label={t('pulse.weeklyTitle')}>
         <h3>{t('pulse.weeklyTitle')}</h3>

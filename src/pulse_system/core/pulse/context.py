@@ -583,7 +583,7 @@ class ContextPulseController:
                 continue
             args = pending["arguments"]
             if lane == "plan":
-                self._adopt_activity_plan(key, pending)
+                self._adopt_activity_plan(key, pending, now)
                 continue
             entry.update(
                 note=args["note"] if args["op"] == "hold" else "",
@@ -601,11 +601,16 @@ class ContextPulseController:
                 self._state = before
                 raise
 
-    def _adopt_activity_plan(self, key: str, pending: dict) -> None:
+    def _adopt_activity_plan(self, key: str, pending: dict, now: datetime) -> None:
         """The original settled attention action owns the policy revision."""
         previous = self._state["activity_plans"].get(key)
         if previous:
             selection = previous.get("selected") or {}
+            # Foreground intent can replace a sleeping plan even while new
+            # background work is paused. Preserve a wake that already has
+            # a native user stimulus before discarding the original choice.
+            if self._wake_reason(previous, now) == "human_input":
+                self._record_rest_wake(previous, now, "human_input")
             event = self._activity_event(selection.get("activation_id"))
             if event is not None and event.status is CausalEventStatus.QUEUED:
                 self.ledger.cancel_intended_activity(event.id, world_id=self.world_id,
@@ -620,7 +625,8 @@ class ContextPulseController:
             "options": deepcopy(pending["arguments"].get("options", [])),
             "sourceEventId": pending["sourceEventId"], "sourceActionId": pending["actionId"],
             "sourceTurnId": pending["scope"]["turn_id"],
-            "ordinal": 0, "selected": None, "blocked": None, "lastWake": None,
+            "ordinal": 0, "selected": None, "blocked": None,
+            "lastWake": deepcopy(previous.get("lastWake")) if previous else None,
             "lastCompleted": None,
         }
 
@@ -646,6 +652,18 @@ class ContextPulseController:
         if now >= self._checkpoint_time(selected["wake_at"]):
             return "biological_clock"
         return None
+
+    def _record_rest_wake(self, plan: dict, now: datetime, reason: str) -> None:
+        selected = plan["selected"]
+        plan["lastWake"] = {
+            "reason": reason, "plannedAt": selected["wake_at"],
+            "observedAt": now.isoformat(), "activityId": selected["id"],
+            "policy_source": {k: plan[k] for k in
+                              ("plan_id", "sourceEventId", "sourceActionId", "sourceTurnId")},
+        }
+        if selected.get("outcome_preference") is not None:
+            plan["lastWake"]["outcome_preference"] = deepcopy(selected["outcome_preference"])
+        plan["selected"] = None
 
     def _activity_terminal(self, root, selection):
         """Follow only native continuation receipts; never replay a failed root.
@@ -704,9 +722,7 @@ class ContextPulseController:
                 reason = self._wake_reason(plan, now)
                 if not reason:
                     continue
-                plan["lastWake"] = {"reason": reason, "plannedAt": selected["wake_at"],
-                                    "observedAt": now.isoformat(), "activityId": selected["id"]}
-                plan["selected"] = None
+                self._record_rest_wake(plan, now, reason)
                 self._save(now)
                 # Let an already queued foreground turn or incoming local
                 # computation run before selecting another activity.
@@ -1395,6 +1411,20 @@ class ContextPulseController:
             # traversing local contexts instead of reloading every edge list.
             graph = self.connections.snapshot(now=now)
             self._repair_revocations(graph)
+            # A person's message can wake a resting context even when the
+            # operator holds background admission. Observe that existing
+            # stimulus before reconciling a possible replacement plan; do not
+            # start a new activity or manufacture a clock wake while held.
+            if self.config.enabled:
+                woke = False
+                for key, plan in self._state["activity_plans"].items():
+                    if (self._state["paused"] or key in self._state["held_contexts"]):
+                        if (self._current_context(plan["center_id"], retain_paused=True)
+                                and self._wake_reason(plan, now) == "human_input"):
+                            self._record_rest_wake(plan, now, "human_input")
+                            woke = True
+                if woke:
+                    self._save(now)
             # Commit/discard staged model intents even when autonomous
             # admission is held. No background model is started here.
             self._reconcile_attention(now)
