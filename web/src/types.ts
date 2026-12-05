@@ -365,7 +365,9 @@ export type PulseActivityPlan = {
       outcome_preference?: { probabilities: Record<string, number>; evidence: unknown[] };
     }) | null;
   blocked: { status: string; eventId: string } | null;
-  lastWake: { reason: 'human_input' | 'biological_clock'; plannedAt: string; observedAt: string; activityId: string } | null;
+  lastWake: { reason: 'human_input' | 'biological_clock'; plannedAt: string; observedAt: string; activityId: string;
+    outcome_preference?: { prior: Record<string, number>; probabilities: Record<string, number>; evidence: unknown[] };
+  } | null;
   sourceEventId: string;
   sourceActionId: string;
   sourceTurnId: string;

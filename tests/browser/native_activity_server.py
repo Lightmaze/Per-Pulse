@@ -59,6 +59,9 @@ def learning_decider(directory):
         if "BROWSER_RATE_SOURCE" in text and not results:
             return "attention", {"op": "plan", "options": [
                 work("review", "ACTIVITY_BROWSER_REVIEW")]}
+        if "BROWSER_RATE_REST" in text and not results:
+            return "attention", {"op": "plan", "options": [
+                work("review", "ACTIVITY_BROWSER_REVIEW"), dict(rest(300), weight=3)]}
         if "BROWSER_RATE_TARGET" in text and not results:
             return "attention", {"op": "plan", "options": [
                 work("review", "ACTIVITY_BROWSER_REVIEW"),

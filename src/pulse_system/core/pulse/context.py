@@ -620,7 +620,8 @@ class ContextPulseController:
             "options": deepcopy(pending["arguments"].get("options", [])),
             "sourceEventId": pending["sourceEventId"], "sourceActionId": pending["actionId"],
             "sourceTurnId": pending["scope"]["turn_id"],
-            "ordinal": 0, "selected": None, "blocked": None, "lastWake": None,
+            "ordinal": 0, "selected": None, "blocked": None,
+            "lastWake": deepcopy(previous.get("lastWake")) if previous else None,
             "lastCompleted": None,
         }
 
@@ -706,6 +707,12 @@ class ContextPulseController:
                     continue
                 plan["lastWake"] = {"reason": reason, "plannedAt": selected["wake_at"],
                                     "observedAt": now.isoformat(), "activityId": selected["id"]}
+                plan["lastWake"]["policy_source"] = {
+                    "plan_id": plan["plan_id"], "sourceEventId": plan["sourceEventId"],
+                    "sourceActionId": plan["sourceActionId"], "sourceTurnId": plan["sourceTurnId"],
+                }
+                if selected.get("outcome_preference") is not None:
+                    plan["lastWake"]["outcome_preference"] = deepcopy(selected["outcome_preference"])
                 plan["selected"] = None
                 self._save(now)
                 # Let an already queued foreground turn or incoming local
