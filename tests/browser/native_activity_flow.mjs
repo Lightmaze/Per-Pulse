@@ -324,26 +324,47 @@ try {
   const reviewedUrl = learnedPage.url();
   const linkedPlan = await stagedPlan(reviewed);
   assert.equal(linkedPlan.options[0].rated_experience_id, rated.id);
-  const shared = process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE === '1';
-  const learnedActivityId = shared ? 'review' : 'recheck';
-  assert.equal(linkedPlan.options[0].id, learnedActivityId);
+  const mode = process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE || '0';
+  const shared = mode === '1';
+  const choiceSet = mode === '2';
+  const learnedActivityId = choiceSet ? 'recheck-alt' : shared ? 'review' : 'recheck';
+  assert.equal(linkedPlan.options[0].id, shared ? 'review' : 'recheck');
   assert.equal(linkedPlan.options[0].instruction, shared ? 'ACTIVITY_BROWSER_REVIEW' : 'ACTIVITY_BROWSER_RECHECK');
-  if (shared) assert.equal(linkedPlan.options[1].rated_experience_id, rated.id);
+  if (shared || choiceSet) assert.equal(linkedPlan.options[1].rated_experience_id, rated.id);
+  if (choiceSet) {
+    assert.equal(linkedPlan.options[1].id, learnedActivityId);
+    assert.equal(linkedPlan.options[2].rated_experience_id, undefined);
+  }
   await resumePractice();
   const learnedActivity = await wait(() => activationFor(reviewed), Boolean, 'rated later activity settled');
   assert.equal(learnedActivity.ratedActivitySelection.activityId, learnedActivityId);
-  assert.equal(learnedActivity.ratedActivitySelection.prior[learnedActivityId], .5);
-  assert.ok(learnedActivity.ratedActivitySelection.probabilities[learnedActivityId] > .623);
+  const { prior, probabilities } = learnedActivity.ratedActivitySelection;
+  if (choiceSet) {
+    assert.ok(Math.abs(prior.recheck - 1 / 6) < 1e-12);
+    assert.ok(Math.abs(prior['recheck-alt'] - 1 / 3) < 1e-12);
+    assert.equal(prior.fallback, .5);
+    assert.ok(probabilities.recheck + probabilities['recheck-alt'] > .623);
+    assert.ok(Math.abs(probabilities['recheck-alt'] - 2 * probabilities.recheck) < 1e-12);
+  } else {
+    assert.equal(prior[learnedActivityId], .5);
+    assert.ok(probabilities[learnedActivityId] > .623);
+  }
   const learnedRoot = (await get('/__activity/status')).roots.find(r => r.id === learnedActivity.eventId);
   const linkedEvidence = learnedRoot.selection.outcome_preference.evidence[0];
-  if (shared) {
+  if (choiceSet) {
+    assert.equal(linkedEvidence.match_kind, 'model_linked_experience_set');
+    assert.deepEqual(linkedEvidence.activity_ids, ['recheck', 'recheck-alt']);
+    assert.equal(linkedEvidence.source_activity_id, 'review');
+    assert.equal(linkedEvidence.applicability_experience_id, rated.id);
+    assert.ok(learnedRoot.selection.outcome_preference.kl <= .15);
+  } else if (shared) {
     assert.equal(linkedEvidence.match_kind, undefined);
     assert.equal(learnedRoot.selection.outcome_preference.evidence.length, 1);
   } else {
     assert.equal(linkedEvidence.match_kind, 'model_linked_experience');
     assert.equal(linkedEvidence.source_activity_id, 'review');
   }
-  assert.equal(linkedEvidence.activity_id, learnedActivityId);
+  if (!choiceSet) assert.equal(linkedEvidence.activity_id, learnedActivityId);
   assert.equal(linkedEvidence.experience_id, rated.id);
   assert.equal(linkedEvidence.root_event_id, sourceActivity.eventId);
   assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
@@ -363,7 +384,13 @@ try {
     await openActivity();
     await learnedPage.getByText('Selected ' + learnedActivityId + ' using 1 rated outcomes', { exact: true }).click();
     const probability = learnedActivity.ratedActivitySelection.probabilities[learnedActivityId];
-    await learnedPage.getByText(learnedActivityId + ': 50.0% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
+    const priorLabel = (100 * prior[learnedActivityId]).toFixed(1);
+    await learnedPage.getByText(learnedActivityId + ': ' + priorLabel + '% before ratings → ' + (100 * probability).toFixed(1) + '% at selection', { exact: true }).waitFor();
+    if (choiceSet) {
+      const other = 'recheck';
+      await learnedPage.getByText(other + ': ' + (100 * prior[other]).toFixed(1) + '% before ratings → ' +
+        (100 * probabilities[other]).toFixed(1) + '% at selection', { exact: true }).waitFor();
+    }
     await closeDialog();
   };
   await historical();
@@ -455,7 +482,7 @@ try {
   assert.equal((await get('/__activity/status')).subject, beforeRating.subject);
   await learnedPage.close();
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: 1, journey: shared ? 'shared rated experience in competing choices, exact original activity precedence, Home download, withdrawal, restart and fallback' : 'original activity rating through browser, Posture discovery, rephrased sampled work and Home download, pre-draw withdrawal, restart, fallback file and immutable history',
+  console.log(JSON.stringify({ passed: 1, journey: choiceSet ? 'one rated source conditions an unequal-weight choice set, selects and delivers the alternative, withdrawal restores fallback after restart' : shared ? 'shared rated experience in competing choices, exact original activity precedence, Home download, withdrawal, restart and fallback' : 'original activity rating through browser, Posture discovery, rephrased sampled work and Home download, pre-draw withdrawal, restart, fallback file and immutable history',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
   console.log(JSON.stringify({ passed: 1, journey: 'visible local plan, original source and persisted wake, sibling isolation, native foreground wake, revised activity, allowance, cross-Work file and Home download after restart',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
