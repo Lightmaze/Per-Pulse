@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 from pathlib import Path
 import sys
@@ -13,7 +14,24 @@ import sys
 import pytest
 import uvicorn
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "per_pulse"))
+if os.environ.get("PER_PULSE_INSTALLED_WHEEL") == "1":
+    import importlib
+    import importlib.metadata
+
+    prefix = Path(sys.prefix).resolve()
+    assert sys.prefix != sys.base_prefix, "Use an isolated wheel installation"
+    assert sys.flags.isolated, "Do not import product code from the checkout"
+    for name in ("per_pulse.app", "pulse_system", "pulse_harness"):
+        module = importlib.import_module(name)
+        assert Path(module.__file__).resolve().is_relative_to(prefix), module.__file__
+    from per_pulse.app import default_web_dir
+    web = default_web_dir().resolve()
+    assert web.is_relative_to(prefix) and (web / "index.html").is_file(), web
+    print("Installed native activity journey:", importlib.metadata.version("per-pulse"),
+          "assets:", web, flush=True)
+
+# Only the explicit model transport fixture is loaded from the test checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "per_pulse"))
 from test_native_activity_policy import fixture_app, rest, work
 
 

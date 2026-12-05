@@ -20,11 +20,19 @@ const port = socket.address().port;
 await new Promise(done => socket.close(done));
 const base = 'http://127.0.0.1:' + port;
 let serverLog = '';
+const installedWheel = process.env.PER_PULSE_INSTALLED_WHEEL === '1';
 const start = (dataDir = directory, learning = false) => {
   const child = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [
+    ...(installedWheel ? ['-I'] : []),
     join(root, 'tests/browser/native_activity_server.py'), '--data-dir', dataDir, '--port', String(port), ...(learning ? ['--learning'] : []),
-  ], { cwd: root, env: { ...process.env, PYTHONPATH: join(root, 'src') }, stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { cwd: installedWheel ? directory : root,
+    env: installedWheel ? process.env : { ...process.env, PYTHONPATH: join(root, 'src') },
+    stdio: ['ignore', 'pipe', 'pipe'] });
   child.stderr.on('data', data => { serverLog += data; });
+  child.stdout.on('data', data => {
+    serverLog += data;
+    if (installedWheel) process.stdout.write(data);
+  });
   return child;
 };
 const stop = async child => {
