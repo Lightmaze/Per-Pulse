@@ -122,16 +122,22 @@ def choose_weights(runtime, center_id, options, now):
             continue
         target = exact.get((source["activity_id"], instruction))
         if target is None:
-            # Ambiguous links from two different choices to one root
-            # are not a reason to arbitrarily favor one of those choices.
+            # A shared reference states applicability to a set, not a
+            # preference between its members. Distinct example aliases
+            # remain ambiguous; exact original choices take precedence.
             targets = references.get(first_link, []) if first_link == last_link else []
-            if len(targets) != 1:
+            if not targets or len(targets) == len(weights):
                 continue
-            target = targets[0]
-            linked[feedback["id"]] = {"match_kind": "model_linked_experience",
+            linked[feedback["id"]] = {"match_kind": (
+                                      "model_linked_experience" if len(targets) == 1
+                                      else "model_linked_experience_set"),
                                       "source_activity_id": source["activity_id"],
                                       "applicability_experience_id": first_link}
-        evidence.append({"id": feedback["id"], "action": target,
+        else:
+            targets = [target]
+        applicability = ({"action": targets[0]} if len(targets) == 1
+                         else {"actions": tuple(targets)})
+        evidence.append({"id": feedback["id"], **applicability,
                          "features": (1.0,), "value": _VALUES[feedback["verdict"]],
                          "age_seconds": age, "sources": [experience_id, root_id]})
     if not evidence:
@@ -140,7 +146,9 @@ def choose_weights(runtime, center_id, options, now):
     return {"prior": {o["id"]: choice["prior"].get(o["id"], 0.0) for o in options},
             "probabilities": {o["id"]: choice["probabilities"].get(o["id"], 0.0) for o in options},
             "evidence": [{"feedback_id": x["id"], "experience_id": x["sources"][0],
-                          "root_event_id": x["sources"][1], "activity_id": x["action"],
+                          "root_event_id": x["sources"][1],
+                          **({"activity_ids": list(x["actions"])} if "actions" in x
+                             else {"activity_id": x["action"]}),
                           **linked.get(x["id"], {})}
                          for x in choice["evidence"]],
             "kl": choice["kl"], "version": 1,

@@ -85,7 +85,15 @@ def learning_decider(directory):
                 return "posture", {"op": "find", "query": "Rated source result"}
             if len(results) == 1:
                 source = results[0]["output"]["experiences"][0]
-                shared = os.environ.get("PER_PULSE_SHARED_ACTIVITY_EXPERIENCE") == "1"
+                mode = os.environ.get("PER_PULSE_SHARED_ACTIVITY_EXPERIENCE", "0")
+                shared = mode == "1"
+                if mode == "2":
+                    return "attention", {"op": "plan", "options": [
+                        dict(work("recheck", "ACTIVITY_BROWSER_RECHECK"), rated_experience_id=source["id"]),
+                        dict(work("recheck-alt", "ACTIVITY_BROWSER_RECHECK_ALTERNATIVE"), weight=2,
+                             rated_experience_id=source["id"]),
+                        dict(work("fallback", "ACTIVITY_BROWSER_FALLBACK"), weight=3),
+                        dict(rest(60), weight=0)]}
                 target = work("review", "ACTIVITY_BROWSER_REVIEW") if shared else work(
                     "recheck", "ACTIVITY_BROWSER_RECHECK")
                 fallback = work("fallback", "ACTIVITY_BROWSER_FALLBACK")

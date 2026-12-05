@@ -595,9 +595,8 @@ try {
 // Exercise the live same-Work intervention in its own isolated browser World.
 await import('./inflight_reentry_flow.mjs');
 
-// Exercise both activity applicability cases in separate processes and Worlds.
-// The normal browser gate must cover shared references, not only rephrasing.
-for (const shared of ['0', '1']) {
+// Exercise rephrasing, exact-match precedence and set conditioning in separate Worlds.
+for (const shared of ['0', '1', '2']) {
   await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(root, 'tests/browser/native_activity_flow.mjs')], {
       env: { ...process.env, PER_PULSE_SHARED_ACTIVITY_EXPERIENCE: shared },
