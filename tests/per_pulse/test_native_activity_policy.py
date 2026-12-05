@@ -460,13 +460,22 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             assert preference["prior"]["rest"] == .5
             assert preference["probabilities"]["rest"] > .623
             assert preference["evidence"][0]["root_event_id"] == completed["rootEventId"]
-            wake_requested = True
-            assert client.post(f"/api/pages/{target}/messages", json={"content": "Wake to review."}).status_code == 202
-            woke = eventually(lambda: local_plan(client, target_center), lambda p: p and p.get("lastWake"))
+            # The foreground turn replaces the plan under a global hold.
+            # It must settle the original wake without admitting another root.
+            assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+            assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
+            woke = eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
             historical_rest = woke["lastWake"]
             assert historical_rest["reason"] == "human_input"
             assert historical_rest["plannedAt"] == sleeping["selected"]["wake_at"]
             assert historical_rest["outcome_preference"] == preference
+            assert historical_rest["policy_source"]["sourceActionId"] == sleeping["sourceActionId"]
+            assert not any(e.center_id == target_center and e.metadata.get("context_pulse") == "intended_activity"
+                           for e in runtime.causal_ledger.list_events(world_id=world, limit=100))
+            wake_requested = True
+            assert client.post(f"/api/pages/{target}/messages", json={"content": "SET_TARGET_PLAN"}).status_code == 202
+            eventually(lambda: local_plan(client, target_center), lambda p: p and p["options"])
+            assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
         eventually(lambda: client.get("/api/pages/home").json(),
             lambda v: any(m.get("reportedArtifact") and m.get("sourcePageId") == target
                           for m in v["messages"]), timeout=20)

@@ -334,17 +334,18 @@ try {
   await closeDialog();
   await reopenLearning(reviewedUrl);
   await historical();
-  await resumePractice();
   await learnedPage.goto(restingUrl);
   assert.deepEqual((await restingPlan()).selected.outcome_preference, restPreference);
-  const restComposer = learnedPage.getByRole('textbox', { name: 'Message Rated local rest', exact: true });
-  await restComposer.fill('Wake now to continue.');
-  await learnedPage.getByRole('button', { name: 'Send message', exact: true }).click();
-  const woke = await wait(restingPlan, p => p?.lastWake?.reason === 'human_input', 'rated rest wakes');
+  const beforeWake = await get('/__activity/status');
+  // One foreground turn wakes and clears the plan while practice remains
+  // disabled. Do not allow a second genuine rest to replace the first receipt.
+  await clearPlan(resting, 'Rated local rest');
+  const woke = await wait(restingPlan, p => p?.lastWake?.reason === 'human_input', 'rated rest wakes on clear');
   assert.equal(woke.lastWake.plannedAt, sampledRest.selected.wake_at);
   assert.deepEqual(woke.lastWake.outcome_preference, restPreference);
-  await wait(() => get('/api/pages/' + resting), p => p.page.status === 'idle', 'foreground wake settles');
-  await clearPlan(resting, 'Rated local rest');
+  assert.equal(woke.lastWake.policy_source.sourceActionId, sampledRest.sourceActionId);
+  assert.equal((await get('/api/pulse/weekly-usage')).usage.enabled, false);
+  assert.deepEqual((await get('/__activity/status')).roots, beforeWake.roots);
   await reopenLearning(restingUrl);
   assert.deepEqual((await restingPlan()).lastWake, woke.lastWake);
   await openActivity();
@@ -352,6 +353,8 @@ try {
   await lastRest.getByText('Selected rest using 1 rated outcomes', { exact: true }).click();
   await lastRest.getByText('rest: 75.0% before ratings → ' + (100 * restPreference.probabilities.rest).toFixed(1) + '% at selection', { exact: true }).waitFor();
   await closeDialog();
+  assert.equal((await get('/__activity/status')).requests, 0);
+  await resumePractice();
   const fallback = await newWork('Review after withdrawal', 'BROWSER_RATE_TARGET');
   const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
   assert.ok(!fallbackActivity.ratedActivitySelection);
