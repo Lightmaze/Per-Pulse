@@ -255,7 +255,20 @@ try {
     await wait(() => fetch(base + '/api/health'), value => value.ok, 'same learning World restart');
     await learnedPage.goto(url);
   };
-  await setBackgroundPaused(true);
+  // Starting practice creates a real Home first departure, even when the
+  // next intended activity belongs to another Work. Let that first turn
+  // finish with spending enabled before exercising the staged Work plans.
+  // Otherwise the first Pause can retain a legitimate Home continuation
+  // and consume the final hourly admission needed by the withdrawal case.
+  await resumePractice();
+  const departure = await wait(() => get('/__activity/status'),
+    s => s.admissions.some(a => a.lane === 'first_departure' && a.status === 'settled'),
+    'first Home departure settles before staged Work');
+  await wait(() => get('/api/pages/home'), v => v.page.status === 'idle' &&
+    v.messages.some(m => m.role === 'assistant' && m.status === 'settled' &&
+      m.content === 'Completed this fixture step.'), 'first Home departure has its completed reply');
+  assert.deepEqual(departure.admissions.map(a => a.lane), ['first_departure']);
+  await pausePractice();
   const ratedSource = await newWork('Rated review source', 'BROWSER_RATE_SOURCE');
   await stagedPlan(ratedSource);
   await resumePractice();
@@ -392,13 +405,17 @@ try {
   await lastRest.getByText('rest: 75.0% before ratings → ' + (100 * restPreference.probabilities.rest).toFixed(1) + '% at selection', { exact: true }).waitFor();
   await closeDialog();
   assert.equal((await get('/__activity/status')).requests, 0);
-  // Two intended roots and at most one initial Home departure may have
-  // consumed admission. Leave capacity for the final withdrawal control.
+  // The completed Home departure and two intended work roots account
+  // for exactly three admissions. The rest draw has no provider admission.
+  // Check the same finite budget before the final withdrawal control.
   const beforeFallback = (await get('/api/pulse')).budget;
+  const admissionLedger = await get('/__activity/status');
   assert.equal(beforeFallback.limit, 4);
-  assert.ok(beforeFallback.remaining >= 1, JSON.stringify({
-    budget: beforeFallback, ledger: await get('/__activity/status'),
+  assert.equal(beforeFallback.remaining, 1, JSON.stringify({
+    budget: beforeFallback, ledger: admissionLedger,
   }));
+  assert.equal(admissionLedger.admissions.filter(a => a.lane === 'first_departure').length, 1);
+  assert.equal(admissionLedger.admissions.filter(a => a.lane === 'provider_continuation').length, 0);
   await learnedPage.goto(fallbackUrl);
   assert.deepEqual((await stagedPlan(fallback)).options, linkedPlan.options);
   await resumePractice();

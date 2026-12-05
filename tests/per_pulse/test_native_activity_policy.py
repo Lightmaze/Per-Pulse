@@ -368,7 +368,7 @@ def test_two_local_plans_share_new_allowance_after_restart(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("rating", ["explicit", "ordinary", "withdrawn", "changed-purpose", "harmful-rest",
-                                    "linked", "linked-withdrawn", "linked-unrated"])
+                                    "linked", "linked-withdrawn", "linked-unrated", "linked-private"])
 def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypatch, rating):
     """An actual rated result changes a later draw, not an already selected activity."""
     original = activity_policy.sample
@@ -472,12 +472,21 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         if linked:
             assert planned["options"][0]["rated_experience_id"] == record["id"]
             assert planned["options"][0]["instruction"] == "ACTIVITY_RECHECK"
-        if rating == "linked-withdrawn":
-            # The plan is already durable. Eligibility must be checked again
-            # at the future draw, not frozen when the model proposes a link.
-            withdrawn = client.patch(f"/api/pages/{source}/posture/experiences/{record['id']}", json={
-                "expectedRevision": revised["revision"], "changes": {"active": False}})
-            assert withdrawn.status_code == 200, withdrawn.text
+        if rating in ("linked-withdrawn", "linked-private"):
+            # The plan already contains the source identity. Revalidate both
+            # activity rating withdrawal and a change to local-only scope at
+            # the future draw, rather than trusting the saved reference.
+            _settled(client, target)
+            changes = {"active": False} if rating == "linked-withdrawn" else {"scope": "context"}
+            updated = client.patch(f"/api/pages/{source}/posture/experiences/{record['id']}", json={
+                "expectedRevision": revised["revision"], "changes": changes})
+            assert updated.status_code == 200, updated.text
+            if rating == "linked-private":
+                assert updated.json()["experience"]["active"]
+                assert updated.json()["experience"]["scope"] == "context"
+                assert not any(e["id"] == record["id"] for e in
+                    client.get(f"/api/pages/{target}/posture").json()["experiences"])
+                assert local_plan(client, target_center)["options"][0]["rated_experience_id"] == record["id"]
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
         historical_rest = None
         if rating == "harmful-rest":
