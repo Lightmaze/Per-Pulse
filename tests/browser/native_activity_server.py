@@ -63,6 +63,38 @@ def decide(text, results):
     return None
 
 
+def held_replacement_decider(text, results):
+    messages = json.loads(text)
+    first = json.dumps(messages[0])
+    if any(m["role"] == "system" and m["content"].startswith(
+            "Internal provider continuation, not a user message.")
+            for m in messages[1:]):
+        if not results:
+            return "mutate_file", {"path": "obsolete-browser-result.md",
+                                   "expected_digest": None, "content": "Obsolete.\n"}
+        return None
+    if "BROWSER_HELD_PLAN" in first and not results:
+        return "attention", {"op": "plan", "options": [
+            work("measurement", "BROWSER_HELD_MEASUREMENT")]}
+    if "BROWSER_HELD_MEASUREMENT" in first and not results:
+        return "mutate_file", {"path": "held-browser-measurement.md",
+                               "expected_digest": None, "content": "Confirmed measurement: 42.\n"}
+    if "Archive only the confirmed measurement" in first and not results:
+        return "attention", {"op": "plan", "options": [
+            work("measurement", "BROWSER_ARCHIVE_MEASUREMENT"), rest(300)]}
+    if "BROWSER_ARCHIVE_MEASUREMENT" in first:
+        if not results:
+            return "read_file", {"path": "held-browser-measurement.md"}
+        if len(results) == 1:
+            assert "Confirmed measurement: 42." in json.dumps(results[-1])
+            return "mutate_file", {"path": "held-browser-archive.md",
+                                   "expected_digest": None, "content": "Archived measurement: 42 units.\n"}
+        if len(results) == 2:
+            return "work", {"op": "report", "kind": "result",
+                            "note": "Archived measurement.", "artifact_path": "held-browser-archive.md"}
+    return None
+
+
 def learning_decider(directory):
     # The first process creates the source. Reopened processes exercise the
     # same activity purpose with the actual source available to read.
@@ -146,6 +178,7 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--learning", action="store_true")
+    parser.add_argument("--held-replacement", action="store_true")
     args = parser.parse_args()
     with pytest.MonkeyPatch.context() as patch:
         if args.learning:
@@ -154,14 +187,23 @@ if __name__ == "__main__":
             patch.setattr(activity_policy, "sample",
                           lambda options, now, seq: original(options, now, seq, random.Random(
                               19 if os.environ.get("PER_PULSE_SHARED_ACTIVITY_EXPERIENCE") == "3" else 5)))
-        choose = learning_decider(Path(args.data_dir)) if args.learning else decide
+        if args.held_replacement:
+            from pulse_system.core.pulse import activity_policy
+            original = activity_policy.sample
+            rng = random.Random(4)
+            patch.setattr(activity_policy, "sample", lambda options, now, seq:
+                          original(options, now, seq, rng) if len(options) == 2
+                          else original(options, now, seq))
+        choose = (held_replacement_decider if args.held_replacement else
+                  learning_decider(Path(args.data_dir)) if args.learning else decide)
         # The learning journey isolates the three intended activity roots
         # under the same finite admission limit. Learned cross-context edges
         # can otherwise admit a genuine unrelated Home propagation between
         # browser actions. Dedicated propagation journeys exercise that lane.
         make_app, requests = fixture_app(Path(args.data_dir), patch, choose,
                                          limit=4, rounds=6,
-                                         adaptive_connections=not args.learning)
+                                         adaptive_connections=not (args.learning or args.held_replacement),
+                                         include_history=args.held_replacement)
         app = make_app(posture=args.learning)
 
         @app.get("/__activity/status")
