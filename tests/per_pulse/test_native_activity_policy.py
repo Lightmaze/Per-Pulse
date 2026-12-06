@@ -702,21 +702,28 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(
     from datetime import datetime, timedelta, timezone
     from pulse_system.core.pulse import context as pulse_context
 
-    # Only the native admission clock is accelerated, and only after the
-    # observed hourly hold. The persisted admissions, provider tickets,
-    # runtime leases and physical file timestamps are never edited.
+    # Advance only the count-window query's observation time, not the
+    # controller clock: _save(now) uses that clock to check the live lease.
+    # The actual SQL count, enqueue guard, token window and runtime fence
+    # still run against the original durable records.
     opening = None
+    controller = pulse_context.ContextPulseController
+    original_used = controller._used
+    original_next = controller._next_count_admission_after
 
-    def admission_now():
-        if opening is None:
-            return datetime.now(timezone.utc)
-        boundary, started = opening
-        # Keep the observation clock close to the opening boundary while the
-        # real worker settles. A new admission must stay in the window.
-        return boundary + timedelta(seconds=(time.monotonic() - started) / 50)
+    def count_now(now):
+        return now if opening is None else max(now, opening)
+
+    def used(self, now, conn=None):
+        return original_used(self, count_now(now), conn)
+
+    def next_admission_after(self, now, used):
+        return original_next(self, count_now(now), used)
 
     if hourly_hold:
-        monkeypatch.setattr(pulse_context, "_now", admission_now)
+        monkeypatch.setattr(controller, "_used", used)
+        monkeypatch.setattr(controller, "_next_count_admission_after", next_admission_after)
+
     def decide(text, results):
         if "ACTIVITY_BUDGET_HOLD" in text:
             if not results:
@@ -821,12 +828,10 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(
             assert target_file.stat().st_mtime_ns == original_mtime
             assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 1
             assert local_plan(client, center)["selected"]["activation_id"] == selection_id
-            # Cross the actual rolling-window boundary on the controller's
-            # clock. Keep the limit at one; the original receipt ages out.
-            # The real worker's new receipt is more than three seconds later
-            # than the root, so it stays within this accelerated window.
-            opening = (root.created_at + timedelta(hours=1, milliseconds=20),
-                       time.monotonic())
+            # Cross the rolling count-window boundary without advancing the
+            # lease or component-state clock. Keep the limit at one. The
+            # new admission is later than the root and remains in the window.
+            opening = root.created_at + timedelta(hours=1, milliseconds=20)
             child = eventually(continuation, lambda e: e is not None, timeout=20)
             assert child.parent_event_id == root.id and child.causal_id == root.causal_id
         plan = eventually(lambda: local_plan(client, center),
@@ -853,7 +858,10 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(
                  if e.center_id == center and e.metadata.get("context_pulse") == "intended_activity"]
         assert [e.id for e in roots] == [root.id]
         if hourly_hold:
-            assert client.get("/api/pulse").json()["budget"]["used"] == 1
+            budget = client.get("/api/pulse").json()["budget"]
+            assert budget["used"] == budget["limit"] == 1
+            assert datetime.fromisoformat(budget["nextAdmissionAfter"]) == (
+                child.created_at + timedelta(hours=1))
             assert runtime.pending_provider_continuations() == []
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
         assert usage["consumed"] == 3 and usage["held"] == 0
