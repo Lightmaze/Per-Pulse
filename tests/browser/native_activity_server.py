@@ -179,6 +179,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--learning", action="store_true")
     parser.add_argument("--held-replacement", action="store_true")
+    parser.add_argument("--observation", action="store_true")
     args = parser.parse_args()
     with pytest.MonkeyPatch.context() as patch:
         if args.learning:
@@ -204,13 +205,40 @@ if __name__ == "__main__":
                                          limit=4, rounds=6,
                                          adaptive_connections=not (args.learning or args.held_replacement),
                                          include_history=args.held_replacement)
-        app = make_app(posture=args.learning)
+        observation = None
+        if args.observation:
+            # Reuse the Native regression's explicit provider decisions.
+            from test_observation_learning_continuation import ObservationFixture
+            from per_pulse.app import create_app
+            from per_pulse.service import PulseSettings
+
+            patch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
+            observation = ObservationFixture(patch.setenv)
+            requests = observation.requests
+            app = create_app(Path(args.data_dir), posture=True,
+                             model_factory=observation.factory,
+                             pulse=PulseSettings(enabled=True, spontaneous_rate=0,
+                                 refractory_seconds=0, check_interval_seconds=.01,
+                                 adaptive_connections=False, max_background_pulses_per_hour=4,
+                                 max_background_main_model_rounds_per_turn=6),
+                             allow_workspace_actions=True, auto_apply_edits=True)
+        else:
+            app = make_app(posture=args.learning)
 
         @app.get("/__activity/status")
         def status():
             runtime = app.state.pages.runtime
             roots = runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
+            captures = []
+            experiences = []
+            if observation is not None:
+                captures = [r for r in runtime._native_posture._requests()
+                            if r["arguments"]["op"] == "remember_reading"]
+                experiences = runtime.harness.posture_memory.list_experiences(
+                    subject_id=runtime.continuity_engram_id)
             return {"requests": len(requests), "world": runtime.world_id,
+                    "observationCaptures": captures, "observationExperiences": experiences,
+                    "selectedPaths": observation.selected_paths if observation is not None else [],
                     "subject": runtime.continuity_engram_id,
                     "admissions": [{"id": event.id, "center": event.center_id,
                                     "status": event.status.value,
