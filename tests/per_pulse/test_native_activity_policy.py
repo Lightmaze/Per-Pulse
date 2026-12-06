@@ -1025,3 +1025,154 @@ def test_weekly_and_hourly_hold_retains_activity_across_user_revision(tmp_path, 
         import sqlite3
         with sqlite3.connect(tmp_path / "kernel.db") as conn:
             assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("hourly_hold", [True, False])
+def test_clear_plan_retires_held_activity_but_preserves_confirmed_work(tmp_path, monkeypatch, hourly_hold):
+    """A settled clear_plan retires both unadmitted and queued continuations."""
+    from datetime import timedelta
+    from pulse_system.core.pulse import context as pulse_context
+
+    opening = None
+    controller = pulse_context.ContextPulseController
+    original_used = controller._used
+    original_next = controller._next_count_admission_after
+
+    def count_now(now):
+        return now if opening is None else max(now, opening)
+
+    def used(self, now, conn=None):
+        return original_used(self, count_now(now), conn)
+
+    def next_admission_after(self, now, used):
+        return original_next(self, count_now(now), used)
+
+    monkeypatch.setattr(controller, "_used", used)
+    monkeypatch.setattr(controller, "_next_count_admission_after", next_admission_after)
+    source_text = "Confirmed measurement: 42.\n"
+    archive_text = "Archived measurement: 42 units.\n"
+
+    def decide(text, results):
+        messages = json.loads(text)
+        first = json.dumps(messages[0])
+        if any(m["role"] == "system" and m["content"].startswith(
+                "Internal provider continuation, not a user message.")
+                for m in messages[1:]):
+            # Deliberately try the obsolete effect if the host admits the
+            # retired continuation. The model is not the cancellation gate.
+            if not results:
+                return "mutate_file", {"path": "obsolete-result.md",
+                                       "expected_digest": None, "content": "Obsolete.\n"}
+            return None
+        if "SET_CANCEL_PLAN" in first and not results:
+            return "attention", {"op": "plan", "options": [work("old", "ACTIVITY_CANCEL_PLAN")]}
+        if "ACTIVITY_CANCEL_PLAN" in first and not results:
+            return "mutate_file", {"path": "cancelled-measurement.md",
+                                   "expected_digest": None, "content": source_text}
+        if "CLEAR_CANCEL_PLAN" in first and not results:
+            return "attention", {"op": "clear_plan"}
+        if "ARCHIVE_CONFIRMED_MEASUREMENT" in first:
+            if not results:
+                return "read_file", {"path": "cancelled-measurement.md"}
+            if len(results) == 1:
+                assert "Confirmed measurement: 42." in json.dumps(results[-1])
+                return "mutate_file", {"path": "archive.md",
+                                       "expected_digest": None, "content": archive_text}
+            if len(results) == 2:
+                return "work", {"op": "report", "kind": "result",
+                                "note": "Archived measurement.", "artifact_path": "archive.md"}
+        return None
+
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1 if hourly_hold else 2,
+                                rounds=6, include_history=True)
+    source = tmp_path / "workspace" / "cancelled-measurement.md"
+    obsolete = tmp_path / "workspace" / "obsolete-result.md"
+
+    def activities(runtime, center, kind):
+        return [e for e in runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
+                if e.center_id == center and e.metadata.get("context_pulse") == kind]
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 1}).status_code == 200
+        target = client.post("/api/pages", json={"title": "Measurement",
+                             "instruction": "SET_CANCEL_PLAN"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+        roots = eventually(lambda: activities(runtime, center, "intended_activity"),
+                           lambda es: len(es) == 1 and es[0].status.value == "uncertain", timeout=20)
+        root = roots[0]
+        child = None
+        if hourly_hold:
+            eventually(runtime.pending_provider_continuations,
+                       lambda rows: {"center_id": center, "count": 1} in rows)
+        else:
+            children = eventually(lambda: activities(runtime, center, "provider_continuation"),
+                                  lambda es: len(es) == 1 and es[0].status.value == "queued", timeout=20)
+            child = children[0]
+        assert source.read_text() == source_text
+        mtime = source.stat().st_mtime_ns
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        assert client.post(f"/api/pages/{target}/messages", json={
+            "content": "CLEAR_CANCEL_PLAN: cancel the remaining activity; keep the measurement."
+        }).status_code == 202
+        plan = eventually(lambda: local_plan(client, center),
+                          lambda p: p and p["version"] == 2, timeout=20)
+        assert plan["options"] == [] and plan["selected"] is None
+        if child is not None:
+            cancelled = eventually(lambda: runtime.causal_ledger.get_event(child.id),
+                                   lambda e: e.status.value == "cancelled", timeout=20)
+            assert cancelled.metadata["context_cancel_reason"] == "activity_plan_replaced"
+        assert runtime.pending_provider_continuations() == []
+        assert source.stat().st_mtime_ns == mtime
+        assert not obsolete.exists()
+        before = len(requests)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert local_plan(client, center)["version"] == 2
+        assert runtime.pending_provider_continuations() == []
+        assert len(requests) == before
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 5}).status_code == 200
+        opening = root.created_at + timedelta(hours=1, milliseconds=20)
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        # New purposeful foreground work is still possible, and can use
+        # the old confirmed material without continuing its retired plan.
+        assert client.post(f"/api/pages/{target}/messages", json={
+            "content": "ARCHIVE_CONFIRMED_MEASUREMENT: archive only the confirmed source."
+        }).status_code == 202
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+                          lambda v: any(m.get("sourcePageId") == target and m.get("reportedArtifact")
+                                        for m in v["messages"]), timeout=20)
+        report = next(m for m in home["messages"] if m.get("sourcePageId") == target
+                      and m.get("reportedArtifact"))
+        assert report["reportedArtifact"]["path"] == "archive.md"
+        artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"]
+                        if a["path"] == "archive.md")
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == archive_text.encode()
+        assert source.read_text() == source_text and source.stat().st_mtime_ns == mtime
+        assert not obsolete.exists()
+        assert runtime.pending_provider_continuations() == []
+        children = activities(runtime, center, "provider_continuation")
+        assert [(e.id, e.status.value) for e in children] == (
+            [(child.id, "cancelled")] if child is not None else [])
+        assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
+        usage = client.get("/api/pulse/weekly-usage").json()["usage"]
+        assert usage["consumed"] == 1 and usage["held"] == 0
+        assert usage["states"]["uncertain"] == 0
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(requests)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert local_plan(client, center)["options"] == []
+        assert runtime.pending_provider_continuations() == []
+        assert len(requests) == before
+        assert source.stat().st_mtime_ns == mtime and not obsolete.exists()
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == archive_text.encode()
+        import sqlite3
+        with sqlite3.connect(tmp_path / "kernel.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 2

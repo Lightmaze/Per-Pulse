@@ -392,6 +392,46 @@ class ContextPulseController:
                 raise ValueError("activation identity already belongs to a different selection")
             return event
 
+    def activity_plan_replaced(self, event) -> bool:
+        """A settled plan revision retires continuations of its old selection."""
+        with self.storage._lock:
+            root = event
+            while root.metadata.get("context_pulse") == "provider_continuation":
+                parent = self.ledger.get_event(root.parent_event_id) if root.parent_event_id else None
+                if (parent is None or parent.world_id != root.world_id
+                        or parent.center_id != root.center_id or parent.engram_id != root.engram_id
+                        or parent.causal_id != root.causal_id or parent.seq >= root.seq):
+                    return False
+                root = parent
+            if root.metadata.get("context_pulse") != "intended_activity":
+                return False
+            selection = root.metadata.get("activity_selection", {})
+            source = selection.get("policy_source")
+            if not isinstance(source, dict) or not source.get("sourceActionId"):
+                return False  # Direct/older activations without a plan receipt.
+            plan = self._state["activity_plans"].get(self._key(root.center_id))
+            return plan is not None and any(
+                source.get(key) != plan[key]
+                for key in ("sourceEventId", "sourceActionId", "sourceTurnId")
+            )
+
+    def _cancel_replaced_activity_continuations(self) -> None:
+        """Repair queued children after the durable plan revision, also on restart."""
+        if not self._state["activity_plans"]:
+            return
+        rows = self.storage._conn.execute(
+            "SELECT id FROM causal_events WHERE world_id=? AND status='queued' "
+            "AND json_extract(metadata, '$.context_pulse')='provider_continuation'",
+            (self.world_id,),
+        ).fetchall()
+        for (event_id,) in rows:
+            event = self.ledger.get_event(event_id)
+            if event is not None and self.activity_plan_replaced(event):
+                self.ledger.cancel_intended_activity(
+                    event.id, world_id=self.world_id, continuation=True,
+                    runtime_fence=self.fence(),
+                )
+
     def request_provider_continuation(self, event, turn_id, *, round_slice=False):
         """Retain safe unfinished work with its confirmed state as SELF input."""
         from .autonomy import (PROVIDER_CONTINUATION_ORIENTATION,
@@ -1428,6 +1468,7 @@ class ContextPulseController:
             # Commit/discard staged model intents even when autonomous
             # admission is held. No background model is started here.
             self._reconcile_attention(now)
+            self._cancel_replaced_activity_continuations()
             # Explicit time steps belong to the person who asked for them;
             # they continue even when background activity is off or held.
             if self._advance_ticks(now):

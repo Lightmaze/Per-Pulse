@@ -8473,6 +8473,8 @@ class RuntimeService(_RuntimeShutdownCoordinator):
             safe = False
         if not safe or event is None:
             return None
+        if self._context_pulse is not None and self._context_pulse.activity_plan_replaced(event):
+            return None
         return turn, event
 
     def pending_provider_continuations(self):
