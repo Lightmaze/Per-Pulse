@@ -31,7 +31,7 @@ def rest(seconds):
 
 
 def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous_rate=0,
-                adaptive_connections=True):
+                adaptive_connections=True, include_history=False):
     monkeypatch.setenv("PER_PULSE_PLAN_FIXTURE_KEY", "synthetic-credential")
     requests = []
 
@@ -41,7 +41,7 @@ def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous
             current = messages[max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0):]
             results = [json.loads(m["content"]) for m in current if m["role"] == "tool"]
             requests.append((scope, json.dumps(current[0])))
-            action = decide(json.dumps(current[0]), results)
+            action = decide(json.dumps(current if include_history else current[0]), results)
             if action:
                 name, arguments = action
                 delta = {"tool_calls": [{"index": 0, "id": f"fixture-{len(requests)}",
@@ -878,3 +878,146 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(
         assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected
         assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 3
         assert len(requests) == before
+
+
+def test_weekly_and_hourly_hold_retains_activity_across_user_revision(tmp_path, monkeypatch):
+    """A foreground revision must not strand the original safe activity."""
+    from datetime import timedelta
+    from pulse_system.core.pulse import context as pulse_context
+
+    opening = None
+    controller = pulse_context.ContextPulseController
+    original_used = controller._used
+    original_next = controller._next_count_admission_after
+
+    def count_now(now):
+        return now if opening is None else max(now, opening)
+
+    def used(self, now, conn=None):
+        return original_used(self, count_now(now), conn)
+
+    def next_admission_after(self, now, used):
+        return original_next(self, count_now(now), used)
+
+    monkeypatch.setattr(controller, "_used", used)
+    monkeypatch.setattr(controller, "_next_count_admission_after", next_admission_after)
+    original = "Confirmed measurement: 42.\n"
+    revised = "Revised conclusion: 42 units, not a percentage.\n"
+
+    def decide(text, results):
+        messages = json.loads(text)
+        first = json.dumps(messages[0])
+        if "SET_REVISABLE_HOLD" in first and not results:
+            return "attention", {"op": "plan", "options": [work("write", "ACTIVITY_REVISABLE_HOLD")]}
+        if "REVISE_HELD_ACTIVITY" in first:
+            # The user's foreground turn acknowledges the change. The later
+            # native continuation, not the foreground turn, makes the result.
+            if "The previous turn reached the autonomous request limit or pause." not in text:
+                return None
+            if not results:
+                return "read_file", {"path": "held-measurement.md"}
+            if len(results) == 1:
+                assert "Confirmed measurement: 42." in json.dumps(results[-1])
+                return "mutate_file", {"path": "revised-conclusion.md",
+                                       "expected_digest": None, "content": revised}
+            if len(results) == 2:
+                return "work", {"op": "report", "kind": "result",
+                                "note": "Revised conclusion ready.",
+                                "artifact_path": "revised-conclusion.md"}
+        elif "ACTIVITY_REVISABLE_HOLD" in first and not results:
+            return "mutate_file", {"path": "held-measurement.md",
+                                   "expected_digest": None, "content": original}
+        return None
+
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1, rounds=6,
+                                include_history=True)
+    source_file = tmp_path / "workspace" / "held-measurement.md"
+    result_file = tmp_path / "workspace" / "revised-conclusion.md"
+
+    def events(runtime, center):
+        return [e for e in runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
+                if e.center_id == center]
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 1}).status_code == 200
+        target = client.post("/api/pages", json={"title": "Measurement",
+                             "instruction": "SET_REVISABLE_HOLD"}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+
+        def held_root():
+            return next((e for e in events(runtime, center)
+                         if e.metadata.get("context_pulse") == "intended_activity"
+                         and e.status.value == "uncertain"), None)
+
+        root = eventually(held_root, lambda e: e is not None, timeout=20)
+        eventually(runtime.pending_provider_continuations,
+                   lambda rows: {"center_id": center, "count": 1} in rows)
+        selection = local_plan(client, center)["selected"]["activation_id"]
+        assert source_file.read_text() == original
+        mtime = source_file.stat().st_mtime_ns
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        assert client.post(f"/api/pages/{target}/messages", json={
+            "content": "REVISE_HELD_ACTIVITY: use the confirmed measurement in units, not a percentage. "
+                       "Continue the same work when the allowance returns.",
+        }).status_code == 202
+
+        def settled_revision():
+            return next((e for e in events(runtime, center)
+                         if e.source.value == "user" and e.seq > root.seq
+                         and e.status.value == "settled"), None)
+
+        revision = eventually(settled_revision, lambda e: e is not None, timeout=20)
+        assert runtime.causal_ledger.get_event(root.id).metadata.get(
+            "provider_continuation_superseded_by") == revision.id
+        assert not result_file.exists()
+        assert source_file.stat().st_mtime_ns == mtime
+        assert not any(e.metadata.get("context_pulse") == "provider_continuation"
+                       for e in events(runtime, center))
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 1
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert local_plan(client, center)["selected"]["activation_id"] == selection
+        eventually(runtime.pending_provider_continuations,
+                   lambda rows: {"center_id": center, "count": 1} in rows)
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 5}).status_code == 200
+        opening = root.created_at + timedelta(hours=1, milliseconds=20)
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        plan = eventually(lambda: local_plan(client, center),
+                          lambda p: p and p.get("lastCompleted"), timeout=20)
+        completed = plan["lastCompleted"]
+        assert completed["rootEventId"] == root.id
+        child = runtime.causal_ledger.get_event(completed["terminalEventId"])
+        assert child.parent_event_id == root.id and child.causal_id == root.causal_id
+        assert child.status.value == "settled"
+        assert source_file.stat().st_mtime_ns == mtime
+        assert source_file.read_text() == original
+        assert result_file.read_text() == revised
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+                          lambda v: any(m.get("sourcePageId") == target and m.get("reportedArtifact")
+                                        for m in v["messages"]), timeout=20)
+        report = next(m for m in home["messages"] if m.get("sourcePageId") == target
+                      and m.get("reportedArtifact"))
+        assert report["reportedArtifact"]["path"] == "revised-conclusion.md"
+        artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"]
+                        if a["path"] == "revised-conclusion.md")
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == revised.encode()
+        usage = client.get("/api/pulse/weekly-usage").json()["usage"]
+        assert usage["consumed"] == 5 and usage["held"] == 0
+        assert usage["states"]["uncertain"] == 0
+        assert runtime.pending_provider_continuations() == []
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert local_plan(client, center)["lastCompleted"]["rootEventId"] == root.id
+        assert source_file.stat().st_mtime_ns == mtime
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == revised.encode()
+        import sqlite3
+        with sqlite3.connect(tmp_path / "kernel.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 2
