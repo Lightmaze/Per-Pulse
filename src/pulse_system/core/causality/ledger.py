@@ -930,7 +930,8 @@ class CausalLedger:
             return cancelled.rowcount == 1
 
     def cancel_intended_activity(self, event_id: str, *, world_id: str,
-                                 runtime_fence: RuntimeFence | None = None) -> bool:
+                                 runtime_fence: RuntimeFence | None = None,
+                                 continuation: bool = False) -> bool:
         """Replace an unstarted native plan activation without replaying effects."""
         now = _now()
         with self._transaction() as conn:
@@ -941,8 +942,9 @@ class CausalLedger:
                 "updated_at = ?, settled_at = ?, resolution = NULL, resolution_note = NULL "
                 "WHERE id = ? AND world_id = ? AND status = 'queued' AND flow IS NULL "
                 "AND domain = 'pulse' AND kind = 'spontaneous' AND source = 'self' "
-                "AND json_extract(metadata, '$.context_pulse') = 'intended_activity'",
-                (_ts(now), _ts(now), event_id, world_id),
+                "AND json_extract(metadata, '$.context_pulse') = ?",
+                (_ts(now), _ts(now), event_id, world_id,
+                 "provider_continuation" if continuation else "intended_activity"),
             )
             return cancelled.rowcount == 1
 
