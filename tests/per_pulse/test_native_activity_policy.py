@@ -695,8 +695,35 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected
 
 
-def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(tmp_path, monkeypatch):
-    """Exercise the missing combination: a selected activity runs out of requests mid-step."""
+@pytest.mark.parametrize("hourly_hold", [False, True], ids=["weekly", "weekly-and-hourly"])
+def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(
+        tmp_path, monkeypatch, hourly_hold):
+    """Recover the original activity even when continuation admission must wait."""
+    from datetime import datetime, timedelta, timezone
+    from pulse_system.core.pulse import context as pulse_context
+
+    # Advance only the count-window query's observation time, not the
+    # controller clock: _save(now) uses that clock to check the live lease.
+    # The actual SQL count, enqueue guard, token window and runtime fence
+    # still run against the original durable records.
+    opening = None
+    controller = pulse_context.ContextPulseController
+    original_used = controller._used
+    original_next = controller._next_count_admission_after
+
+    def count_now(now):
+        return now if opening is None else max(now, opening)
+
+    def used(self, now, conn=None):
+        return original_used(self, count_now(now), conn)
+
+    def next_admission_after(self, now, used):
+        return original_next(self, count_now(now), used)
+
+    if hourly_hold:
+        monkeypatch.setattr(controller, "_used", used)
+        monkeypatch.setattr(controller, "_next_count_admission_after", next_admission_after)
+
     def decide(text, results):
         if "ACTIVITY_BUDGET_HOLD" in text:
             if not results:
@@ -711,7 +738,7 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(t
                                  "options": [work("write", "ACTIVITY_BUDGET_HOLD")]}
         return None
 
-    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=2)
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1 if hourly_hold else 2)
     target_file = tmp_path / "workspace" / "held-activity.md"
     expected = b"Confirmed work before the allowance hold.\n"
 
@@ -730,18 +757,30 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(t
                     if e.center_id == center and
                     e.metadata.get("context_pulse") == "intended_activity"]
 
-        def queued_continuation():
+        def continuation():
             return next((e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
                          if e.center_id == center and
-                         e.metadata.get("context_pulse") == "provider_continuation" and
-                         e.status.value == "queued"), None)
+                         e.metadata.get("context_pulse") == "provider_continuation"), None)
 
-        child = eventually(queued_continuation, lambda e: e is not None, timeout=20)
-        roots = activities()
-        assert len(roots) == 1
+        roots = eventually(activities, lambda es: len(es) == 1 and
+                           es[0].status.value == "uncertain", timeout=20)
         root = roots[0]
-        assert root.status.value == "uncertain"
-        assert child.parent_event_id == root.id and child.causal_id == root.causal_id
+        if hourly_hold:
+            eventually(runtime.pending_provider_continuations,
+                       lambda rows: {"center_id": center, "count": 1} in rows)
+            eventually(lambda: local_plan(client, center),
+                       lambda p: p and (p.get("blocked") or {}).get("status") ==
+                       "awaiting_native_continuation")
+            assert continuation() is None
+            budget = client.get("/api/pulse").json()["budget"]
+            assert budget["used"] == budget["limit"] == 1
+            assert datetime.fromisoformat(budget["nextAdmissionAfter"]) == (
+                root.created_at + timedelta(hours=1))
+            child = None
+        else:
+            child = eventually(continuation, lambda e: e is not None and
+                               e.status.value == "queued", timeout=20)
+            assert child.parent_event_id == root.id and child.causal_id == root.causal_id
         assert target_file.read_bytes() == expected
         original_mtime = target_file.stat().st_mtime_ns
         plan = local_plan(client, center)
@@ -760,7 +799,12 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(t
         runtime = client.app.state.pages.runtime
         assert runtime.world_id == world and runtime.continuity_engram_id == subject
         assert client.get("/api/pulse").json()["paused"] is True
-        assert runtime.causal_ledger.get_event(child.id).status.value == "queued"
+        if hourly_hold:
+            eventually(runtime.pending_provider_continuations,
+                       lambda rows: {"center_id": center, "count": 1} in rows)
+            assert continuation() is None
+        else:
+            assert runtime.causal_ledger.get_event(child.id).status.value == "queued"
         assert local_plan(client, center)["selected"]["activation_id"] == selection_id
         assert target_file.stat().st_mtime_ns == original_mtime
         assert len(requests) == before
@@ -769,6 +813,27 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(t
         assert client.patch("/api/pulse/weekly-usage",
                             json={"enabled": True, "weeklyLimit": 3}).status_code == 200
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        if hourly_hold:
+            # Observe the held, unpaused subject across multiple native ticks.
+            # Weekly spending is restored, but an hour slot is still missing.
+            eventually(lambda: local_plan(client, center),
+                       lambda p: p and (p.get("blocked") or {}).get("status") ==
+                       "awaiting_native_continuation")
+            eventually(lambda: datetime.now(timezone.utc),
+                       lambda now: now >= root.created_at + timedelta(seconds=3))
+            assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+            assert continuation() is None
+            assert {"center_id": center, "count": 1} in runtime.pending_provider_continuations()
+            assert len(requests) == before
+            assert target_file.stat().st_mtime_ns == original_mtime
+            assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 1
+            assert local_plan(client, center)["selected"]["activation_id"] == selection_id
+            # Cross the rolling count-window boundary without advancing the
+            # lease or component-state clock. Keep the limit at one. The
+            # new admission is later than the root and remains in the window.
+            opening = root.created_at + timedelta(hours=1, milliseconds=20)
+            child = eventually(continuation, lambda e: e is not None, timeout=20)
+            assert child.parent_event_id == root.id and child.causal_id == root.causal_id
         plan = eventually(lambda: local_plan(client, center),
                           lambda p: p and p.get("lastCompleted"), timeout=20)
         assert plan["lastCompleted"]["rootEventId"] == root.id
@@ -792,6 +857,12 @@ def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(t
         roots = [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
                  if e.center_id == center and e.metadata.get("context_pulse") == "intended_activity"]
         assert [e.id for e in roots] == [root.id]
+        if hourly_hold:
+            budget = client.get("/api/pulse").json()["budget"]
+            assert budget["used"] == budget["limit"] == 1
+            assert datetime.fromisoformat(budget["nextAdmissionAfter"]) == (
+                child.created_at + timedelta(hours=1))
+            assert runtime.pending_provider_continuations() == []
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
         assert usage["consumed"] == 3 and usage["held"] == 0
         assert usage["states"]["uncertain"] == 0
