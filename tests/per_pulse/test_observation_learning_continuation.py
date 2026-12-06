@@ -9,12 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from material_fixture import MaterialFixture
 from per_pulse.app import create_app
 from per_pulse.service import PulseSettings
-from test_native_activity_policy import local_plan, work
+from test_native_activity_policy import local_plan, rest, work
 from test_pulse_integration import eventually
 
 PLAN = "SET_OBSERVATION_PLAN"
@@ -73,6 +74,10 @@ class ObservationFixture(MaterialFixture):
                     "title": "Calibration handbook", "excerpt": PASSAGE, "note": NOTE})
             self.prepared = results[1]["output"]
             return self.response("Selected the handbook passage. [Explicit synthetic fixture]")
+        if "CANCEL_OBSERVATION" in instruction and not results:
+            return self.response(tool="attention", arguments={"op": "clear_plan"})
+        if "REPLACE_OBSERVATION" in instruction and not results:
+            return self.response(tool="attention", arguments={"op": "plan", "options": [rest(300)]})
         if PLAN in instruction and not results:
             return self.response(tool="attention", arguments={
                 "op": "plan", "options": [work("observe", ACTIVITY)]})
@@ -95,7 +100,9 @@ class ObservationFixture(MaterialFixture):
         return self.response("Completed this fixture step.")
 
 
-def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retire", [None, "CANCEL_OBSERVATION", "REPLACE_OBSERVATION"],
+                         ids=["continue", "clear", "replace"])
+def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(tmp_path, monkeypatch, retire):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
 
@@ -140,23 +147,38 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert record["arguments"]["receipt_id"] == fixture.reading["receipt_id"]
         assert record["arguments"]["excerpt"] == PASSAGE
         assert journal(runtime) == []
+        assert record["status"] == "prepared"
         assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 2
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        if retire:
+            assert client.post(f"/api/pages/{target}/messages", json={"content": retire}).status_code == 202
+            eventually(lambda: local_plan(client, center),
+                       lambda p: p and p["version"] == 2, timeout=30)
+            eventually(lambda: runtime.causal_ledger.get_event(child.id),
+                       lambda e: e.status.value == "cancelled", timeout=30)
+            eventually(lambda: source_records(runtime)[0],
+                       lambda row: row["status"] == "cancelled", timeout=30)
 
     with TestClient(app(), base_url="http://localhost") as client:
         runtime = client.app.state.pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"] is True
-        assert runtime.causal_ledger.get_event(child.id).status.value == "queued"
+        assert runtime.causal_ledger.get_event(child.id).status.value == ("cancelled" if retire else "queued")
         assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 3}).status_code == 200
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
-        completed = eventually(lambda: local_plan(client, center),
-                               lambda p: p and p.get("lastCompleted"), timeout=30)["lastCompleted"]
-        assert completed["rootEventId"] == root.id and completed["terminalEventId"] == child.id
-        assert runtime.causal_ledger.get_event(child.id).status.value == "settled"
+        if retire:
+            assert runtime.pending_provider_continuations() == []
+            assert journal(runtime) == []
+        else:
+            completed = eventually(lambda: local_plan(client, center),
+                                   lambda p: p and p.get("lastCompleted"), timeout=30)["lastCompleted"]
+            assert completed["rootEventId"] == root.id and completed["terminalEventId"] == child.id
+            assert runtime.causal_ledger.get_event(child.id).status.value == "settled"
+            eventually(lambda: source_records(runtime)[0],
+                       lambda row: row["status"] != "prepared", timeout=30)
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        assert usage["consumed"] == 3 and usage["held"] == 0 and usage["states"]["uncertain"] == 0
+        assert usage["consumed"] == (2 if retire else 3) and usage["held"] == 0 and usage["states"]["uncertain"] == 0
 
         # Ordinary foreground work receives no lesson ID or preferred filename
         # from the user. The explicit fixture chooses using admitted advice.
@@ -182,7 +204,13 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert client.get(download).content == delivered
         assert journal(runtime) == retained
         assert (workspace / "handbook.txt").stat().st_mtime_ns == mtime
-        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 3
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == (2 if retire else 3)
+        if retire:
+            assert runtime.causal_ledger.get_event(child.id).status.value == "cancelled"
+            assert records[0]["status"] == "cancelled" and retained == []
+            assert delivered == ("# Calibration summary\n" + DRAFT).encode()
+            assert fixture.selected_paths == ["draft-input.txt"]
+            return
         # Keep the assertion after actual delivery and a second restart so the
         # baseline failure reports the consequence, not only a journal status.
         assert len(retained) == 1 and delivered == RESULT.encode(), {
@@ -195,5 +223,7 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert saved["source"]["reading_receipt_id"] == fixture.reading["receipt_id"]
         assert saved["source"]["selected_excerpt"]["sha256"] == hashlib.sha256(PASSAGE.encode()).hexdigest()
         assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
+        assert saved["source"]["learning_settlement_turn_id"] != saved["source"]["learning_turn_id"]
+        assert runtime.causal_ledger.get_event(saved["source"]["learning_settlement_result_id"]).parent_event_id == child.id
         assert saved["feedback"] == [] and "outcome" not in saved["encounter"]
         assert fixture.selected_paths == ["measured-input.txt"]

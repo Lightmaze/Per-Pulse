@@ -16,7 +16,7 @@ import re
 import threading
 from typing import Any, Mapping
 
-from pulse_harness.core.contracts import ActionStatus, ToolDescriptor, TurnStatus
+from pulse_harness.core.contracts import ActionStatus, ModelRoundStatus, ToolDescriptor, TurnStatus
 from pulse_harness.core.errors import RedactionRequired, ScopeConflict
 from pulse_harness.core.replay import bound_text
 from pulse_harness.core.scope import HarnessScope
@@ -971,6 +971,80 @@ class NativePosture:
                 subject_id = successors[0][0]
         return False
 
+    def _observation_continuation(self, source, scope):
+        """Follow the original native safe continuation, not a later task.
+
+        Only observation captures use this boundary. An interrupted feedback
+        or revision still requires its own successful source turn. The
+        continuation receipt is produced by Runtime after checking settled
+        Kernel effects; this observer never admits work or repeats an action.
+        """
+        r = self.runtime
+        ledger = r.causal_ledger
+        reasons = {"autonomous_weekly_requests_exhausted",
+                   "autonomous_weekly_requests_paused", "autonomous_round_slice_complete"}
+        origin = ledger.get_event(source.event_id)
+        if (origin is None or origin.world_id != r.world_id
+                or origin.engram_id != scope.engram_id
+                or origin.center_id != self._center(scope)
+                or origin.metadata.get("context_pulse") not in {"intended_activity", "provider_continuation"}):
+            return "cancelled", None
+        event, previous = origin, source
+        for _ in range(256):
+            if (previous.state is not HarnessTurnState.UNCERTAIN
+                    or previous.error_code not in reasons
+                    or event.status is not CausalEventStatus.UNCERTAIN):
+                return "cancelled", None
+            child = ledger.find_causal_event_by_idempotency(
+                r.world_id, f"provider-continuation-v1:{r.world_id}:{previous.id}")
+            if child is None:
+                # An hourly hold may prevent even the child from entering the
+                # queue. Reuse the native safety/plan check without admitting it.
+                candidate = r._provider_continuation_candidate(previous.id)
+                return ("pending", None) if candidate is not None else ("cancelled", None)
+            if (child.world_id != origin.world_id or child.engram_id != origin.engram_id
+                    or child.center_id != origin.center_id or child.causal_id != origin.causal_id
+                    or child.parent_event_id != event.id
+                    or child.domain is not CausalEventDomain.PULSE
+                    or child.kind is not CausalEventKind.SPONTANEOUS
+                    or child.source is not CausalEventSource.SELF
+                    or child.metadata.get("context_pulse") != "provider_continuation"
+                    or child.metadata.get("source_turn_id") != previous.id
+                    or child.seq is None or event.seq is None or child.seq <= event.seq):
+                return "cancelled", None
+            if child.status in {CausalEventStatus.QUEUED, CausalEventStatus.RUNNING}:
+                return "pending", None
+            if child.status is CausalEventStatus.SETTLED:
+                results = [item for item in ledger.get_children(child.id)
+                           if item.kind is CausalEventKind.ASSISTANT_RESULT
+                           and item.status is CausalEventStatus.SETTLED]
+                if len(results) != 1:
+                    return "cancelled", None
+                try:
+                    _, terminal = _settled_result(r, scope.engram_id, scope.context_id, results[0].id)
+                    terminal_scope = scope.for_turn(terminal.id)
+                    if r.kernel_service.store.get_turn(terminal_scope).status is not TurnStatus.SUCCEEDED:
+                        return "cancelled", None
+                except ScopeConflict:
+                    return "cancelled", None
+                return "settled", terminal
+            if child.status is not CausalEventStatus.UNCERTAIN:
+                return "cancelled", None
+            # A second safe slice has its own exact accepted turn. Use the
+            # indexed native event relation, not a scan of subject history.
+            with r.storage._lock:
+                rows = r.storage._conn.execute(
+                    "SELECT id FROM harness_turns WHERE event_id=? AND state='uncertain' LIMIT 2",
+                    (child.id,),
+                ).fetchall()
+            if len(rows) != 1:
+                return "cancelled", None
+            previous = ledger.get_turn_for_world(rows[0][0], r.world_id)
+            if previous is None or previous.engram_id != scope.engram_id:
+                return "cancelled", None
+            event = child
+        return "cancelled", None
+
     def drain(self) -> None:
         """Admit successful experiences during the existing Runtime tick."""
         r = self.runtime
@@ -985,17 +1059,29 @@ class NativePosture:
                     continue
                 if source.state is HarnessTurnState.RUNNING:
                     continue
-                if source.state is not HarnessTurnState.SETTLED or not source.result_event_id:
-                    self._finish(record, "cancelled", "source_did_not_settle")
-                    continue
                 scope = HarnessScope.from_dict(record["source_scope"])
+                settlement = source
+                continued = source.state is not HarnessTurnState.SETTLED or not source.result_event_id
+                if continued:
+                    if record["arguments"]["op"] not in {"remember_reading", "remember_command", "remember_web"}:
+                        self._finish(record, "cancelled", "source_did_not_settle")
+                        continue
+                    state, settlement = self._observation_continuation(source, scope)
+                    if state == "pending":
+                        continue
+                    if state != "settled":
+                        self._finish(record, "cancelled", "source_did_not_settle")
+                        continue
                 try:
                     action = r.kernel_service.store.get_action(scope, record["source_action_id"])
                     turn = r.kernel_service.store.get_turn(scope)
                 except ScopeConflict:
                     self._finish(record, "blocked", "native_source_unavailable")
                     continue
-                if (turn.status is not TurnStatus.SUCCEEDED or action.status is not ActionStatus.SUCCEEDED
+                safe_origin = (r.harness.can_supersede(turn) or r.harness.can_continue_superseded_slice(turn)
+                               if continued else turn.status is TurnStatus.SUCCEEDED)
+                if (not safe_origin or (continued and not action.result_delivered)
+                        or action.status is not ActionStatus.SUCCEEDED
                         or action.tool_name != NAME or dict(action.arguments) != record["arguments"]
                         or _digest(record["arguments"]) != record["arguments_digest"]
                         or r._native_kernel_context_for_turn(record["subject"], source.id) != scope.context_id):
@@ -1086,11 +1172,28 @@ class NativePosture:
                         if record["arguments"]["op"] in {"remember_reading", "remember_command", "remember_web"}:
                             # The passage was a real tool observation; separately
                             # retain whether its selector used a test provider.
-                            result = r.causal_ledger.get_event(source.result_event_id)
+                            result = r.causal_ledger.get_event(settlement.result_event_id)
                             if result is None:
                                 self._finish(record, "blocked", "source_result_unavailable")
                                 continue
                             evidence = str(result.metadata.get("evidence_class", "UNKNOWN"))
+                            if continued:
+                                # The terminal response may use a different
+                                # provider after restart. Classify the actual
+                                # selecting turn's durable completed rounds.
+                                rounds = [item for item in r.kernel_service.store.model_rounds_for_turn(scope)
+                                          if item.status is ModelRoundStatus.COMPLETED]
+                                flags = [item.provider_evidence.get("test_only") for item in rounds]
+                                if any(flag is True for flag in flags):
+                                    evidence = "TEST_DOUBLE"
+                                elif flags and all(flag is False for flag in flags):
+                                    evidence = ("KERNEL_PROVIDER_USAGE_DURABLE"
+                                                if all(item.provider_usage is not None for item in rounds)
+                                                else "KERNEL_PROVIDER_USAGE_UNACCOUNTED")
+                                else:
+                                    evidence = "UNKNOWN"
+                                experience["source"]["learning_settlement_turn_id"] = settlement.id
+                                experience["source"]["learning_settlement_result_id"] = result.id
                             experience["source"]["selector_evidence_class"] = evidence
                             if evidence in {"TEST_DOUBLE", "EXPLICIT_MOCK"}:
                                 experience["record_type"] = "constructed_fixture"
