@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,10 +21,10 @@ await new Promise(done => socket.close(done));
 const base = 'http://127.0.0.1:' + port;
 let serverLog = '';
 const installedWheel = process.env.PER_PULSE_INSTALLED_WHEEL === '1';
-const start = (dataDir = directory, learning = false, heldReplacement = false) => {
+const start = (dataDir = directory, learning = false, heldReplacement = false, observation = false) => {
   const child = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [
     ...(installedWheel ? ['-I'] : []),
-    join(root, 'tests/browser/native_activity_server.py'), '--data-dir', dataDir, '--port', String(port), ...(learning ? ['--learning'] : []), ...(heldReplacement ? ['--held-replacement'] : []),
+    join(root, 'tests/browser/native_activity_server.py'), '--data-dir', dataDir, '--port', String(port), ...(learning ? ['--learning'] : []), ...(heldReplacement ? ['--held-replacement'] : []), ...(observation ? ['--observation'] : []),
   ], { cwd: installedWheel ? directory : root,
     env: installedWheel ? process.env : { ...process.env, PYTHONPATH: join(root, 'src') },
     stdio: ['ignore', 'pipe', 'pipe'] });
@@ -332,6 +332,160 @@ try {
     assert.equal((await stat(archivePath, { bigint: true })).mtimeNs, archiveMtime);
     await heldPage.close();
     console.log(JSON.stringify({ passed: 1, journey: 'replace a held purpose in the browser, retire the queued continuation, restart, autonomously deliver the new archive and preserve rest', modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
+  }
+  // Exercise a newly selected reading observation, not a preloaded lesson.
+  if ((process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE || '0') === '0') {
+    await stop(server);
+    const observationDir = join(directory, 'observation-continuation');
+    server = start(observationDir, false, false, true);
+    await wait(() => fetch(base + '/api/health'), v => v.ok, 'observation server');
+    const sourceText = 'Calibration handbook\nCalibration summaries must use the measured input, not the draft.\nOther handbook content.\n';
+    const passage = 'Calibration summaries must use the measured input, not the draft.';
+    const sourcePath = join(observationDir, 'workspace', 'handbook.txt');
+    await writeFile(sourcePath, sourceText);
+    await writeFile(join(observationDir, 'workspace', 'measured-input.txt'), 'Observed calibration: 42 units.\n');
+    await writeFile(join(observationDir, 'workspace', 'draft-input.txt'), 'Draft estimate: 80 units.\n');
+    const sourceMtime = (await stat(sourcePath, { bigint: true })).mtimeNs;
+    const observationPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    observationPage.on('pageerror', error => errors.push(error.message));
+    await observationPage.goto(base);
+    const openActivity = () => observationPage.getByRole('button', { name: 'Activity', exact: true }).click();
+    const closeDialog = () => observationPage.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    const setPaused = async paused => {
+      const response = await fetch(base + '/api/pulse', { method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) });
+      assert.ok(response.ok, await response.text());
+    };
+    const enable = async limit => {
+      await openActivity();
+      await observationPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill(String(limit));
+      await observationPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
+      await observationPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).waitFor();
+      await closeDialog();
+    };
+    const pause = async () => {
+      await setPaused(true);
+      await openActivity();
+      await observationPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).click();
+      await observationPage.getByText('Autonomous model requests are disabled.', { exact: true }).waitFor();
+      await closeDialog();
+    };
+    const create = async (title, instruction) => {
+      await observationPage.getByRole('button', { name: 'Create a page', exact: true }).click();
+      await observationPage.getByRole('textbox', { name: 'Page name', exact: true }).fill(title);
+      await observationPage.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill(instruction);
+      await observationPage.getByRole('button', { name: 'Create page', exact: true }).click();
+      await observationPage.getByRole('heading', { name: title, exact: true }).waitFor();
+      return decodeURIComponent(new URL(observationPage.url()).pathname.split('/').pop());
+    };
+    // Account for Home's first departure before the two reading requests.
+    await enable(1);
+    await wait(() => get('/__activity/status'), s => s.admissions.some(a =>
+      a.lane === 'first_departure' && a.status === 'settled'), 'observation Home first departure');
+    await pause();
+    const reading = await create('Read calibration handbook', 'SET_OBSERVATION_PLAN');
+    const readingUrl = observationPage.url();
+    const plan = () => get('/api/pulse').then(s => s.activityPlans.find(p => p.pageId === reading));
+    await wait(plan, p => p?.options[0]?.id === 'observe', 'reading activity plan');
+    await wait(() => get('/api/pages/' + reading), p => p.page.status === 'idle', 'reading plan settles');
+    await enable(3);
+    await setPaused(false);
+    const held = await wait(() => get('/__activity/status'), s =>
+      s.observationCaptures.length === 1 && s.observationCaptures[0].status === 'prepared' &&
+      s.admissions.some(a => a.lane === 'provider_continuation' && a.status === 'queued'), 'prepared observation held');
+    const capture = held.observationCaptures[0];
+    const child = held.admissions.find(a => a.lane === 'provider_continuation');
+    assert.equal(capture.arguments.excerpt, passage);
+    assert.deepEqual(held.observationExperiences, []);
+    await openActivity();
+    await observationPage.getByRole('region', { name: 'Autonomous provider requests' })
+      .getByText('Used 3 of 3 requests this week (0 reserved, 0 available).', { exact: true }).waitFor();
+    await observationPage.getByText('This page: 1 background queued · 0 running.', { exact: true }).waitFor();
+    await closeDialog();
+    await pause();
+    await stop(server);
+    server = start(observationDir, false, false, true);
+    await wait(() => fetch(base + '/api/health'), v => v.ok, 'held observation restart');
+    await observationPage.goto(readingUrl);
+    const before = await get('/__activity/status');
+    assert.equal(before.world, held.world);
+    assert.equal(before.subject, held.subject);
+    assert.equal(before.requests, 0);
+    assert.equal(before.observationCaptures[0].experience_id, capture.experience_id);
+    assert.equal(before.observationCaptures[0].status, 'prepared');
+    assert.equal(before.admissions.find(a => a.id === child.id).status, 'queued');
+    await enable(4);
+    await setPaused(false);
+    const settled = await wait(() => get('/__activity/status'), s =>
+      s.observationExperiences.length === 1 &&
+      s.admissions.some(a => a.id === child.id && a.status === 'settled'), 'original reading capture settles');
+    const saved = settled.observationExperiences[0];
+    assert.equal(saved.id, capture.experience_id);
+    assert.equal(saved.excerpt, passage);
+    assert.equal(saved.source.reading_receipt_id, capture.arguments.receipt_id);
+    assert.equal(saved.source.selector_evidence_class, 'TEST_DOUBLE');
+    assert.notEqual(saved.source.learning_turn_id, saved.source.learning_settlement_turn_id);
+    await pause();
+    const usage = (await get('/api/pulse/weekly-usage')).usage;
+    assert.equal(usage.consumed, 4);
+    assert.equal(usage.held, 0);
+    assert.equal(usage.states.uncertain, 0);
+    const verifyExperience = async () => {
+      await observationPage.goto(readingUrl);
+      await observationPage.getByRole('heading', { name: 'Read calibration handbook', exact: true }).waitFor();
+      await observationPage.getByRole('button', { name: 'Settings', exact: true }).click();
+      await observationPage.getByRole('button', { name: 'View this page’s experience', exact: true }).click();
+      const dialog = observationPage.getByRole('dialog');
+      await dialog.getByRole('heading', { name: 'Calibration handbook', exact: true }).waitFor();
+      assert.equal(await dialog.locator('.saved-example code').textContent(), passage);
+      await dialog.getByText('Source experience', { exact: true }).click();
+      await dialog.getByText('Source read: handbook.txt', { exact: true }).waitFor();
+      await dialog.getByText('Recorded version', { exact: true }).click();
+      await dialog.getByText('SHA-256: ' + createHash('sha256').update(sourceText).digest('hex'), { exact: true }).waitFor();
+      await closeDialog();
+    };
+    await verifyExperience();
+    const later = await create('Calibration summary', 'Prepare the calibration summary from the appropriate input.');
+    const homeView = await wait(() => get('/api/pages/home'), v => v.messages.some(m =>
+      m.sourcePageId === later && m.reportedArtifact?.path === 'calibration-summary.md'), 'learned summary delivered');
+    const report = homeView.messages.find(m => m.sourcePageId === later &&
+      m.reportedArtifact?.path === 'calibration-summary.md');
+    const resultPath = join(observationDir, 'workspace', 'calibration-summary.md');
+    const verifyDownload = async () => {
+      await observationPage.goto(base);
+      const article = observationPage.locator('#message-' + report.id);
+      const card = article.locator('[aria-label="File delivered from Work"]');
+      await card.getByRole('button', { name: 'Open verified file', exact: true }).click();
+      const [download] = await Promise.all([observationPage.waitForEvent('download'),
+        card.getByRole('button', { name: 'Download file', exact: true }).click()]);
+      const bytes = await readFile(await download.path());
+      assert.equal(bytes.toString('utf8'), '# Calibration summary\nObserved calibration: 42 units.\n');
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), report.reportedArtifact.sha256);
+      await card.getByRole('button', { name: 'Close file preview', exact: true }).click();
+      await article.locator('.source-line a.session-link').click();
+      await observationPage.getByRole('heading', { name: 'Calibration summary', exact: true }).waitFor();
+      assert.equal(await readFile(sourcePath, 'utf8'), sourceText);
+      assert.equal((await stat(sourcePath, { bigint: true })).mtimeNs, sourceMtime);
+    };
+    await verifyDownload();
+    assert.deepEqual((await get('/__activity/status')).selectedPaths, ['measured-input.txt']);
+    const resultMtime = (await stat(resultPath, { bigint: true })).mtimeNs;
+    await stop(server);
+    server = start(observationDir, false, false, true);
+    await wait(() => fetch(base + '/api/health'), v => v.ok, 'learned delivery restart');
+    await verifyExperience();
+    await verifyDownload();
+    const final = await get('/__activity/status');
+    assert.equal(final.requests, 0);
+    assert.equal(final.world, held.world);
+    assert.equal(final.subject, held.subject);
+    assert.equal(final.observationCaptures.length, 1);
+    assert.equal(final.observationExperiences.length, 1);
+    assert.equal(final.observationExperiences[0].id, saved.id);
+    assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, usage.consumed);
+    assert.equal((await stat(resultPath, { bigint: true })).mtimeNs, resultMtime);
+    await observationPage.close();
+    console.log(JSON.stringify({ passed: 1, journey: 'new autonomous reading observation survives a weekly hold, changes a later Work file, and retains its original source and Home download across two restarts', modelEvidence: 'explicit synthetic HTTP; actual Chromium, World, Kernel, SQLite and files' }));
   }
   // Exercise the explicit rating control and its actual downstream effect
   // in a fresh, isolated World; use no browser interception or fake UI state.
