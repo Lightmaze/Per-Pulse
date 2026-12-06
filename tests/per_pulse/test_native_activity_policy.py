@@ -1027,12 +1027,20 @@ def test_weekly_and_hourly_hold_retains_activity_across_user_revision(tmp_path, 
             assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 2
 
 
+@pytest.mark.parametrize("replace_plan", [False, True], ids=["clear", "replace"])
 @pytest.mark.parametrize("hourly_hold", [True, False])
-def test_clear_plan_retires_held_activity_but_preserves_confirmed_work(tmp_path, monkeypatch, hourly_hold):
-    """A settled clear_plan retires both unadmitted and queued continuations."""
+def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_path, monkeypatch, hourly_hold, replace_plan):
+    """Clear or replace a held plan, retaining confirmed work for the next purpose."""
     from datetime import timedelta
     from pulse_system.core.pulse import context as pulse_context
 
+    # Use the real weighted sampler: replacement work once, then a long rest.
+    # Reuse the old option ID so retirement must follow the plan receipt.
+    rng = random.Random(4)
+    original_sample = activity_policy.sample
+    monkeypatch.setattr(activity_policy, "sample", lambda options, now, seq:
+                        original_sample(options, now, seq, rng) if len(options) == 2
+                        else original_sample(options, now, seq))
     opening = None
     controller = pulse_context.ContextPulseController
     original_used = controller._used
@@ -1070,6 +1078,9 @@ def test_clear_plan_retires_held_activity_but_preserves_confirmed_work(tmp_path,
             return "mutate_file", {"path": "cancelled-measurement.md",
                                    "expected_digest": None, "content": source_text}
         if "CLEAR_CANCEL_PLAN" in first and not results:
+            if replace_plan:
+                return "attention", {"op": "plan", "options": [
+                    work("old", "ARCHIVE_CONFIRMED_MEASUREMENT"), rest(300)]}
             return "attention", {"op": "clear_plan"}
         if "ARCHIVE_CONFIRMED_MEASUREMENT" in first:
             if not results:
@@ -1119,7 +1130,13 @@ def test_clear_plan_retires_held_activity_but_preserves_confirmed_work(tmp_path,
         }).status_code == 202
         plan = eventually(lambda: local_plan(client, center),
                           lambda p: p and p["version"] == 2, timeout=20)
-        assert plan["options"] == [] and plan["selected"] is None
+        assert plan["selected"] is None
+        if replace_plan:
+            assert plan["options"] == [work("old", "ARCHIVE_CONFIRMED_MEASUREMENT"), rest(300)]
+            assert plan["sourceActionId"] != root.metadata["activity_selection"]["policy_source"]["sourceActionId"]
+        else:
+            assert plan["options"] == []
+        new_source = plan["sourceActionId"]
         if child is not None:
             cancelled = eventually(lambda: runtime.causal_ledger.get_event(child.id),
                                    lambda e: e.status.value == "cancelled", timeout=20)
@@ -1133,17 +1150,19 @@ def test_clear_plan_retires_held_activity_but_preserves_confirmed_work(tmp_path,
         runtime = client.app.state.pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert local_plan(client, center)["version"] == 2
+        assert local_plan(client, center)["sourceActionId"] == new_source
         assert runtime.pending_provider_continuations() == []
         assert len(requests) == before
         assert client.patch("/api/pulse/weekly-usage",
-                            json={"enabled": True, "weeklyLimit": 5}).status_code == 200
+                            json={"enabled": True, "weeklyLimit": 8 if replace_plan else 5}).status_code == 200
         opening = root.created_at + timedelta(hours=1, milliseconds=20)
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
-        # New purposeful foreground work is still possible, and can use
-        # the old confirmed material without continuing its retired plan.
-        assert client.post(f"/api/pages/{target}/messages", json={
-            "content": "ARCHIVE_CONFIRMED_MEASUREMENT: archive only the confirmed source."
-        }).status_code == 202
+        # The clear case uses a new foreground request. The replacement
+        # case must depart autonomously with no further user input.
+        if not replace_plan:
+            assert client.post(f"/api/pages/{target}/messages", json={
+                "content": "ARCHIVE_CONFIRMED_MEASUREMENT: archive only the confirmed source."
+            }).status_code == 202
         home = eventually(lambda: client.get("/api/pages/home").json(),
                           lambda v: any(m.get("sourcePageId") == target and m.get("reportedArtifact")
                                         for m in v["messages"]), timeout=20)
@@ -1159,16 +1178,35 @@ def test_clear_plan_retires_held_activity_but_preserves_confirmed_work(tmp_path,
         children = activities(runtime, center, "provider_continuation")
         assert [(e.id, e.status.value) for e in children] == (
             [(child.id, "cancelled")] if child is not None else [])
-        assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
+        if replace_plan:
+            completed = eventually(lambda: local_plan(client, center),
+                                   lambda p: p and p.get("lastCompleted"), timeout=20)
+            new_root = runtime.causal_ledger.get_event(completed["lastCompleted"]["rootEventId"])
+            assert new_root.id != root.id and new_root.engram_id == subject
+            assert new_root.status.value == "settled"
+            assert new_root.metadata["activity_selection"]["policy_source"]["sourceActionId"] == new_source
+            assert completed["lastCompleted"]["terminalEventId"] == new_root.id
+            resting = eventually(lambda: local_plan(client, center),
+                                 lambda p: (p.get("selected") or {}).get("kind") == "rest")
+            wake_at = resting["selected"]["wake_at"]
+            assert {e.id for e in activities(runtime, center, "intended_activity")} == {root.id, new_root.id}
+        else:
+            assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        assert usage["consumed"] == 1 and usage["held"] == 0
+        assert usage["consumed"] == (5 if replace_plan else 1) and usage["held"] == 0
         assert usage["states"]["uncertain"] == 0
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
         before = len(requests)
 
     with TestClient(app(), base_url="http://localhost") as client:
         runtime = client.app.state.pages.runtime
-        assert local_plan(client, center)["options"] == []
+        plan = local_plan(client, center)
+        assert plan["sourceActionId"] == new_source
+        if replace_plan:
+            assert plan["lastCompleted"]["rootEventId"] == new_root.id
+            assert plan["selected"]["wake_at"] == wake_at
+        else:
+            assert plan["options"] == []
         assert runtime.pending_provider_continuations() == []
         assert len(requests) == before
         assert source.stat().st_mtime_ns == mtime and not obsolete.exists()
