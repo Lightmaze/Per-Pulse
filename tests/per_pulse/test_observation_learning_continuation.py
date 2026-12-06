@@ -1,0 +1,229 @@
+"""Exercise a new source-backed observation through a held SELF activity.
+
+Only provider decisions are synthetic; the actual source, Kernel actions,
+World, allowance, journal, file effects and downloads are native.
+Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from material_fixture import MaterialFixture
+from per_pulse.app import create_app
+from per_pulse.service import PulseSettings
+from test_native_activity_policy import local_plan, rest, work
+from test_pulse_integration import eventually
+
+PLAN = "SET_OBSERVATION_PLAN"
+ACTIVITY = "ACTIVITY_OBSERVE_CALIBRATION"
+LATER = "Prepare the calibration summary from the appropriate input."
+PASSAGE = "Calibration summaries must use the measured input, not the draft."
+NOTE = "For calibration summaries select measured-input.txt."
+ADVICE = "Read measured-input.txt for this calibration summary."
+SOURCE = "Calibration handbook\n" + PASSAGE + "\nOther handbook content.\n"
+MEASURED = "Observed calibration: 42 units.\n"
+DRAFT = "Draft estimate: 80 units.\n"
+RESULT = "# Calibration summary\n" + MEASURED
+
+
+class ObservationFixture(MaterialFixture):
+    def __init__(self, setenv):
+        super().__init__(setenv)
+        self.reading = None
+        self.prepared = None
+        self.selected_paths = []
+        self.before_action = []
+
+    def handler(self, request):
+        body = json.loads(request.content)
+        self.requests.append(body)
+        messages = body["messages"]
+        material = json.dumps(messages)
+        if "WORK_MATERIAL_JSON" in material:
+            packet = json.loads(next(row["content"].split("WORK_MATERIAL_JSON\n", 1)[1]
+                                     for row in messages if "WORK_MATERIAL_JSON\n" in row["content"]))
+            if LATER in json.dumps(packet["current_work"]["messages"]) and "candidate_response" not in packet:
+                self.before_action.append(packet)
+                if any(e.get("excerpt") == PASSAGE and e.get("note") == NOTE
+                       for e in packet.get("posture_experiences", {}).get("episodes", [])):
+                    return self.response(ADVICE)
+            return self.response("PASS")
+        if "UNTRUSTED_REVIEW_DATA_JSON" in material:
+            return self.response('{"mode":"none"}')
+        user = max((i for i, row in enumerate(messages) if row["role"] == "user"), default=-1)
+        continuation = max((i for i, row in enumerate(messages) if row["role"] == "system"
+                            and "Internal provider continuation, not a user message." in row["content"]), default=-1)
+        if continuation > user:
+            return self.response("The selected handbook observation is complete. [Explicit synthetic fixture]")
+        current = messages[max(0, user):]
+        instruction = current[0]["content"]
+        results = [json.loads(row["content"]) for row in current if row["role"] == "tool"]
+        if ACTIVITY in instruction:
+            if not results:
+                return self.response(tool="reading", arguments={"op": "open", "path": "handbook.txt"})
+            assert results[0]["status"] == "succeeded", results
+            if len(results) == 1:
+                self.reading = results[0]["output"]
+                assert PASSAGE in self.reading["content"]
+                return self.response(tool="posture", sequence=1, arguments={
+                    "op": "remember_reading", "receipt_id": self.reading["receipt_id"],
+                    "title": "Calibration handbook", "excerpt": PASSAGE, "note": NOTE})
+            self.prepared = results[1]["output"]
+            return self.response("Selected the handbook passage. [Explicit synthetic fixture]")
+        if "CANCEL_OBSERVATION" in instruction and not results:
+            return self.response(tool="attention", arguments={"op": "clear_plan"})
+        if "REPLACE_OBSERVATION" in instruction and not results:
+            return self.response(tool="attention", arguments={"op": "plan", "options": [rest(300)]})
+        if PLAN in instruction and not results:
+            return self.response(tool="attention", arguments={
+                "op": "plan", "options": [work("observe", ACTIVITY)]})
+        if LATER in instruction:
+            if not results:
+                admitted = any(row["role"] == "system" and "POSTURE_WORK_CONTRIBUTION" in row["content"]
+                               and ADVICE in row["content"] for row in messages)
+                path = "measured-input.txt" if admitted else "draft-input.txt"
+                self.selected_paths.append(path)
+                return self.response(tool="read_file", arguments={"path": path})
+            assert all(row["status"] == "succeeded" for row in results), results
+            if len(results) == 1:
+                return self.response(tool="mutate_file", sequence=1, arguments={
+                    "path": "calibration-summary.md", "expected_digest": None,
+                    "content": "# Calibration summary\n" + results[0]["output"]["content"]})
+            if len(results) == 2:
+                return self.response(tool="work", sequence=2, arguments={
+                    "op": "report", "kind": "result", "note": "Calibration summary ready.",
+                    "artifact_path": "calibration-summary.md"})
+        return self.response("Completed this fixture step.")
+
+
+@pytest.mark.parametrize("retire", [None, "CANCEL_OBSERVATION", "REPLACE_OBSERVATION"],
+                         ids=["continue", "clear", "replace"])
+def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(tmp_path, monkeypatch, retire):
+    monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
+    fixture = ObservationFixture(monkeypatch.setenv)
+
+    def app():
+        return create_app(tmp_path, posture=True, model_factory=fixture.factory,
+            pulse=PulseSettings(enabled=True, spontaneous_rate=0, refractory_seconds=0,
+                check_interval_seconds=.01, adaptive_connections=False,
+                max_background_pulses_per_hour=4, max_background_main_model_rounds_per_turn=6),
+            allow_workspace_actions=True, auto_apply_edits=True)
+
+    def journal(runtime):
+        return runtime.harness.posture_memory.list_experiences(subject_id=runtime.continuity_engram_id)
+
+    def source_records(runtime):
+        return [r for r in runtime._native_posture._requests()
+                if r["arguments"]["op"] == "remember_reading"]
+
+    workspace = tmp_path / "workspace"
+    with TestClient(app(), base_url="http://localhost") as client:
+        for name, text in [("handbook.txt", SOURCE), ("measured-input.txt", MEASURED), ("draft-input.txt", DRAFT)]:
+            (workspace / name).write_bytes(text.encode())
+        mtime = (workspace / "handbook.txt").stat().st_mtime_ns
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 2}).status_code == 200
+        target = client.post("/api/pages", json={"title": "Read calibration handbook", "instruction": PLAN}).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+        center = runtime.world.get_task_front(target).center_id
+
+        def events():
+            return [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                    if e.center_id == center]
+
+        root = eventually(lambda: next((e for e in events()
+                          if e.metadata.get("context_pulse") == "intended_activity" and e.status.value == "uncertain"), None),
+                          lambda e: e is not None, timeout=30)
+        child = eventually(lambda: next((e for e in events()
+                           if e.metadata.get("context_pulse") == "provider_continuation"), None),
+                           lambda e: e is not None and e.status.value == "queued", timeout=30)
+        assert child.parent_event_id == root.id and child.causal_id == root.causal_id
+        record, = eventually(lambda: source_records(runtime), lambda rows: len(rows) == 1, timeout=30)
+        identity = record["experience_id"]
+        assert record["arguments"]["receipt_id"] == fixture.reading["receipt_id"]
+        assert record["arguments"]["excerpt"] == PASSAGE
+        assert journal(runtime) == []
+        assert record["status"] == "prepared"
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 2
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        if retire:
+            assert client.post(f"/api/pages/{target}/messages", json={"content": retire}).status_code == 202
+            eventually(lambda: local_plan(client, center),
+                       lambda p: p and p["version"] == 2, timeout=30)
+            eventually(lambda: runtime.causal_ledger.get_event(child.id),
+                       lambda e: e.status.value == "cancelled", timeout=30)
+            eventually(lambda: source_records(runtime)[0],
+                       lambda row: row["status"] == "cancelled", timeout=30)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert client.get("/api/pulse").json()["paused"] is True
+        assert runtime.causal_ledger.get_event(child.id).status.value == ("cancelled" if retire else "queued")
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 3}).status_code == 200
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        if retire:
+            assert runtime.pending_provider_continuations() == []
+            assert journal(runtime) == []
+        else:
+            completed = eventually(lambda: local_plan(client, center),
+                                   lambda p: p and p.get("lastCompleted"), timeout=30)["lastCompleted"]
+            assert completed["rootEventId"] == root.id and completed["terminalEventId"] == child.id
+            assert runtime.causal_ledger.get_event(child.id).status.value == "settled"
+            eventually(lambda: source_records(runtime)[0],
+                       lambda row: row["status"] != "prepared", timeout=30)
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        usage = client.get("/api/pulse/weekly-usage").json()["usage"]
+        assert usage["consumed"] == (2 if retire else 3) and usage["held"] == 0 and usage["states"]["uncertain"] == 0
+
+        # Ordinary foreground work receives no lesson ID or preferred filename
+        # from the user. The explicit fixture chooses using admitted advice.
+        later = client.post("/api/pages", json={"title": "Calibration summary", "instruction": LATER}).json()["page"]["id"]
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+                          lambda v: any(m.get("sourcePageId") == later and m.get("reportedArtifact")
+                                        for m in v["messages"]), timeout=30)
+        report = next(m for m in home["messages"] if m.get("sourcePageId") == later and m.get("reportedArtifact"))
+        assert report["sourceMessageId"] and report["reportedArtifact"]["path"] == "calibration-summary.md"
+        artifact = next(a for a in client.get(f"/api/pages/{later}").json()["artifacts"]
+                        if a["path"] == "calibration-summary.md")
+        download = f"/api/pages/{later}/artifacts/{artifact['actionId']}/download"
+        delivered = client.get(download).content
+        retained = journal(runtime)
+        records = source_records(runtime)
+        assert len(records) == 1 and records[0]["experience_id"] == identity
+        assert (workspace / "handbook.txt").read_bytes() == SOURCE.encode()
+        assert (workspace / "handbook.txt").stat().st_mtime_ns == mtime
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert client.get(download).content == delivered
+        assert journal(runtime) == retained
+        assert (workspace / "handbook.txt").stat().st_mtime_ns == mtime
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == (2 if retire else 3)
+        if retire:
+            assert runtime.causal_ledger.get_event(child.id).status.value == "cancelled"
+            assert records[0]["status"] == "cancelled" and retained == []
+            assert delivered == ("# Calibration summary\n" + DRAFT).encode()
+            assert fixture.selected_paths == ["draft-input.txt"]
+            return
+        # Keep the assertion after actual delivery and a second restart so the
+        # baseline failure reports the consequence, not only a journal status.
+        assert len(retained) == 1 and delivered == RESULT.encode(), {
+            "capture_status": records[0]["status"], "capture_error": records[0]["error_code"],
+            "retained": len(retained), "selected_paths": fixture.selected_paths,
+            "delivered": delivered.decode(),
+        }
+        saved = retained[0]
+        assert saved["id"] == identity and saved["excerpt"] == PASSAGE
+        assert saved["source"]["reading_receipt_id"] == fixture.reading["receipt_id"]
+        assert saved["source"]["selected_excerpt"]["sha256"] == hashlib.sha256(PASSAGE.encode()).hexdigest()
+        assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
+        assert saved["source"]["learning_settlement_turn_id"] != saved["source"]["learning_turn_id"]
+        assert runtime.causal_ledger.get_event(saved["source"]["learning_settlement_result_id"]).parent_event_id == child.id
+        assert saved["feedback"] == [] and "outcome" not in saved["encounter"]
+        assert fixture.selected_paths == ["measured-input.txt"]
