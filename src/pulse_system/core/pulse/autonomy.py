@@ -31,6 +31,7 @@ ROUND_SLICE_CONTINUATION_ORIENTATION = (
 PROVIDER_CONTINUATION_ORIENTATION = (
     "The previous turn reached the autonomous request limit or pause. "
     "Its confirmed actions remain in this context's history. "
-    "When requests are available, continue the unfinished work. "
+    "When requests are available, continue useful unfinished work in light of later user instructions, "
+    "including revisions or cancellation. "
     "Check the current status of any prepared handoffs before relying on their delivery."
 )

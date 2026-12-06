@@ -1130,7 +1130,9 @@ class CausalLedger:
                 return
             source, successor = self._row_to_turn(source_row), self._row_to_turn(next_row)
             if (source.state is not HarnessTurnState.UNCERTAIN
-                    or source.error_code != "autonomous_round_slice_complete"
+                    or source.error_code not in {"autonomous_round_slice_complete",
+                                                "autonomous_weekly_requests_exhausted",
+                                                "autonomous_weekly_requests_paused"}
                     or successor.state is not HarnessTurnState.RUNNING
                     or source.engram_id != successor.engram_id
                     or source.execution_context != successor.execution_context):
@@ -1147,9 +1149,17 @@ class CausalLedger:
                     or revision.kind is not CausalEventKind.STIMULUS
                     or revision.source is not CausalEventSource.USER):
                 return
-            if "round_slice_superseded_by" not in original.metadata:
+            # Preserve the existing round-slice witness for older Worlds.
+            if source.error_code == "autonomous_round_slice_complete":
+                witness = "round_slice_superseded_by"
+            else:
+                from pulse_system.core.pulse.autonomy import permits_round_slice
+                if not permits_round_slice(original):
+                    return
+                witness = "provider_continuation_superseded_by"
+            if witness not in original.metadata:
                 metadata = dict(original.metadata)
-                metadata["round_slice_superseded_by"] = revision.id
+                metadata[witness] = revision.id
                 conn.execute(
                     "UPDATE causal_events SET metadata=? WHERE id=?",
                     (json.dumps(_metadata(metadata), ensure_ascii=False, sort_keys=True), original.id),
