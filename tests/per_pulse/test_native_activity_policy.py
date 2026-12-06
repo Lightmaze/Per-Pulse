@@ -912,7 +912,11 @@ def test_weekly_and_hourly_hold_retains_activity_across_user_revision(tmp_path, 
         if "REVISE_HELD_ACTIVITY" in first:
             # The user's foreground turn acknowledges the change. The later
             # native continuation, not the foreground turn, makes the result.
-            if "The previous turn reached the autonomous request limit or pause." not in text:
+            # The stored event orientation is not the provider transcript:
+            # the host projects an attributed system notice for this turn.
+            if not any(m["role"] == "system" and m["content"].startswith(
+                    "Internal provider continuation, not a user message.")
+                    for m in messages[1:]):
                 return None
             if not results:
                 return "read_file", {"path": "held-measurement.md"}
