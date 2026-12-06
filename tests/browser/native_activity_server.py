@@ -84,15 +84,18 @@ def learning_decider(directory):
             if not results:
                 return "posture", {"op": "find", "query": "Rated source result"}
             if len(results) == 1:
-                source = results[0]["output"]["experiences"][0]
+                found = results[0]["output"]["experiences"]
                 mode = os.environ.get("PER_PULSE_SHARED_ACTIVITY_EXPERIENCE", "0")
+                aliases = mode == "3"
+                source = next(e for e in found if e["title"] == "Rated source result") if aliases else found[0]
+                alternative = next(e for e in found if e["title"] == "Rated source result (alternative)") if aliases else source
                 shared = mode == "1"
-                if mode == "2":
+                if mode in ("2", "3"):
                     return "attention", {"op": "plan", "options": [
                         dict(work("recheck", "ACTIVITY_BROWSER_RECHECK"), rated_experience_id=source["id"]),
-                        dict(work("recheck-alt", "ACTIVITY_BROWSER_RECHECK_ALTERNATIVE"), weight=2,
-                             rated_experience_id=source["id"]),
-                        dict(work("fallback", "ACTIVITY_BROWSER_FALLBACK"), weight=3),
+                        dict(work("recheck-alt", "ACTIVITY_BROWSER_RECHECK_ALTERNATIVE"), weight=1 if aliases else 2,
+                             rated_experience_id=alternative["id"]),
+                        dict(work("fallback", "ACTIVITY_BROWSER_FALLBACK"), weight=2 if aliases else 3),
                         dict(rest(60), weight=0)]}
                 target = work("review", "ACTIVITY_BROWSER_REVIEW") if shared else work(
                     "recheck", "ACTIVITY_BROWSER_RECHECK")
@@ -149,7 +152,8 @@ if __name__ == "__main__":
             from pulse_system.core.pulse import activity_policy
             original = activity_policy.sample
             patch.setattr(activity_policy, "sample",
-                          lambda options, now, seq: original(options, now, seq, random.Random(5)))
+                          lambda options, now, seq: original(options, now, seq, random.Random(
+                              19 if os.environ.get("PER_PULSE_SHARED_ACTIVITY_EXPERIENCE") == "3" else 5)))
         choose = learning_decider(Path(args.data_dir)) if args.learning else decide
         # The learning journey isolates the three intended activity roots
         # under the same finite admission limit. Learned cross-context edges

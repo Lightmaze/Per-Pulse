@@ -596,7 +596,7 @@ try {
 await import('./inflight_reentry_flow.mjs');
 
 // Exercise rephrasing, exact-match precedence and set conditioning in separate Worlds.
-for (const shared of ['0', '1', '2']) {
+for (const shared of ['0', '1', '2', '3']) {
   await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(root, 'tests/browser/native_activity_flow.mjs')], {
       env: { ...process.env, PER_PULSE_SHARED_ACTIVITY_EXPERIENCE: shared },

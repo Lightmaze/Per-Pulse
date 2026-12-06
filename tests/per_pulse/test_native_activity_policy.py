@@ -369,18 +369,21 @@ def test_two_local_plans_share_new_allowance_after_restart(tmp_path, monkeypatch
 @pytest.mark.parametrize("rating", ["explicit", "ordinary", "withdrawn", "changed-purpose", "harmful-rest",
                                     "linked", "linked-withdrawn", "linked-unrated", "linked-private",
                                     "linked-revised", "linked-shared", "linked-shared-exact",
-                                    "linked-set", "linked-set-harmful", "linked-set-withdrawn"])
+                                    "linked-set", "linked-set-harmful", "linked-set-withdrawn",
+                                    "linked-set-aliases", "linked-set-aliases-withdrawn"])
 def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypatch, rating):
     """An actual rated result changes a later draw, not an already selected activity."""
     original = activity_policy.sample
     wake_requested = False
     monkeypatch.setattr(activity_policy, "sample",
-        lambda options, now, seq: original(options, now, seq, random.Random(0 if wake_requested else 5)))
+        lambda options, now, seq: original(options, now, seq, random.Random(
+            0 if wake_requested else 19 if "aliases" in rating else 5)))
     phase = "source"
     linked = rating.startswith("linked")
     shared = rating in ("linked-shared", "linked-shared-exact")
     exact_shared = rating == "linked-shared-exact"
     choice_set = rating.startswith("linked-set")
+    aliases = "aliases" in rating
     target_id = "recheck" if linked and not exact_shared else "review"
     target_instruction = "ACTIVITY_RECHECK" if linked and not exact_shared else "ACTIVITY_REVIEW"
     rated_outcome = rating not in ("ordinary", "linked-unrated")
@@ -393,13 +396,15 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             if not results:
                 return "posture", {"op": "find", "query": "Reviewed original result"}
             if len(results) == 1:
-                source = results[0]["output"]["experiences"][0]
+                found = results[0]["output"]["experiences"]
+                source = next(e for e in found if e["id"] == record["id"]) if aliases else found[0]
+                alternative = next(e for e in found if e["id"] == alias["id"]) if aliases else source
                 fallback = work("fallback", "ACTIVITY_FALLBACK")
                 if choice_set:
                     return "attention", {"op": "plan", "options": [
                         dict(work(target_id, target_instruction), rated_experience_id=source["id"]),
                         dict(work("recheck-alt", "ACTIVITY_RECHECK_ALTERNATIVE"),
-                             rated_experience_id=source["id"]),
+                             rated_experience_id=alternative["id"]),
                         dict(fallback, weight=2), dict(rest(60), weight=0)]}
                 if shared:
                     fallback["rated_experience_id"] = source["id"]
@@ -465,6 +470,22 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         assert rated.status_code == 200, rated.text
         revised = rated.json()["experience"]
         assert bool(revised["feedback"][-1]["source"].get("activity_outcome")) == rated_outcome
+        if aliases:
+            duplicate = client.post(f"/api/pages/{source}/posture/examples", json={
+                "sourceMessageId": answer_id, "title": "Reviewed original result (second example)",
+                "excerpt": answer.content,
+            })
+            assert duplicate.status_code == 201, duplicate.text
+            alias = duplicate.json()["experience"]
+            assert alias["id"] != record["id"]
+            alias_endpoint = f"/api/pages/{source}/posture/experiences/{alias['id']}"
+            rerated = client.post(alias_endpoint + "/feedback", json={
+                "expectedRevision": alias["revision"], "verdict": "useful",
+                "evidence": "The same original result is useful for the alternative.",
+                "resultMessageId": answer_id, "resultOnly": True, "activityOutcome": True,
+            })
+            assert rerated.status_code == 200, rerated.text
+            alias = rerated.json()["experience"]
         if rating == "withdrawn":
             withdrawn = client.patch(f"/api/pages/{source}/posture/experiences/{record['id']}", json={
                 "expectedRevision": revised["revision"], "changes": {"active": False}})
@@ -503,6 +524,14 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
                 assert not any(e["id"] == record["id"] for e in
                     client.get(f"/api/pages/{target}/posture").json()["experiences"])
                 assert local_plan(client, target_center)["options"][0]["rated_experience_id"] == record["id"]
+        if aliases:
+            assert planned["options"][1]["rated_experience_id"] == alias["id"]
+            if rating == "linked-set-aliases-withdrawn":
+                _settled(client, target)
+                removed = client.patch(alias_endpoint, json={
+                    "expectedRevision": alias["revision"], "changes": {"active": False}})
+                assert removed.status_code == 200, removed.text
+                assert local_plan(client, target_center)["options"][1]["rated_experience_id"] == alias["id"]
         if rating == "linked-revised":
             # The saved plan names the first example, but a later judgment
             # of the very same original result must govern the next draw.
@@ -562,7 +591,7 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             lambda v: any(m.get("reportedArtifact") and m.get("sourcePageId") == target
                           for m in v["messages"]), timeout=20)
         learned = rating in ("explicit", "harmful-rest", "linked", "linked-shared-exact",
-                             "linked-set")
+                             "linked-set", "linked-set-aliases")
         expected = b"Reviewed source: 42.\n" if learned else b"Fallback result.\n"
         artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"]
                         if a["path"] == "rated-result.md")
@@ -571,7 +600,7 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
                  if e.center_id == target_center and e.metadata.get("context_pulse") == "intended_activity"]
         assert len(roots) == 1
         receipt = roots[0].metadata["activity_selection"]
-        assert receipt["activity_id"] == ("recheck-alt" if rating == "linked-set"
+        assert receipt["activity_id"] == ("recheck-alt" if rating in ("linked-set", "linked-set-aliases")
                                           else target_id if learned else "fallback")
         if rating in ("explicit", "linked", "linked-shared-exact"):
             preference = receipt["outcome_preference"]
@@ -592,25 +621,41 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         elif rating == "harmful-rest":
             preference = receipt["outcome_preference"]
             assert preference["probabilities"]["rest"] > .623
-        elif rating in ("linked-set", "linked-set-harmful"):
+        elif rating in ("linked-set", "linked-set-harmful", "linked-set-aliases",
+                        "linked-set-aliases-withdrawn"):
             preference = receipt["outcome_preference"]
             prior, probs = preference["prior"], preference["probabilities"]
             assert prior[target_id] == prior["recheck-alt"] == .25
             assert prior["fallback"] == .5
-            assert probs[target_id] == pytest.approx(probs["recheck-alt"])
             assert probs["rest"] == 0
             group_mass = probs[target_id] + probs["recheck-alt"]
-            if rating == "linked-set":
-                assert group_mass > .623
+            if rating == "linked-set-aliases-withdrawn":
+                assert probs[target_id] > .25
+                assert probs["recheck-alt"] < .25
+                assert group_mass < random.Random(19).random()
             else:
-                assert group_mass < .377
+                assert probs[target_id] == pytest.approx(probs["recheck-alt"])
+                if rating in ("linked-set", "linked-set-aliases"):
+                    assert group_mass > (.6772 if aliases else .623)
+                else:
+                    assert group_mass < .377
             assert preference["kl"] <= .15
             assert len(preference["evidence"]) == 1
             evidence = preference["evidence"][0]
             assert evidence["root_event_id"] == completed["rootEventId"]
-            assert evidence["activity_ids"] == [target_id, "recheck-alt"]
-            assert evidence["match_kind"] == "model_linked_experience_set"
-            assert evidence["applicability_experience_id"] == record["id"]
+            if rating == "linked-set-aliases-withdrawn":
+                assert evidence["activity_id"] == target_id
+                assert evidence["match_kind"] == "model_linked_experience"
+                assert evidence["applicability_experience_id"] == record["id"]
+                assert evidence["feedback_id"] == revised["feedback"][-1]["id"]
+            else:
+                assert evidence["activity_ids"] == [target_id, "recheck-alt"]
+                assert evidence["match_kind"] == "model_linked_experience_set"
+                if aliases:
+                    assert evidence["applicability_experience_ids"] == sorted([record["id"], alias["id"]])
+                    assert evidence["feedback_id"] == alias["feedback"][-1]["id"]
+                else:
+                    assert evidence["applicability_experience_id"] == record["id"]
         elif rating == "linked-revised":
             preference = receipt["outcome_preference"]
             assert preference["prior"][target_id] == .5
@@ -629,7 +674,7 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
             "activityId": receipt["activity_id"], "prior": preference["prior"],
             "probabilities": preference["probabilities"],
             "evidenceCount": len(preference["evidence"]),
-        } if learned or rating in ("linked-revised", "linked-set-harmful") else None)
+        } if learned or rating in ("linked-revised", "linked-set-harmful", "linked-set-aliases-withdrawn") else None)
         assert client.post(f"/api/pages/{target}/messages", json={"content": "CLEAR_SOURCE_PLAN"}).status_code == 202
         eventually(lambda: local_plan(client, target_center), lambda p: p and not p["options"])
         observed = next(a for a in client.get("/api/pulse").json()["recentActivations"]

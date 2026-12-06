@@ -212,9 +212,9 @@ try {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) });
     assert.ok(response.ok, await response.text());
   };
-  const resumePractice = async () => {
+  const resumePractice = async (weeklyLimit = 20) => {
     await openActivity();
-    await learnedPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('20');
+    await learnedPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill(String(weeklyLimit));
     await learnedPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
     await learnedPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).waitFor();
     await closeDialog();
@@ -277,6 +277,8 @@ try {
       m.content === 'Completed this fixture step.'), 'first Home departure has its completed reply');
   assert.deepEqual(departure.admissions.map(a => a.lane), ['first_departure']);
   await pausePractice();
+  const mode = process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE || '0';
+  const aliases = mode === '3';
   const ratedSource = await newWork('Rated review source', 'BROWSER_RATE_SOURCE');
   await stagedPlan(ratedSource);
   await resumePractice();
@@ -296,27 +298,34 @@ try {
   const sourceResult = (await get('/api/pages/' + ratedSource)).messages.find(m => m.id === sourceActivity.resultMessageId);
   assert.equal(sourceResult?.role, 'assistant');
   assert.equal(sourceResult?.status, 'settled');
-  await learnedPage.locator('#message-' + sourceActivity.resultMessageId).getByRole('button', { name: 'Save example', exact: true }).click();
-  const editor = learnedPage.getByRole('dialog', { name: 'Save example', exact: true });
-  await editor.getByRole('textbox', { name: 'Example name', exact: true }).fill('Rated source result');
-  await editor.getByRole('textbox', { name: 'Original passage', exact: true }).fill(sourceResult.content);
-  await editor.getByRole('button', { name: 'Save example', exact: true }).click();
-  const lesson = learnedPage.locator('.lesson').filter({ has: learnedPage.getByRole('heading', { name: 'Rated source result', exact: true }) });
-  await lesson.waitFor();
   const beforeRating = await get('/__activity/status');
-  await lesson.getByRole('button', { name: 'Give feedback', exact: true }).click();
-  await lesson.getByRole('textbox', { name: 'What changed in the result?', exact: true }).fill('The original review produced the needed source.');
-  await lesson.getByLabel('Link a result from this page (optional)', { exact: true }).selectOption(sourceActivity.resultMessageId);
-  await lesson.getByRole('checkbox', { name: 'Use this rating of the original activity result in future activity choices', exact: true }).check();
-  assert.ok(await lesson.getByRole('checkbox', { name: 'Record this result only (keep current guidance unchanged)', exact: true }).isChecked());
-  await lesson.getByRole('button', { name: 'It helped', exact: true }).click();
-  await lesson.getByText('Later feedback (1)', { exact: true }).click();
-  await lesson.getByText('Activity outcome rating', { exact: false }).waitFor();
-  const rated = (await get('/api/pages/' + ratedSource + '/posture')).experiences.find(e => e.title === 'Rated source result');
-  assert.equal(rated.feedback.at(-1).source.activity_outcome, true);
-  assert.equal(rated.feedback.at(-1).source.result_message_id, sourceActivity.resultMessageId);
+  const saveRatedExample = async title => {
+    await learnedPage.locator('#message-' + sourceActivity.resultMessageId).getByRole('button', { name: 'Save example', exact: true }).click();
+    const editor = learnedPage.getByRole('dialog', { name: 'Save example', exact: true });
+    await editor.getByRole('textbox', { name: 'Example name', exact: true }).fill(title);
+    await editor.getByRole('textbox', { name: 'Original passage', exact: true }).fill(sourceResult.content);
+    await editor.getByRole('button', { name: 'Save example', exact: true }).click();
+    const lesson = learnedPage.locator('.lesson').filter({ has: learnedPage.getByRole('heading', { name: title, exact: true }) });
+    await lesson.waitFor();
+    await lesson.getByRole('button', { name: 'Give feedback', exact: true }).click();
+    await lesson.getByRole('textbox', { name: 'What changed in the result?', exact: true }).fill('The original review produced the needed source.');
+    await lesson.getByLabel('Link a result from this page (optional)', { exact: true }).selectOption(sourceActivity.resultMessageId);
+    await lesson.getByRole('checkbox', { name: 'Use this rating of the original activity result in future activity choices', exact: true }).check();
+    assert.ok(await lesson.getByRole('checkbox', { name: 'Record this result only (keep current guidance unchanged)', exact: true }).isChecked());
+    await lesson.getByRole('button', { name: 'It helped', exact: true }).click();
+    await lesson.getByText('Later feedback (1)', { exact: true }).click();
+    await lesson.getByText('Activity outcome rating', { exact: false }).waitFor();
+    const rated = (await get('/api/pages/' + ratedSource + '/posture')).experiences.find(e => e.title === title);
+    assert.equal(rated.feedback.at(-1).source.activity_outcome, true);
+    assert.equal(rated.feedback.at(-1).source.result_message_id, sourceActivity.resultMessageId);
+    await closeDialog();
+    return rated;
+  };
+  const rated = await saveRatedExample('Rated source result');
+  const alias = aliases ? await saveRatedExample('Rated source result (alternative)') : null;
+  assert.ok(!aliases || alias.id !== rated.id);
+  const lesson = learnedPage.locator('.lesson').filter({ has: learnedPage.getByRole('heading', { name: aliases ? 'Rated source result (alternative)' : 'Rated source result', exact: true }) });
   assert.equal((await get('/__activity/status')).requests, beforeRating.requests);
-  await closeDialog();
   await clearPlan(ratedSource, 'Rated review source');
   await reopenLearning(ratedSourceUrl);
   assert.equal((await get('/__activity/status')).world, beforeRating.world);
@@ -324,13 +333,13 @@ try {
   const reviewedUrl = learnedPage.url();
   const linkedPlan = await stagedPlan(reviewed);
   assert.equal(linkedPlan.options[0].rated_experience_id, rated.id);
-  const mode = process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE || '0';
   const shared = mode === '1';
-  const choiceSet = mode === '2';
+  const choiceSet = mode === '2' || aliases;
+  const draw = aliases ? .6772 : .623;
   const learnedActivityId = choiceSet ? 'recheck-alt' : shared ? 'review' : 'recheck';
   assert.equal(linkedPlan.options[0].id, shared ? 'review' : 'recheck');
   assert.equal(linkedPlan.options[0].instruction, shared ? 'ACTIVITY_BROWSER_REVIEW' : 'ACTIVITY_BROWSER_RECHECK');
-  if (shared || choiceSet) assert.equal(linkedPlan.options[1].rated_experience_id, rated.id);
+  if (shared || choiceSet) assert.equal(linkedPlan.options[1].rated_experience_id, aliases ? alias.id : rated.id);
   if (choiceSet) {
     assert.equal(linkedPlan.options[1].id, learnedActivityId);
     assert.equal(linkedPlan.options[2].rated_experience_id, undefined);
@@ -340,11 +349,11 @@ try {
   assert.equal(learnedActivity.ratedActivitySelection.activityId, learnedActivityId);
   const { prior, probabilities } = learnedActivity.ratedActivitySelection;
   if (choiceSet) {
-    assert.ok(Math.abs(prior.recheck - 1 / 6) < 1e-12);
-    assert.ok(Math.abs(prior['recheck-alt'] - 1 / 3) < 1e-12);
+    assert.ok(Math.abs(prior.recheck - (aliases ? .25 : 1 / 6)) < 1e-12);
+    assert.ok(Math.abs(prior['recheck-alt'] - (aliases ? .25 : 1 / 3)) < 1e-12);
     assert.equal(prior.fallback, .5);
-    assert.ok(probabilities.recheck + probabilities['recheck-alt'] > .623);
-    assert.ok(Math.abs(probabilities['recheck-alt'] - 2 * probabilities.recheck) < 1e-12);
+    assert.ok(probabilities.recheck + probabilities['recheck-alt'] > draw);
+    assert.ok(Math.abs(probabilities['recheck-alt'] - (aliases ? 1 : 2) * probabilities.recheck) < 1e-12);
   } else {
     assert.equal(prior[learnedActivityId], .5);
     assert.ok(probabilities[learnedActivityId] > .623);
@@ -355,7 +364,10 @@ try {
     assert.equal(linkedEvidence.match_kind, 'model_linked_experience_set');
     assert.deepEqual(linkedEvidence.activity_ids, ['recheck', 'recheck-alt']);
     assert.equal(linkedEvidence.source_activity_id, 'review');
-    assert.equal(linkedEvidence.applicability_experience_id, rated.id);
+    if (aliases) {
+      assert.deepEqual(linkedEvidence.applicability_experience_ids, [rated.id, alias.id].sort());
+      assert.equal(linkedEvidence.feedback_id, alias.feedback.at(-1).id);
+    } else assert.equal(linkedEvidence.applicability_experience_id, rated.id);
     assert.ok(learnedRoot.selection.outcome_preference.kl <= .15);
   } else if (shared) {
     assert.equal(linkedEvidence.match_kind, undefined);
@@ -365,7 +377,7 @@ try {
     assert.equal(linkedEvidence.source_activity_id, 'review');
   }
   if (!choiceSet) assert.equal(linkedEvidence.activity_id, learnedActivityId);
-  assert.equal(linkedEvidence.experience_id, rated.id);
+  assert.equal(linkedEvidence.experience_id, aliases ? alias.id : rated.id);
   assert.equal(linkedEvidence.root_event_id, sourceActivity.eventId);
   assert.equal(learnedActivity.ratedActivitySelection.probabilities.rest, 0);
   assert.equal(learnedActivity.ratedActivitySelection.evidenceCount, 1);
@@ -432,7 +444,7 @@ try {
   await lesson.getByRole('textbox', { name: 'What changed in the result?', exact: true }).fill('Withdraw the review until a fresh observation is available.');
   await lesson.getByRole('button', { name: 'Withdraw from use', exact: true }).click();
   await wait(() => get('/api/pages/' + ratedSource + '/posture'), v => v.experiences.some(e =>
-    e.id === rated.id && !e.active), 'withdraw original activity rating');
+    e.id === (aliases ? alias.id : rated.id) && !e.active), 'withdraw original activity rating');
   await closeDialog();
   await reopenLearning(reviewedUrl);
   await historical();
@@ -469,11 +481,37 @@ try {
   assert.equal(admissionLedger.admissions.filter(a => a.lane === 'provider_continuation').length, 0);
   await learnedPage.goto(fallbackUrl);
   assert.deepEqual((await stagedPlan(fallback)).options, linkedPlan.options);
-  await resumePractice();
-  const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
-  assert.ok(!fallbackActivity.ratedActivitySelection);
+  // The previous 20-request allowance was exhausted mid-fallback in both
+  // alias-mode CI runs. Explicitly authorize the last leg through the same
+  // UI before admission; keep the hourly admission and token limits unchanged.
+  const beforeFinalUsage = (await get('/api/pulse/weekly-usage')).usage;
+  assert.equal(beforeFinalUsage.weekly_limit, 20);
+  assert.equal(beforeFinalUsage.enabled, false);
+  const finalAllowance = aliases ? 28 : 20;
+  await resumePractice(finalAllowance);
+  const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'post-withdrawal activity settles');
+  if (aliases) {
+    const selection = fallbackActivity.ratedActivitySelection;
+    assert.equal(selection.activityId, 'fallback');
+    assert.equal(selection.evidenceCount, 1);
+    assert.ok(selection.probabilities.recheck > .25);
+    assert.ok(selection.probabilities['recheck-alt'] < .25);
+    assert.ok(selection.probabilities.recheck + selection.probabilities['recheck-alt'] < draw);
+    const root = (await get('/__activity/status')).roots.find(r => r.id === fallbackActivity.eventId);
+    const evidence = root.selection.outcome_preference.evidence[0];
+    assert.equal(evidence.activity_id, 'recheck');
+    assert.equal(evidence.applicability_experience_id, rated.id);
+    assert.equal(evidence.feedback_id, rated.feedback.at(-1).id);
+    assert.equal(evidence.root_event_id, sourceActivity.eventId);
+  } else assert.ok(!fallbackActivity.ratedActivitySelection);
   await restAfterWork(fallback, 3);
   await pausePractice();
+  const finalUsage = (await get('/api/pulse/weekly-usage')).usage;
+  assert.equal(finalUsage.weekly_limit, finalAllowance);
+  assert.equal(finalUsage.enabled, false);
+  assert.equal(finalUsage.held, 0);
+  assert.ok(finalUsage.consumed > beforeFinalUsage.consumed && finalUsage.consumed <= finalAllowance);
+  assert.equal(finalUsage.states.uncertain, 0);
   await clearPlan(fallback, 'Review after withdrawal');
   await downloadResult(fallback, 'rated-browser-fallback.md', 'Fallback result.\n');
   await downloadResult(reviewed, 'rated-browser-review.md', 'Reviewed source: 42.\n');
@@ -482,7 +520,7 @@ try {
   assert.equal((await get('/__activity/status')).subject, beforeRating.subject);
   await learnedPage.close();
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ passed: 1, journey: choiceSet ? 'one rated source conditions an unequal-weight choice set, selects and delivers the alternative, withdrawal restores fallback after restart' : shared ? 'shared rated experience in competing choices, exact original activity precedence, Home download, withdrawal, restart and fallback' : 'original activity rating through browser, Posture discovery, rephrased sampled work and Home download, pre-draw withdrawal, restart, fallback file and immutable history',
+  console.log(JSON.stringify({ passed: 1, journey: aliases ? 'two rated examples of one original result condition one choice set; partial withdrawal preserves the remaining evidence, changes the sampled file, and preserves history after restart' : choiceSet ? 'one rated source conditions an unequal-weight choice set, selects and delivers the alternative, withdrawal restores fallback after restart' : shared ? 'shared rated experience in competing choices, exact original activity precedence, Home download, withdrawal, restart and fallback' : 'original activity rating through browser, Posture discovery, rephrased sampled work and Home download, pre-draw withdrawal, restart, fallback file and immutable history',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
   console.log(JSON.stringify({ passed: 1, journey: 'visible local plan, original source and persisted wake, sibling isolation, native foreground wake, revised activity, allowance, cross-Work file and Home download after restart',
     modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
