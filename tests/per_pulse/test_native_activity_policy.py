@@ -1094,8 +1094,10 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
                                 "note": "Archived measurement.", "artifact_path": "archive.md"}
         return None
 
+    # Keep the allowance ledger attributable to the two intended roots.
+    # Adaptive cross-context propagation has separate end-to-end journeys.
     app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1 if hourly_hold else 2,
-                                rounds=6, include_history=True)
+                                rounds=6, adaptive_connections=False, include_history=True)
     source = tmp_path / "workspace" / "cancelled-measurement.md"
     obsolete = tmp_path / "workspace" / "obsolete-result.md"
 
@@ -1193,7 +1195,9 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
         else:
             assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        assert usage["consumed"] == (5 if replace_plan else 1) and usage["held"] == 0
+        assert usage["consumed"] == (5 if replace_plan else 1) and usage["held"] == 0, (
+            usage, [(repr(scope), text) for scope, text in requests])
+
         assert usage["states"]["uncertain"] == 0
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
         before = len(requests)

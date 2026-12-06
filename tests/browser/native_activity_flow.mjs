@@ -21,10 +21,10 @@ await new Promise(done => socket.close(done));
 const base = 'http://127.0.0.1:' + port;
 let serverLog = '';
 const installedWheel = process.env.PER_PULSE_INSTALLED_WHEEL === '1';
-const start = (dataDir = directory, learning = false) => {
+const start = (dataDir = directory, learning = false, heldReplacement = false) => {
   const child = spawn(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'), [
     ...(installedWheel ? ['-I'] : []),
-    join(root, 'tests/browser/native_activity_server.py'), '--data-dir', dataDir, '--port', String(port), ...(learning ? ['--learning'] : []),
+    join(root, 'tests/browser/native_activity_server.py'), '--data-dir', dataDir, '--port', String(port), ...(learning ? ['--learning'] : []), ...(heldReplacement ? ['--held-replacement'] : []),
   ], { cwd: installedWheel ? directory : root,
     env: installedWheel ? process.env : { ...process.env, PYTHONPATH: join(root, 'src') },
     stdio: ['ignore', 'pipe', 'pipe'] });
@@ -192,6 +192,147 @@ try {
   assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, usage.consumed);
   assert.equal((await stat(resultPath, { bigint: true })).mtimeNs, resultTime);
   assert.equal((await stat(sourcePath, { bigint: true })).mtimeNs, sourceTime);
+  // A separate World exercises a replacement while an old continuation is
+  // held by the weekly allowance. Do this once, not for every rating variant.
+  if ((process.env.PER_PULSE_SHARED_ACTIVITY_EXPERIENCE || '0') === '0') {
+    await stop(server);
+    const heldDir = join(directory, 'held-replacement');
+    server = start(heldDir, false, true);
+    await wait(() => fetch(base + '/api/health'), value => value.ok, 'held replacement server');
+    const heldPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    heldPage.on('pageerror', error => errors.push(error.message));
+    await heldPage.goto(base);
+    const openHeldActivity = () => heldPage.getByRole('button', { name: 'Activity', exact: true }).click();
+    const closeHeldActivity = () => heldPage.getByRole('button', { name: 'Close dialog', exact: true }).click();
+    const enableHeld = async limit => {
+      await openHeldActivity();
+      await heldPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill(String(limit));
+      await heldPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
+      await heldPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).waitFor();
+      await closeHeldActivity();
+    };
+    const pauseHeld = async () => {
+      await openHeldActivity();
+      await heldPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).click();
+      await heldPage.getByText('Autonomous model requests are disabled.', { exact: true }).waitFor();
+      await closeHeldActivity();
+    };
+    const setHeldAdmissionPaused = async paused => {
+      const response = await fetch(base + '/api/pulse', { method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) });
+      assert.ok(response.ok, await response.text());
+    };
+    // Account for the real Home first departure before the intended Work.
+    await enableHeld(1);
+    await wait(() => get('/__activity/status'), s => s.admissions.some(a =>
+      a.lane === 'first_departure' && a.status === 'settled'), 'Home first departure settles');
+    await setHeldAdmissionPaused(true);
+    await pauseHeld();
+    await heldPage.getByRole('button', { name: 'Create a page', exact: true }).click();
+    await heldPage.getByRole('textbox', { name: 'Page name', exact: true }).fill('Held measurement');
+    await heldPage.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill('BROWSER_HELD_PLAN');
+    await heldPage.getByRole('button', { name: 'Create page', exact: true }).click();
+    await heldPage.getByRole('heading', { name: 'Held measurement', exact: true }).waitFor();
+    const heldUrl = heldPage.url();
+    const heldId = decodeURIComponent(new URL(heldUrl).pathname.split('/').pop());
+    const heldPlan = async () => (await get('/api/pulse')).activityPlans.find(p => p.pageId === heldId);
+    const oldPlan = await wait(heldPlan, p => p?.options[0]?.id === 'measurement', 'original plan');
+    await wait(() => get('/api/pages/' + heldId), p => p.page.status === 'idle', 'original plan settles');
+    await enableHeld(2);
+    await setHeldAdmissionPaused(false);
+    const held = await wait(() => get('/__activity/status'), s => s.roots.some(r =>
+      r.status === 'uncertain') && s.admissions.some(a =>
+      a.lane === 'provider_continuation' && a.status === 'queued'), 'old partial activity and queued continuation');
+    const oldRoot = held.roots.find(r => r.status === 'uncertain');
+    const oldChild = held.admissions.find(a => a.lane === 'provider_continuation');
+    assert.equal(oldRoot.selection.policy_source.sourceActionId, oldPlan.sourceActionId);
+    const heldSource = join(heldDir, 'workspace', 'held-browser-measurement.md');
+    assert.equal(await readFile(heldSource, 'utf8'), 'Confirmed measurement: 42.\n');
+    const heldMtime = (await stat(heldSource, { bigint: true })).mtimeNs;
+    assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, 2);
+    await openHeldActivity();
+    // Activity exposes the World allowance itself; the Work status label is
+    // a separate projection and is not a child of the dialog.
+    const allowanceRegion = heldPage.getByRole('region', { name: 'Autonomous provider requests' });
+    await allowanceRegion.getByText('Used 2 of 2 requests this week (0 reserved, 0 available).', { exact: true }).waitFor();
+    await heldPage.getByText('This page: 1 background queued · 0 running.', { exact: true }).waitFor();
+    await closeHeldActivity();
+    await setHeldAdmissionPaused(true);
+    await pauseHeld();
+    await heldPage.getByRole('textbox', { name: 'Message Held measurement', exact: true })
+      .fill('Archive only the confirmed measurement; abandon the remaining work.');
+    await heldPage.getByRole('button', { name: 'Send message', exact: true }).click();
+    const replacement = await wait(heldPlan, p => p?.version === oldPlan.version + 1 &&
+      p.options[0]?.instruction === 'BROWSER_ARCHIVE_MEASUREMENT', 'replacement plan');
+    assert.equal(replacement.options[0].id, oldPlan.options[0].id);
+    assert.notEqual(replacement.sourceActionId, oldPlan.sourceActionId);
+    await wait(() => get('/__activity/status'), s => s.admissions.some(a =>
+      a.id === oldChild.id && a.status === 'cancelled'), 'old continuation retired');
+    await wait(() => get('/api/pages/' + heldId), p => p.page.status === 'idle', 'replacement message settles');
+    await openHeldActivity();
+    const replacementRegion = heldPage.getByRole('region', { name: "This page's activity plan" });
+    await replacementRegion.getByText('Activity choices (' + replacement.options.length + ')', { exact: true }).click();
+    await replacementRegion.getByText('measurement · Work', { exact: false }).waitFor();
+    await replacementRegion.getByRole('button', { name: replacement.sourceMessageId ? 'Open original message' : 'Open source page', exact: true }).click();
+    await heldPage.getByRole('heading', { name: 'Held measurement', exact: true }).waitFor();
+    if (replacement.sourceMessageId) await heldPage.locator('#message-' + replacement.sourceMessageId).waitFor();
+    await stop(server);
+    server = start(heldDir, false, true);
+    await wait(() => fetch(base + '/api/health'), v => v.ok, 'replacement restart');
+    await heldPage.goto(heldUrl);
+    const persisted = await get('/__activity/status');
+    assert.equal(persisted.world, held.world);
+    assert.equal(persisted.subject, held.subject);
+    assert.equal(persisted.requests, 0);
+    assert.equal((await heldPlan()).sourceActionId, replacement.sourceActionId);
+    await enableHeld(10);
+    await setHeldAdmissionPaused(false);
+    const homeView = await wait(() => get('/api/pages/home'), v => v.messages.some(m =>
+      m.sourcePageId === heldId && m.reportedArtifact?.path === 'held-browser-archive.md'), 'replacement delivers to Home');
+    const delivered = homeView.messages.find(m => m.sourcePageId === heldId &&
+      m.reportedArtifact?.path === 'held-browser-archive.md');
+    const completed = await wait(() => get('/__activity/status'), s => s.roots.length === 2 &&
+      s.roots.some(r => r.id !== oldRoot.id && r.status === 'settled'), 'new activity settles');
+    const newRoot = completed.roots.find(r => r.id !== oldRoot.id);
+    assert.equal(newRoot.subject, held.subject);
+    assert.equal(newRoot.selection.policy_source.sourceActionId, replacement.sourceActionId);
+    const resting = await wait(heldPlan, p => p?.selected?.kind === 'rest', 'replacement rests');
+    await setHeldAdmissionPaused(true);
+    await pauseHeld();
+    const spent = (await get('/api/pulse/weekly-usage')).usage;
+    assert.equal(spent.consumed, 6);
+    assert.equal(spent.held, 0);
+    assert.equal(spent.states.uncertain, 0);
+    const verifyArchive = async () => {
+      await heldPage.goto(base);
+      const article = heldPage.locator('#message-' + delivered.id);
+      const card = article.locator('[aria-label="File delivered from Work"]');
+      await card.getByRole('button', { name: 'Open verified file', exact: true }).click();
+      const [download] = await Promise.all([heldPage.waitForEvent('download'),
+        card.getByRole('button', { name: 'Download file', exact: true }).click()]);
+      const bytes = await readFile(await download.path());
+      assert.equal(bytes.toString('utf8'), 'Archived measurement: 42 units.\n');
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), delivered.reportedArtifact.sha256);
+      await card.getByRole('button', { name: 'Close file preview', exact: true }).click();
+      await article.locator('.source-line a.session-link').click();
+      await heldPage.getByRole('heading', { name: 'Held measurement', exact: true }).waitFor();
+      assert.equal((await stat(heldSource, { bigint: true })).mtimeNs, heldMtime);
+      await assert.rejects(stat(join(heldDir, 'workspace', 'obsolete-browser-result.md')), { code: 'ENOENT' });
+    };
+    await verifyArchive();
+    const archivePath = join(heldDir, 'workspace', 'held-browser-archive.md');
+    const archiveMtime = (await stat(archivePath, { bigint: true })).mtimeNs;
+    await stop(server);
+    server = start(heldDir, false, true);
+    await wait(() => fetch(base + '/api/health'), v => v.ok, 'resting replacement restart');
+    await verifyArchive();
+    assert.equal((await get('/__activity/status')).requests, 0);
+    assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, spent.consumed);
+    assert.equal((await heldPlan()).selected.wake_at, resting.selected.wake_at);
+    assert.equal((await stat(archivePath, { bigint: true })).mtimeNs, archiveMtime);
+    await heldPage.close();
+    console.log(JSON.stringify({ passed: 1, journey: 'replace a held purpose in the browser, retire the queued continuation, restart, autonomously deliver the new archive and preserve rest', modelEvidence: 'explicit synthetic HTTP; real Chromium, World, Kernel, SQLite and files' }));
+  }
   // Exercise the explicit rating control and its actual downstream effect
   // in a fresh, isolated World; use no browser interception or fake UI state.
   await stop(server);
