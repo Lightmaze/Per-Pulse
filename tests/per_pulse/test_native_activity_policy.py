@@ -693,3 +693,117 @@ def test_original_activity_rating_changes_next_work_and_file(tmp_path, monkeypat
         if historical_rest is not None:
             assert local_plan(client, target_center)["lastWake"] == historical_rest
         assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected
+
+
+def test_intended_activity_weekly_hold_resumes_original_file_and_home_delivery(tmp_path, monkeypatch):
+    """Exercise the missing combination: a selected activity runs out of requests mid-step."""
+    def decide(text, results):
+        if "ACTIVITY_BUDGET_HOLD" in text:
+            if not results:
+                return "mutate_file", {"path": "held-activity.md", "expected_digest": None,
+                                       "content": "Confirmed work before the allowance hold.\n"}
+            if len(results) == 1:
+                return "work", {"op": "report", "kind": "result",
+                                "note": "The retained work is ready.",
+                                "artifact_path": "held-activity.md"}
+        elif "SET_BUDGET_HOLD" in text and not results:
+            return "attention", {"op": "plan",
+                                 "options": [work("write", "ACTIVITY_BUDGET_HOLD")]}
+        return None
+
+    app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=2)
+    target_file = tmp_path / "workspace" / "held-activity.md"
+    expected = b"Confirmed work before the allowance hold.\n"
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 1}).status_code == 200
+        target = client.post("/api/pages", json={
+            "title": "Retained activity", "instruction": "SET_BUDGET_HOLD",
+        }).json()["page"]["id"]
+        runtime = client.app.state.pages.runtime
+        center = runtime.world.get_task_front(target).center_id
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+
+        def activities():
+            return [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                    if e.center_id == center and
+                    e.metadata.get("context_pulse") == "intended_activity"]
+
+        def queued_continuation():
+            return next((e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                         if e.center_id == center and
+                         e.metadata.get("context_pulse") == "provider_continuation" and
+                         e.status.value == "queued"), None)
+
+        child = eventually(queued_continuation, lambda e: e is not None, timeout=20)
+        roots = activities()
+        assert len(roots) == 1
+        root = roots[0]
+        assert root.status.value == "uncertain"
+        assert child.parent_event_id == root.id and child.causal_id == root.causal_id
+        assert target_file.read_bytes() == expected
+        original_mtime = target_file.stat().st_mtime_ns
+        plan = local_plan(client, center)
+        assert plan["selected"]["remaining_steps"] == 1
+        assert not plan.get("lastCompleted")
+        selection_id = plan["selected"]["activation_id"]
+        usage = client.get("/api/pulse/weekly-usage").json()["usage"]
+        assert usage["consumed"] == 1 and usage["held"] == 0
+        assert usage["states"]["uncertain"] == 0
+        held = client.get(f"/api/pages/{target}").json()["execution"]
+        assert held["providerWaiting"] is True and held["recoveryRequired"] is False
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(requests)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert runtime.world_id == world and runtime.continuity_engram_id == subject
+        assert client.get("/api/pulse").json()["paused"] is True
+        assert runtime.causal_ledger.get_event(child.id).status.value == "queued"
+        assert local_plan(client, center)["selected"]["activation_id"] == selection_id
+        assert target_file.stat().st_mtime_ns == original_mtime
+        assert len(requests) == before
+        # The person explicitly restores spending, then releases the existing
+        # activity. Neither action creates a second intended-activity root.
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 3}).status_code == 200
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        plan = eventually(lambda: local_plan(client, center),
+                          lambda p: p and p.get("lastCompleted"), timeout=20)
+        assert plan["lastCompleted"]["rootEventId"] == root.id
+        assert plan["lastCompleted"]["terminalEventId"] == child.id
+        assert runtime.causal_ledger.get_event(child.id).status.value == "settled"
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+                          lambda v: any(m.get("sourcePageId") == target and m.get("reportedArtifact")
+                                        for m in v["messages"]), timeout=20)
+        report = next(m for m in home["messages"] if m.get("sourcePageId") == target
+                      and m.get("reportedArtifact"))
+        assert report["sourceMessageId"]
+        assert report["reportedArtifact"]["path"] == "held-activity.md"
+        artifact = next(a for a in client.get(f"/api/pages/{target}").json()["artifacts"]
+                        if a["path"] == "held-activity.md")
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected
+        assert target_file.read_bytes() == expected
+        assert target_file.stat().st_mtime_ns == original_mtime
+        import sqlite3
+        with sqlite3.connect(tmp_path / "kernel.db") as conn:
+            assert conn.execute("SELECT COUNT(*) FROM actions WHERE tool_name='mutate_file'").fetchone()[0] == 1
+        roots = [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                 if e.center_id == center and e.metadata.get("context_pulse") == "intended_activity"]
+        assert [e.id for e in roots] == [root.id]
+        usage = client.get("/api/pulse/weekly-usage").json()["usage"]
+        assert usage["consumed"] == 3 and usage["held"] == 0
+        assert usage["states"]["uncertain"] == 0
+        assert len(requests) == before + 2
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(requests)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert runtime.world_id == world and runtime.continuity_engram_id == subject
+        assert local_plan(client, center)["lastCompleted"]["terminalEventId"] == child.id
+        assert target_file.stat().st_mtime_ns == original_mtime
+        assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == expected
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 3
+        assert len(requests) == before
