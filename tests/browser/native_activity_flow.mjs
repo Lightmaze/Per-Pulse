@@ -212,9 +212,9 @@ try {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) });
     assert.ok(response.ok, await response.text());
   };
-  const resumePractice = async () => {
+  const resumePractice = async (weeklyLimit = 20) => {
     await openActivity();
-    await learnedPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('20');
+    await learnedPage.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill(String(weeklyLimit));
     await learnedPage.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
     await learnedPage.getByRole('button', { name: 'Pause autonomous practice', exact: true }).waitFor();
     await closeDialog();
@@ -481,8 +481,15 @@ try {
   assert.equal(admissionLedger.admissions.filter(a => a.lane === 'provider_continuation').length, 0);
   await learnedPage.goto(fallbackUrl);
   assert.deepEqual((await stagedPlan(fallback)).options, linkedPlan.options);
-  await resumePractice();
-  const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'unconditioned activity settles');
+  // The previous 20-request allowance was exhausted mid-fallback in both
+  // alias-mode CI runs. Explicitly authorize the last leg through the same
+  // UI before admission; keep the hourly admission and token limits unchanged.
+  const beforeFinalUsage = (await get('/api/pulse/weekly-usage')).usage;
+  assert.equal(beforeFinalUsage.weekly_limit, 20);
+  assert.equal(beforeFinalUsage.enabled, false);
+  const finalAllowance = aliases ? 28 : 20;
+  await resumePractice(finalAllowance);
+  const fallbackActivity = await wait(() => activationFor(fallback), Boolean, 'post-withdrawal activity settles');
   if (aliases) {
     const selection = fallbackActivity.ratedActivitySelection;
     assert.equal(selection.activityId, 'fallback');
@@ -499,6 +506,12 @@ try {
   } else assert.ok(!fallbackActivity.ratedActivitySelection);
   await restAfterWork(fallback, 3);
   await pausePractice();
+  const finalUsage = (await get('/api/pulse/weekly-usage')).usage;
+  assert.equal(finalUsage.weekly_limit, finalAllowance);
+  assert.equal(finalUsage.enabled, false);
+  assert.equal(finalUsage.held, 0);
+  assert.ok(finalUsage.consumed > beforeFinalUsage.consumed && finalUsage.consumed <= finalAllowance);
+  assert.equal(finalUsage.states.uncertain, 0);
   await clearPlan(fallback, 'Review after withdrawal');
   await downloadResult(fallback, 'rated-browser-fallback.md', 'Fallback result.\n');
   await downloadResult(reviewed, 'rated-browser-review.md', 'Reviewed source: 42.\n');
