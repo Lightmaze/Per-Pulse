@@ -251,7 +251,11 @@ try {
     const heldMtime = (await stat(heldSource, { bigint: true })).mtimeNs;
     assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, 2);
     await openHeldActivity();
-    await heldPage.getByText('Waiting for autonomous allowance', { exact: true }).waitFor();
+    // Activity exposes the World allowance itself; the Work status label is
+    // a separate projection and is not a child of the dialog.
+    const allowanceRegion = heldPage.getByRole('region', { name: 'Autonomous provider requests' });
+    await allowanceRegion.getByText('Used 2 of 2 requests this week (0 reserved, 0 available).', { exact: true }).waitFor();
+    await heldPage.getByText('This page: 1 background queued · 0 running.', { exact: true }).waitFor();
     await closeHeldActivity();
     await setHeldAdmissionPaused(true);
     await pauseHeld();
