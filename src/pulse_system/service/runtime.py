@@ -8447,12 +8447,18 @@ class RuntimeService(_RuntimeShutdownCoordinator):
         try:
             previous = self._harness.kernel.store.get_turn(scope)
             safe = self._harness.can_supersede(previous)
-            if not safe and turn.error_code == "autonomous_round_slice_complete":
-                # The user carrier may have recorded the witness and closed
-                # the Kernel turn since our first event read.
+            if not safe and turn.error_code in {
+                "autonomous_round_slice_complete", "autonomous_weekly_requests_exhausted",
+                "autonomous_weekly_requests_paused",
+            }:
+                # The foreground carrier may have recorded a durable witness
+                # and closed the Kernel turn since our first event read.
                 event = self._causal_ledger.get_event(turn.event_id)
                 if event is not None and permits_round_slice(event):
-                    revision_id = event.metadata.get("round_slice_superseded_by")
+                    witness = ("round_slice_superseded_by"
+                               if turn.error_code == "autonomous_round_slice_complete"
+                               else "provider_continuation_superseded_by")
+                    revision_id = event.metadata.get(witness)
                     revision = (self._causal_ledger.get_event(revision_id)
                                 if isinstance(revision_id, str) else None)
                     if (revision is not None
