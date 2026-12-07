@@ -226,7 +226,7 @@ if __name__ == "__main__":
             app = make_app(posture=args.learning)
 
         @app.get("/__activity/status")
-        def status():
+        def status(week: str | None = None):
             runtime = app.state.pages.runtime
             roots = runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
             captures = []
@@ -236,7 +236,30 @@ if __name__ == "__main__":
                             if r["arguments"]["op"] == "remember_reading"]
                 experiences = runtime.harness.posture_memory.list_experiences(
                     subject_id=runtime.continuity_engram_id)
-            return {"requests": len(requests), "world": runtime.world_id,
+            accounting = {}
+            if args.held_replacement:
+                from pulse_system.service.weekly_requests import world_source_for_event
+                reports = [event for event in roots if event.source.value == "self"
+                           and event.metadata.get("stimulus_class") == "subject_reflection"
+                           and event.content.startswith("Selected update from Work ")
+                           and "Archived measurement." in event.content]
+                accounting["reportInputs"] = [
+                    {"id": event.id, "status": event.status.value,
+                     "origin": world_source_for_event(runtime.causal_ledger, runtime.world_id, event.id)}
+                    for event in reports]
+                accounting["requestScopes"] = [
+                    {"contextId": scope.context_id,
+                     "archive": "BROWSER_ARCHIVE_MEASUREMENT" in text,
+                     "report": "Archived measurement." in text}
+                    for scope, text in requests]
+                if week is not None:
+                    ledger = runtime.storage.load_component_state(
+                        f"autonomous-provider-week-v1:{runtime.world_id}:{week}"
+                    ) or {}
+                    accounting["completedOrigins"] = [
+                        attempt["source_event_id"] for attempt in ledger.get("attempts", {}).values()
+                        if attempt["status"] == "completed"]
+            return {**accounting, "requests": len(requests), "world": runtime.world_id,
                     "observationCaptures": captures, "observationExperiences": experiences,
                     "selectedPaths": observation.selected_paths if observation is not None else [],
                     "subject": runtime.continuity_engram_id,
