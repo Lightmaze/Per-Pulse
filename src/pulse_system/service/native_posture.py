@@ -648,6 +648,7 @@ class NativePosture:
         source = {**capture["source"], "learning_turn_id": scope.turn_id,
                   "source_action_id": action_id, "native_request_id": request_id,
                   "arguments_digest": _digest(values),
+                  "selector_evidence_class": "UNKNOWN",
                   "interpretation": ("model_selected_concrete_example" if example else
                                      "model_proposed_lesson_from_user_followup")}
         encounter = capture["encounter"]
@@ -1169,11 +1170,13 @@ class NativePosture:
                         self._finish(record, "feedback_recorded", revision=saved["revision"])
                     else:
                         experience = deepcopy(record["experience"])
-                        if (record["arguments"]["op"] in {"remember_reading", "remember_command", "remember_web"}
+                        if ("selector_evidence_class" in experience["source"]
+                                or record["arguments"]["op"] in {"remember_reading", "remember_command", "remember_web"}
                                 or (continued and record["arguments"]["op"] == "remember_example")):
-                            # The passage is already source-validated. Separately
-                            # retain the selecting turn's provider evidence, not
-                            # the provider that happens to finish the activity.
+                            # New captures distinguish the original result or
+                            # observation from the model that interprets it.
+                            # Older prepared captures keep their prior receipt
+                            # contract so recovery does not rewrite history.
                             result = r.causal_ledger.get_event(settlement.result_event_id)
                             if result is None:
                                 self._finish(record, "blocked", "source_result_unavailable")
