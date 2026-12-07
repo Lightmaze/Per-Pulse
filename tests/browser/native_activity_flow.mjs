@@ -276,6 +276,13 @@ try {
     await replacementRegion.getByRole('button', { name: replacement.sourceMessageId ? 'Open original message' : 'Open source page', exact: true }).click();
     await heldPage.getByRole('heading', { name: 'Held measurement', exact: true }).waitFor();
     if (replacement.sourceMessageId) await heldPage.locator('#message-' + replacement.sourceMessageId).waitFor();
+    const priorUsage = (await get('/api/pulse/weekly-usage')).usage;
+    const accountingPath = '/__activity/status?week=' + encodeURIComponent(priorUsage.week);
+    const priorAccounting = await get(accountingPath);
+    assert.equal(priorUsage.consumed, 2);
+    assert.equal(priorUsage.held, 0);
+    assert.equal(priorAccounting.completedOrigins.length, 2);
+    assert.ok(priorAccounting.completedOrigins.includes(oldRoot.id));
     await stop(server);
     server = start(heldDir, false, true);
     await wait(() => fetch(base + '/api/health'), v => v.ok, 'replacement restart');
@@ -297,10 +304,25 @@ try {
     assert.equal(newRoot.subject, held.subject);
     assert.equal(newRoot.selection.policy_source.sourceActionId, replacement.sourceActionId);
     const resting = await wait(heldPlan, p => p?.selected?.kind === 'rest', 'replacement rests');
+    // The report card appears before the receiving Home model turn finishes.
+    // Keep the allowance open until that exact causal input settles.
+    const reflection = await wait(() => get(accountingPath), s =>
+      s.reportInputs.length === 1 && s.reportInputs[0].status === 'settled',
+      'Home archive reflection settles');
+    const homeInput = reflection.reportInputs[0];
+    assert.equal(homeInput.origin, newRoot.id);
+    const archiveCalls = reflection.requestScopes.filter(r =>
+      r.contextId === 'work:' + newRoot.center && r.archive);
+    const homeCalls = reflection.requestScopes.filter(r => r.contextId === '' && r.report);
+    assert.equal(archiveCalls.length, 4, JSON.stringify(reflection));
+    assert.equal(homeCalls.length, 1, JSON.stringify(reflection));
     await setHeldAdmissionPaused(true);
     await pauseHeld();
     const spent = (await get('/api/pulse/weekly-usage')).usage;
-    assert.equal(spent.consumed, 6);
+    const accounting = await get(accountingPath);
+    const expectedOrigins = [...priorAccounting.completedOrigins, ...Array(5).fill(newRoot.id)].sort();
+    assert.deepEqual(accounting.completedOrigins.sort(), expectedOrigins, JSON.stringify(accounting));
+    assert.equal(spent.consumed, 7, JSON.stringify(accounting));
     assert.equal(spent.held, 0);
     assert.equal(spent.states.uncertain, 0);
     const verifyArchive = async () => {
@@ -328,6 +350,9 @@ try {
     await verifyArchive();
     assert.equal((await get('/__activity/status')).requests, 0);
     assert.equal((await get('/api/pulse/weekly-usage')).usage.consumed, spent.consumed);
+    const reopenedAccounting = await get(accountingPath);
+    assert.deepEqual(reopenedAccounting.completedOrigins.sort(), expectedOrigins);
+    assert.deepEqual(reopenedAccounting.reportInputs, [homeInput]);
     assert.equal((await heldPlan()).selected.wake_at, resting.selected.wake_at);
     assert.equal((await stat(archivePath, { bigint: true })).mtimeNs, archiveMtime);
     await heldPage.close();
