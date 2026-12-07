@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from material_fixture import MaterialFixture
 from per_pulse.app import create_app
 from per_pulse.service import PulseSettings
+from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
 from pulse_harness.core.scope import HarnessScope
 from test_native_activity_policy import local_plan, rest, work
 from test_pulse_integration import eventually
@@ -59,6 +61,21 @@ class ObservationFixture(MaterialFixture):
         self.prior_example = False
         self.example_source = None
         self.continuation_reads = 0
+        self.model = "explicit-material-fixture"
+        self.profile = "compatible"
+
+    def factory(self, _scope):
+        # The actual adapter serializes these operator-selected configurations.
+        # Transport is always injected; no live endpoint or credential is used.
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://fixture.invalid/chat/completions", self.model,
+            credential_env="PER_PULSE_MATERIAL_FIXTURE_KEY",
+            provider_profile=self.profile,
+        ), transport=httpx.MockTransport(self.handler))
+
+    def select_model(self, model, profile="compatible"):
+        self.model = model
+        self.profile = profile
 
     def handler(self, request):
         body = json.loads(request.content)
@@ -137,17 +154,21 @@ class ObservationFixture(MaterialFixture):
         return self.response("Completed this fixture step.")
 
 
-@pytest.mark.parametrize("retire,multi_slice,prior_example", [
-    (None, False, False), ("CANCEL_OBSERVATION", False, False),
-    ("REPLACE_OBSERVATION", False, False), (None, True, False),
-    (None, False, True), ("REPLACE_OBSERVATION", False, True),
-], ids=["continue", "clear", "replace", "two-holds", "prior-result", "prior-result-replaced"])
+@pytest.mark.parametrize("retire,multi_slice,prior_example,mixed_models", [
+    (None, False, False, False), ("CANCEL_OBSERVATION", False, False, False),
+    ("REPLACE_OBSERVATION", False, False, False), (None, True, False, False),
+    (None, False, True, False), ("REPLACE_OBSERVATION", False, True, False),
+    (None, False, True, True),
+], ids=["continue", "clear", "replace", "two-holds", "prior-result",
+        "prior-result-replaced", "different-settlement-model"])
 def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(
-        tmp_path, monkeypatch, retire, multi_slice, prior_example):
+        tmp_path, monkeypatch, retire, multi_slice, prior_example, mixed_models):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
     fixture.multi_slice = multi_slice
     fixture.prior_example = prior_example
+    if mixed_models:
+        fixture.select_model("explicit-selection-fixture")
 
     def app():
         return create_app(tmp_path, posture=True, model_factory=fixture.factory,
@@ -196,6 +217,10 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert record["arguments"]["excerpt"] == PASSAGE
         assert journal(runtime) == []
         assert record["status"] == "prepared"
+        if mixed_models:
+            prepared_source = record["experience"]["source"]
+            assert_selecting_round(runtime, record, prepared_source)
+            assert any(body["model"] == "explicit-selection-fixture" for body in fixture.requests)
         assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 2
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
         if retire:
@@ -208,6 +233,9 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
                        lambda row: row["status"] == "cancelled", timeout=30)
 
     terminal_child = child
+    if mixed_models:
+        fixture.select_model("explicit-settlement-fixture", "openai")
+        continuation_start = len(fixture.requests)
     if multi_slice:
         # The first recovery consumes its new allowance on an actual source
         # read, not a final answer. Keep the original learning pending through
@@ -302,6 +330,16 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
         assert_selecting_round(runtime, records[0], saved["source"])
         assert saved["source"]["learning_settlement_turn_id"] != saved["source"]["learning_turn_id"]
+        if mixed_models:
+            assert saved["source"]["selector_model_round_id"] == prepared_source["selector_model_round_id"]
+            assert saved["source"]["selector_provider_evidence_digest"] == prepared_source["selector_provider_evidence_digest"]
+            continuations = [body for body in fixture.requests[continuation_start:]
+                             if any(row["role"] == "system" and
+                                    "Internal provider continuation, not a user message." in row["content"]
+                                    for row in body["messages"])]
+            assert continuations and all(body["model"] == "explicit-settlement-fixture"
+                                         for body in continuations)
+            assert all("max_completion_tokens" in body for body in continuations)
         assert runtime.causal_ledger.get_event(saved["source"]["learning_settlement_result_id"]).parent_event_id == terminal_child.id
         if multi_slice:
             assert runtime.causal_ledger.get_event(child.id).status.value == "uncertain"
@@ -310,10 +348,14 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert fixture.selected_paths == ["measured-input.txt"]
 
 
-def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mixed_models", [False, True], ids=["same-model", "changed-model"])
+def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_work(
+        tmp_path, monkeypatch, mixed_models):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
     fixture.prior_example = True
+    if mixed_models:
+        fixture.select_model("explicit-source-fixture")
 
     def app():
         return create_app(tmp_path, posture=True, model_factory=fixture.factory,
@@ -332,6 +374,14 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
         eventually(lambda: client.get(f"/api/pages/{target}").json(),
                    lambda view: any(m.get("role") == "assistant" and m.get("content") == PASSAGE
                                     for m in view["messages"]), timeout=30)
+    if mixed_models:
+        assert any(body["model"] == "explicit-source-fixture" for body in fixture.requests)
+        fixture.select_model("explicit-selection-fixture", "openai")
+        selection_start = len(fixture.requests)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.post(f"/api/pages/{target}/messages", json={"content": ACTIVITY}).status_code == 202
         saved, = eventually(lambda: runtime.harness.posture_memory.list_experiences(subject_id=subject),
                              lambda rows: len(rows) == 1, timeout=30)
@@ -347,7 +397,15 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
         assert "learning_settlement_turn_id" not in saved["source"]
         assert saved["record_type"] == "constructed_fixture"
         assert saved["excerpt"] == PASSAGE and saved["feedback"] == []
+        if mixed_models:
+            selection_requests = fixture.requests[selection_start:]
+            assert selection_requests and all(body["model"] == "explicit-selection-fixture"
+                                              for body in selection_requests)
+            assert all("max_completion_tokens" in body for body in selection_requests)
 
+    if mixed_models:
+        fixture.select_model("explicit-later-work-fixture")
+        later_start = len(fixture.requests)
     with TestClient(app(), base_url="http://localhost") as client:
         runtime = client.app.state.pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
@@ -364,6 +422,10 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
         download = f"/api/pages/{later}/artifacts/{artifact['actionId']}/download"
         assert client.get(download).content == RESULT.encode()
         assert fixture.selected_paths == ["measured-input.txt"]
+        if mixed_models:
+            later_requests = fixture.requests[later_start:]
+            assert later_requests and all(body["model"] == "explicit-later-work-fixture"
+                                          for body in later_requests)
 
     with TestClient(app(), base_url="http://localhost") as client:
         runtime = client.app.state.pages.runtime
