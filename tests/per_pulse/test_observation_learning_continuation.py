@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from material_fixture import MaterialFixture
 from per_pulse.app import create_app
 from per_pulse.service import PulseSettings
+from pulse_harness.core.scope import HarnessScope
 from test_native_activity_policy import local_plan, rest, work
 from test_pulse_integration import eventually
 
@@ -28,6 +29,23 @@ SOURCE = "Calibration handbook\n" + PASSAGE + "\nOther handbook content.\n"
 MEASURED = "Observed calibration: 42 units.\n"
 DRAFT = "Draft estimate: 80 units.\n"
 RESULT = "# Calibration summary\n" + MEASURED
+
+
+def assert_selecting_round(runtime, record, source):
+    scope = HarnessScope.from_dict(record["source_scope"])
+    rounds = runtime.kernel_service.store.model_rounds_for_turn(scope)
+    tool_rounds = [item for item in rounds if item.tool_call_count]
+    # Reading/listing comes first; the second tool round authors remember.
+    # The ordinary final reply is a distinct model round.
+    assert len(tool_rounds) == 2
+    selecting = tool_rounds[1]
+    assert source["selector_model_round_id"] == selecting.round_id
+    assert source["selector_provider_evidence_digest"] == selecting.provider_evidence_digest
+    assert source["selector_model_round_id"] != tool_rounds[0].round_id
+    assert source["source_action_id"] == f"{scope.digest}:fixture-posture-1"
+    assert selecting.provider_evidence["test_only"] is True
+    assert runtime.kernel_service.store.model_round_for_action(
+        scope, record["source_action_id"]) == selecting
 
 
 class ObservationFixture(MaterialFixture):
@@ -282,6 +300,7 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
             assert saved["source"]["reading_receipt_id"] == fixture.reading["receipt_id"]
         assert saved["source"]["selected_excerpt"]["sha256"] == hashlib.sha256(PASSAGE.encode()).hexdigest()
         assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
+        assert_selecting_round(runtime, records[0], saved["source"])
         assert saved["source"]["learning_settlement_turn_id"] != saved["source"]["learning_turn_id"]
         assert runtime.causal_ledger.get_event(saved["source"]["learning_settlement_result_id"]).parent_event_id == terminal_child.id
         if multi_slice:
@@ -319,6 +338,11 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
         assert saved["source"]["source_message_id"] == fixture.example_source["message_id"]
         assert saved["source"]["provider_evidence_class"] == "TEST_DOUBLE"
         assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
+        record, = [r for r in runtime._native_posture._requests()
+                   if r["experience_id"] == saved["id"]]
+        assert_selecting_round(runtime, record, saved["source"])
+        scope = HarnessScope.from_dict(record["source_scope"])
+        assert runtime.kernel_service.store.model_rounds_for_turn(scope)[-1].round_id != saved["source"]["selector_model_round_id"]
         assert saved["source"]["original_turn_id"] != saved["source"]["learning_turn_id"]
         assert "learning_settlement_turn_id" not in saved["source"]
         assert saved["record_type"] == "constructed_fixture"

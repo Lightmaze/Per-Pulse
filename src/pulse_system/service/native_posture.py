@@ -645,10 +645,24 @@ class NativePosture:
                 latest_input_id=turn.event_id,
             )
             content = {key: values[key] for key in _REMEMBER_FIELDS - {"source_message_id", "feedback_message_id"}}
+        # Freeze the authoring round at selection, not at settlement. Later
+        # requests (including a different model after restart) may finish it.
+        round_record = self.runtime.kernel_service.store.model_round_for_action(scope, action_id)
+        evidence = "UNKNOWN"
+        if round_record is not None:
+            test_only = round_record.provider_evidence.get("test_only")
+            if test_only is True:
+                evidence = "TEST_DOUBLE"
+            elif test_only is False:
+                evidence = ("KERNEL_PROVIDER_USAGE_DURABLE" if round_record.provider_usage is not None
+                            else "KERNEL_PROVIDER_USAGE_UNACCOUNTED")
         source = {**capture["source"], "learning_turn_id": scope.turn_id,
                   "source_action_id": action_id, "native_request_id": request_id,
                   "arguments_digest": _digest(values),
-                  "selector_evidence_class": "UNKNOWN",
+                  "selector_model_round_id": round_record.round_id if round_record is not None else None,
+                  "selector_provider_evidence_digest": (round_record.provider_evidence_digest
+                                                        if round_record is not None else None),
+                  "selector_evidence_class": evidence,
                   "interpretation": ("model_selected_concrete_example" if example else
                                      "model_proposed_lesson_from_user_followup")}
         encounter = capture["encounter"]
@@ -1182,10 +1196,13 @@ class NativePosture:
                                 self._finish(record, "blocked", "source_result_unavailable")
                                 continue
                             evidence = str(result.metadata.get("evidence_class", "UNKNOWN"))
-                            if continued:
-                                # The terminal response may use a different
-                                # provider after restart. Classify the actual
-                                # selecting turn's durable completed rounds.
+                            exact_selector = "selector_model_round_id" in experience["source"]
+                            if exact_selector:
+                                # Preserve the prepared selection's exact model
+                                # evidence even if usage or the provider changes.
+                                evidence = experience["source"]["selector_evidence_class"]
+                            elif continued:
+                                # Compatibility for older prepared captures.
                                 rounds = [item for item in r.kernel_service.store.model_rounds_for_turn(scope)
                                           if item.status is ModelRoundStatus.COMPLETED]
                                 flags = [item.provider_evidence.get("test_only") for item in rounds]
@@ -1197,6 +1214,7 @@ class NativePosture:
                                                 else "KERNEL_PROVIDER_USAGE_UNACCOUNTED")
                                 else:
                                     evidence = "UNKNOWN"
+                            if continued:
                                 experience["source"]["learning_settlement_turn_id"] = settlement.id
                                 experience["source"]["learning_settlement_result_id"] = result.id
                             experience["source"]["selector_evidence_class"] = evidence
