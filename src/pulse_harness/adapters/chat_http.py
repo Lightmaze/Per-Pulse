@@ -503,6 +503,7 @@ class ChatHTTPModelAdapter:
             source=source,
             capabilities=frozenset(capabilities),
             verified=True, test_only=self._test_transport,
+            configured_model=self.config.model,
         )
 
     def preflight_stream(self) -> None:

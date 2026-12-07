@@ -3182,8 +3182,13 @@ class HarnessStore:
                 or fingerprint != digest_json(evidence)):
             raise StoreUnavailable("model round provider evidence is not bounded")
         required = {"adapter_id", "adapter_version", "source", "capabilities", "verified", "test_only"}
-        if set(evidence) != required:
+        if set(evidence) not in (required, required | {"configured_model"}):
             raise StoreUnavailable("model round provider evidence fields are invalid")
+        if "configured_model" in evidence and (
+            not isinstance(evidence["configured_model"], str)
+            or not evidence["configured_model"].strip()
+        ):
+            raise StoreUnavailable("model round configured model is invalid")
         if (
             not all(isinstance(evidence[name], str) and evidence[name].strip()
                     for name in ("adapter_id", "adapter_version", "source"))

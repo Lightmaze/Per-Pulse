@@ -662,6 +662,8 @@ class NativePosture:
                   "selector_model_round_id": round_record.round_id if round_record is not None else None,
                   "selector_provider_evidence_digest": (round_record.provider_evidence_digest
                                                         if round_record is not None else None),
+                  "selector_configured_model": (round_record.provider_evidence.get("configured_model")
+                                                if round_record is not None else None),
                   "selector_evidence_class": evidence,
                   "interpretation": ("model_selected_concrete_example" if example else
                                      "model_proposed_lesson_from_user_followup")}
