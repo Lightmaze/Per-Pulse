@@ -38,6 +38,8 @@ class ObservationFixture(MaterialFixture):
         self.selected_paths = []
         self.before_action = []
         self.multi_slice = False
+        self.prior_example = False
+        self.example_source = None
         self.continuation_reads = 0
 
     def handler(self, request):
@@ -69,9 +71,17 @@ class ObservationFixture(MaterialFixture):
         results = [json.loads(row["content"]) for row in current if row["role"] == "tool"]
         if ACTIVITY in instruction:
             if not results:
+                if self.prior_example:
+                    return self.response(tool="posture", arguments={"op": "list"})
                 return self.response(tool="reading", arguments={"op": "open", "path": "handbook.txt"})
             assert results[0]["status"] == "succeeded", results
             if len(results) == 1:
+                if self.prior_example:
+                    self.example_source = next(row for row in results[0]["output"]["recent_sources"]
+                                               if row["kind"] == "assistant_result" and PASSAGE in row["content"])
+                    return self.response(tool="posture", sequence=1, arguments={
+                        "op": "remember_example", "source_message_id": self.example_source["message_id"],
+                        "title": "Earlier calibration result", "excerpt": PASSAGE, "note": NOTE})
                 self.reading = results[0]["output"]
                 assert PASSAGE in self.reading["content"]
                 return self.response(tool="posture", sequence=1, arguments={
@@ -86,6 +96,8 @@ class ObservationFixture(MaterialFixture):
         if PLAN in instruction and not results:
             return self.response(tool="attention", arguments={
                 "op": "plan", "options": [work("observe", ACTIVITY)]})
+        if PLAN in instruction and self.prior_example:
+            return self.response(PASSAGE)
         if LATER in instruction:
             if not results:
                 admitted = any(row["role"] == "system" and "POSTURE_WORK_CONTRIBUTION" in row["content"]
@@ -105,13 +117,17 @@ class ObservationFixture(MaterialFixture):
         return self.response("Completed this fixture step.")
 
 
-@pytest.mark.parametrize("retire,multi_slice", [(None, False), ("CANCEL_OBSERVATION", False),
-                                                ("REPLACE_OBSERVATION", False), (None, True)],
-                         ids=["continue", "clear", "replace", "two-holds"])
-def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(tmp_path, monkeypatch, retire, multi_slice):
+@pytest.mark.parametrize("retire,multi_slice,prior_example", [
+    (None, False, False), ("CANCEL_OBSERVATION", False, False),
+    ("REPLACE_OBSERVATION", False, False), (None, True, False),
+    (None, False, True), ("REPLACE_OBSERVATION", False, True),
+], ids=["continue", "clear", "replace", "two-holds", "prior-result", "prior-result-replaced"])
+def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(
+        tmp_path, monkeypatch, retire, multi_slice, prior_example):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
     fixture.multi_slice = multi_slice
+    fixture.prior_example = prior_example
 
     def app():
         return create_app(tmp_path, posture=True, model_factory=fixture.factory,
@@ -125,7 +141,7 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
 
     def source_records(runtime):
         return [r for r in runtime._native_posture._requests()
-                if r["arguments"]["op"] == "remember_reading"]
+                if r["arguments"]["op"] == ("remember_example" if prior_example else "remember_reading")]
 
     workspace = tmp_path / "workspace"
     with TestClient(app(), base_url="http://localhost") as client:
@@ -152,7 +168,11 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert child.parent_event_id == root.id and child.causal_id == root.causal_id
         record, = eventually(lambda: source_records(runtime), lambda rows: len(rows) == 1, timeout=30)
         identity = record["experience_id"]
-        assert record["arguments"]["receipt_id"] == fixture.reading["receipt_id"]
+        if prior_example:
+            assert record["arguments"]["source_message_id"] == fixture.example_source["message_id"]
+            assert runtime.causal_ledger.get_event(fixture.example_source["message_id"]).content == PASSAGE
+        else:
+            assert record["arguments"]["receipt_id"] == fixture.reading["receipt_id"]
         assert record["arguments"]["excerpt"] == PASSAGE
         assert journal(runtime) == []
         assert record["status"] == "prepared"
@@ -252,7 +272,12 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         }
         saved = retained[0]
         assert saved["id"] == identity and saved["excerpt"] == PASSAGE
-        assert saved["source"]["reading_receipt_id"] == fixture.reading["receipt_id"]
+        if prior_example:
+            assert saved["source"]["source_message_id"] == fixture.example_source["message_id"]
+            assert saved["source"]["provider_evidence_class"] == "TEST_DOUBLE"
+            assert saved["source"]["original_turn_id"] != saved["source"]["learning_turn_id"]
+        else:
+            assert saved["source"]["reading_receipt_id"] == fixture.reading["receipt_id"]
         assert saved["source"]["selected_excerpt"]["sha256"] == hashlib.sha256(PASSAGE.encode()).hexdigest()
         assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
         assert saved["source"]["learning_settlement_turn_id"] != saved["source"]["learning_turn_id"]

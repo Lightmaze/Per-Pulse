@@ -31,7 +31,7 @@ def rest(seconds):
 
 
 def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous_rate=0,
-                adaptive_connections=True, include_history=False):
+                adaptive_connections=True, include_history=False, request_trace=None):
     monkeypatch.setenv("PER_PULSE_PLAN_FIXTURE_KEY", "synthetic-credential")
     requests = []
 
@@ -42,6 +42,14 @@ def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous
             results = [json.loads(m["content"]) for m in current if m["role"] == "tool"]
             requests.append((scope, json.dumps(current[0])))
             action = decide(json.dumps(current if include_history else current[0]), results)
+            if request_trace is not None:
+                # This opt-in trace is limited to the synthetic provider fixture.
+                # Preserve the actual model-visible history and emitted action,
+                # not just the first user message (identical across rounds).
+                request_trace.append({
+                    "scope": repr(scope), "request_index": len(requests),
+                    "messages": messages, "decision": action,
+                })
             if action:
                 name, arguments = action
                 delta = {"tool_calls": [{"index": 0, "id": f"fixture-{len(requests)}",
@@ -1096,8 +1104,10 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
 
     # Keep the allowance ledger attributable to the two intended roots.
     # Adaptive cross-context propagation has separate end-to-end journeys.
+    request_trace = []
     app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1 if hourly_hold else 2,
-                                rounds=6, adaptive_connections=False, include_history=True)
+                                rounds=6, adaptive_connections=False, include_history=True,
+                                request_trace=request_trace)
     source = tmp_path / "workspace" / "cancelled-measurement.md"
     obsolete = tmp_path / "workspace" / "obsolete-result.md"
 
@@ -1126,6 +1136,7 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
         pytest.fail(json.dumps({
             "expected": expected, "usage": usage, "attempts": attempts,
             "fixture_requests": [{"scope": repr(scope), "input": text} for scope, text in requests],
+            "fixture_round_trace": request_trace,
         }, indent=2), pytrace=False)
 
     with TestClient(app(), base_url="http://localhost") as client:
@@ -1230,8 +1241,44 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
             assert {e.id for e in activities(runtime, center, "intended_activity")} == {root.id, new_root.id}
         else:
             assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
+        # A Home report is visible as soon as its SELF stimulus is admitted,
+        # before the Home model response finishes. Wait for that exact input,
+        # not just the artifact projection or the Work's lastCompleted.
+        def report_inputs():
+            return [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                    if e.source.value == "self"
+                    and e.metadata.get("stimulus_class") == "subject_reflection"
+                    and e.content.startswith("Selected update from Work ")
+                    and "Archived measurement." in e.content]
+
+        home_input, = eventually(report_inputs,
+                                 lambda es: len(es) == 1 and es[0].status.value == "settled",
+                                 timeout=20)
+        from pulse_system.service.weekly_requests import world_source_for_event
+        # The four Work rounds and one Home reflection are distinct physical
+        # sends. The latter inherits the original Work's causal request pool:
+        # autonomous replacement is charged; a user-requested archive is not.
+        assert world_source_for_event(runtime.causal_ledger, world, home_input.id) == (
+            new_root.id if replace_plan else None)
+        archive_calls = [(scope, text) for scope, text in requests
+                         if scope.context_id == "work:" + center
+                         and "ARCHIVE_CONFIRMED_MEASUREMENT" in text]
+        home_calls = [(scope, text) for scope, text in requests
+                      if scope.context_id == "" and "Archived measurement." in text]
+        assert len(archive_calls) == 4, request_trace
+        assert len(home_calls) == 1, request_trace
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        assert_usage(runtime, usage, 5 if replace_plan else 1)
+        ledger = runtime.storage.load_component_state(
+            f"autonomous-provider-week-v1:{runtime.world_id}:{usage['week']}"
+        ) or {}
+        origins = [attempt["source_event_id"] for attempt in ledger.get("attempts", {}).values()
+                   if attempt["status"] == "completed"]
+        expected_origins = {root.id: 1}
+        if replace_plan:
+            expected_origins[new_root.id] = 5
+        assert set(origins) == set(expected_origins), origins
+        assert_usage(runtime, usage, 6 if replace_plan else 1)
+        assert {event_id: origins.count(event_id) for event_id in expected_origins} == expected_origins
 
         assert usage["states"]["uncertain"] == 0
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
@@ -1248,6 +1295,9 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
             assert plan["options"] == []
         assert runtime.pending_provider_continuations() == []
         assert len(requests) == before
+        assert runtime.causal_ledger.get_event(home_input.id).status.value == "settled"
+        assert_usage(runtime, client.get("/api/pulse/weekly-usage").json()["usage"],
+                     6 if replace_plan else 1)
         assert source.stat().st_mtime_ns == mtime and not obsolete.exists()
         assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == archive_text.encode()
         import sqlite3

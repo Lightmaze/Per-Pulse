@@ -974,7 +974,7 @@ class NativePosture:
     def _observation_continuation(self, source, scope):
         """Follow the original native safe continuation, not a later task.
 
-        Only observation captures use this boundary. An interrupted feedback
+        New exact-passage captures use this boundary. An interrupted feedback
         or revision still requires its own successful source turn. The
         continuation receipt is produced by Runtime after checking settled
         Kernel effects; this observer never admits work or repeats an action.
@@ -1063,7 +1063,7 @@ class NativePosture:
                 settlement = source
                 continued = source.state is not HarnessTurnState.SETTLED or not source.result_event_id
                 if continued:
-                    if record["arguments"]["op"] not in {"remember_reading", "remember_command", "remember_web"}:
+                    if record["arguments"]["op"] not in {"remember_example", "remember_reading", "remember_command", "remember_web"}:
                         self._finish(record, "cancelled", "source_did_not_settle")
                         continue
                     state, settlement = self._observation_continuation(source, scope)
@@ -1169,9 +1169,11 @@ class NativePosture:
                         self._finish(record, "feedback_recorded", revision=saved["revision"])
                     else:
                         experience = deepcopy(record["experience"])
-                        if record["arguments"]["op"] in {"remember_reading", "remember_command", "remember_web"}:
-                            # The passage was a real tool observation; separately
-                            # retain whether its selector used a test provider.
+                        if (record["arguments"]["op"] in {"remember_reading", "remember_command", "remember_web"}
+                                or (continued and record["arguments"]["op"] == "remember_example")):
+                            # The passage is already source-validated. Separately
+                            # retain the selecting turn's provider evidence, not
+                            # the provider that happens to finish the activity.
                             result = r.causal_ledger.get_event(settlement.result_event_id)
                             if result is None:
                                 self._finish(record, "blocked", "source_result_unavailable")
