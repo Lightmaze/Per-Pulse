@@ -93,6 +93,8 @@ class ObservationFixture(MaterialFixture):
             return self.response(tool="attention", arguments={"op": "clear_plan"})
         if "REPLACE_OBSERVATION" in instruction and not results:
             return self.response(tool="attention", arguments={"op": "plan", "options": [rest(300)]})
+        if "PREPARE_CALIBRATION_EXAMPLE" in instruction:
+            return self.response(PASSAGE)
         if PLAN in instruction and not results:
             return self.response(tool="attention", arguments={
                 "op": "plan", "options": [work("observe", ACTIVITY)]})
@@ -287,3 +289,60 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
             assert fixture.continuation_reads == 1
         assert saved["feedback"] == [] and "outcome" not in saved["encounter"]
         assert fixture.selected_paths == ["measured-input.txt"]
+
+
+def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_work(tmp_path, monkeypatch):
+    monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
+    fixture = ObservationFixture(monkeypatch.setenv)
+    fixture.prior_example = True
+
+    def app():
+        return create_app(tmp_path, posture=True, model_factory=fixture.factory,
+            pulse=PulseSettings(enabled=True, spontaneous_rate=0, refractory_seconds=0,
+                check_interval_seconds=.01, adaptive_connections=False),
+            allow_workspace_actions=True, auto_apply_edits=True)
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+        workspace = tmp_path / "workspace"
+        (workspace / "measured-input.txt").write_bytes(MEASURED.encode())
+        (workspace / "draft-input.txt").write_bytes(DRAFT.encode())
+        target = client.post("/api/pages", json={"title": "Earlier calibration",
+            "instruction": "PREPARE_CALIBRATION_EXAMPLE"}).json()["page"]["id"]
+        eventually(lambda: client.get(f"/api/pages/{target}").json(),
+                   lambda view: any(m.get("role") == "assistant" and m.get("content") == PASSAGE
+                                    for m in view["messages"]), timeout=30)
+        assert client.post(f"/api/pages/{target}/messages", json={"content": ACTIVITY}).status_code == 202
+        saved, = eventually(lambda: runtime.harness.posture_memory.list_experiences(subject_id=subject),
+                             lambda rows: len(rows) == 1, timeout=30)
+        assert saved["source"]["source_message_id"] == fixture.example_source["message_id"]
+        assert saved["source"]["provider_evidence_class"] == "TEST_DOUBLE"
+        assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
+        assert saved["source"]["original_turn_id"] != saved["source"]["learning_turn_id"]
+        assert "learning_settlement_turn_id" not in saved["source"]
+        assert saved["record_type"] == "constructed_fixture"
+        assert saved["excerpt"] == PASSAGE and saved["feedback"] == []
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert runtime.harness.posture_memory.get_experience(saved["id"]) == saved
+        later = client.post("/api/pages", json={"title": "Calibration summary",
+            "instruction": LATER}).json()["page"]["id"]
+        home = eventually(lambda: client.get("/api/pages/home").json(),
+                          lambda v: any(m.get("sourcePageId") == later and m.get("reportedArtifact")
+                                        for m in v["messages"]), timeout=30)
+        report = next(m for m in home["messages"] if m.get("sourcePageId") == later and m.get("reportedArtifact"))
+        assert report["sourceMessageId"]
+        artifact = next(a for a in client.get(f"/api/pages/{later}").json()["artifacts"]
+                        if a["path"] == "calibration-summary.md")
+        download = f"/api/pages/{later}/artifacts/{artifact['actionId']}/download"
+        assert client.get(download).content == RESULT.encode()
+        assert fixture.selected_paths == ["measured-input.txt"]
+
+    with TestClient(app(), base_url="http://localhost") as client:
+        runtime = client.app.state.pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert runtime.harness.posture_memory.get_experience(saved["id"]) == saved
+        assert client.get(download).content == RESULT.encode()
