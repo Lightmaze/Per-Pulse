@@ -76,6 +76,7 @@ class ObservationFixture(MaterialFixture):
         self.continuation_reads = 0
         self.model = "explicit-material-fixture"
         self.profile = "compatible"
+        self.split_source = False
 
     def factory(self, _scope):
         # The actual adapter serializes these operator-selected configurations.
@@ -142,6 +143,18 @@ class ObservationFixture(MaterialFixture):
         if "REPLACE_OBSERVATION" in instruction and not results:
             return self.response(tool="attention", arguments={"op": "plan", "options": [rest(300)]})
         if "PREPARE_CALIBRATION_EXAMPLE" in instruction:
+            if self.split_source:
+                split = PASSAGE.index("measured")
+                if not results:
+                    response = self.response(tool="read_file", arguments={"path": "measured-input.txt"})
+                    lines = response.text.splitlines()
+                    first = json.loads(lines[0].removeprefix("data: "))
+                    first["choices"][0]["delta"]["content"] = PASSAGE[:split]
+                    lines[0] = "data: " + json.dumps(first)
+                    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                          content="\n".join(lines) + "\n")
+                assert results[0]["status"] == "succeeded"
+                return self.response(PASSAGE[split:])
             return self.response(PASSAGE)
         if PLAN in instruction and not results:
             return self.response(tool="attention", arguments={
@@ -368,6 +381,7 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
     fixture.prior_example = True
+    fixture.split_source = mixed_models
     if mixed_models:
         fixture.select_model("explicit-source-fixture")
 
@@ -411,6 +425,27 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
         assert "learning_settlement_turn_id" not in saved["source"]
         assert saved["record_type"] == "constructed_fixture"
         assert saved["excerpt"] == PASSAGE and saved["feedback"] == []
+        source = saved["source"]
+        original_scope = scope.for_turn(source["original_turn_id"])
+        original_rounds = runtime.kernel_service.store.model_rounds_for_turn(original_scope)
+        origin = source["source_text_origin"]
+        assert origin["round_count"] == (2 if mixed_models else 1)
+        assert origin["first"]["start"] == 0
+        assert origin["first"]["round_id"] == original_rounds[0].round_id
+        assert origin["first"]["provider_evidence_digest"] == original_rounds[0].provider_evidence_digest
+        assert origin["first"]["round_id"] != source["selector_model_round_id"]
+        if mixed_models:
+            split = PASSAGE.index("measured")
+            assert origin["first"]["end"] == split
+            assert origin["last"]["start"] == split
+            assert origin["last"]["end"] == len(PASSAGE)
+            assert origin["last"]["round_id"] == original_rounds[-1].round_id
+            assert origin["last"]["provider_evidence_digest"] == original_rounds[-1].provider_evidence_digest
+            assert original_rounds[0].provider_evidence["configured_model"] == "explicit-source-fixture"
+            assert original_rounds[-1].provider_evidence["configured_model"] == "explicit-source-fixture"
+        else:
+            assert origin["first"]["end"] == len(PASSAGE)
+            assert origin["configured_model"] == "explicit-material-fixture"
         if mixed_models:
             assert saved["source"]["selector_configured_model"] == "explicit-selection-fixture"
             selection_requests = fixture.requests[selection_start:]

@@ -411,6 +411,66 @@ def _result_situation(runtime, subject_id, context_id, result, turn):
     return _input_situation(runtime, subject_id, context_id, result.parent_event_id, turn=turn)
 
 
+def _result_text_origin(runtime, result, turn, context_id, *, start=0, end=None):
+    """Locate the model rounds that actually supplied the selected result text.
+
+    A settled result can concatenate text from tool calls and a final reply.
+    Match the original World text before attributing any span; legacy,
+    shortened and differently projected results keep their existing sources.
+    """
+    if runtime.kernel_service is None:
+        return None
+    scope = runtime.harness.scope_for(result.engram_id, context_id).for_turn(turn.id)
+    store = runtime.kernel_service.store
+    try:
+        if store.get_turn(scope).status is not TurnStatus.SUCCEEDED:
+            return None
+        rounds = {row.assistant_item_id: row for row in store.model_rounds_for_turn(scope)
+                  if row.assistant_item_id}
+        rows = store.transcript_rows(scope)
+    except ScopeConflict:
+        return None
+    parts, spans, offset = [], [], 0
+    for row in rows:
+        if row["role"] != "assistant":
+            continue
+        round_record = rounds.get(row["item_id"])
+        if (round_record is None or round_record.status is not ModelRoundStatus.COMPLETED
+                or row["truncated"]):
+            return None
+        text = row["content"]
+        if round_record.tool_call_count:
+            text = json.loads(text)["text"]
+        if not isinstance(text, str):
+            return None
+        parts.append(text)
+        if text:
+            spans.append({
+                "start": offset, "end": offset + len(text),
+                "round_id": round_record.round_id,
+                "provider_evidence_digest": round_record.provider_evidence_digest,
+            })
+        offset += len(text)
+    if "".join(parts) != result.content:
+        return None
+    end = len(result.content) if end is None else end
+    selected = [span for span in spans if span["start"] < end and span["end"] > start]
+    if not selected:
+        return None
+    # The full ordered map remains reconstructible from the original turn.
+    # Keep the journal source bounded even when a long turn has many preambles.
+    origin = {"offset_unit": "unicode_code_points", "round_count": len(selected),
+              "rounds_digest": _digest(selected), "first": selected[0]}
+    if len(selected) > 1:
+        origin["last"] = selected[-1]
+    by_id = {row.round_id: row for row in rounds.values()}
+    if len(selected) == 1:
+        model = by_id[selected[0]["round_id"]].provider_evidence.get("configured_model")
+        if isinstance(model, str) and len(model.encode("utf-8")) <= 256:
+            origin["configured_model"] = model
+    return origin
+
+
 def capture_result_anchor(runtime, subject_id: str, context_id: str, result_message_id: str,
                           *, experience_id: str | None = None) -> dict:
     """Bind an operator report to an existing result without copying its text.
@@ -426,6 +486,9 @@ def capture_result_anchor(runtime, subject_id: str, context_id: str, result_mess
         "result_evidence_class": str(result.metadata.get("evidence_class", "UNKNOWN")),
         "result_execution_regime": _result_regime(runtime, result)["execution_regime"],
     }
+    origin = _result_text_origin(runtime, result, turn, context_id)
+    if origin is not None:
+        source["result_text_origin"] = origin
     activity = _intended_activity_source(runtime, result, turn)
     if activity is not None:
         source["result_activity_source"] = activity[1]
@@ -497,6 +560,9 @@ def capture_encounter(runtime, subject_id: str, context_id: str,
     if situation_source:
         source["situation_source"] = situation_source
     source.update(_result_regime(runtime, original))
+    origin = _result_text_origin(runtime, original, prior_turn, context_id)
+    if origin is not None:
+        source["source_text_origin"] = origin
     encounter, shortened = {}, []
     for key, content in (("situation", situation_text), ("action", original.content),
                          ("outcome", feedback.content)):
@@ -563,6 +629,12 @@ def capture_example(runtime, subject_id: str, context_id: str, source_message_id
         captured["source"]["learning_trigger"] = learning_trigger
     offset = original.content.index(excerpt)
     captured["source"].update(_result_regime(runtime, original))
+    origin = _result_text_origin(runtime, original, prior_turn, context_id,
+                                 start=offset, end=offset + len(excerpt))
+    if origin is not None:
+        captured["source"]["source_text_origin"] = origin
+    else:
+        captured["source"].pop("source_text_origin", None)
     captured["source"]["selected_excerpt"] = {
         "start": offset, "end": offset + len(excerpt), "offset_unit": "unicode_code_points",
         "occurrence": "first_exact_match",
