@@ -124,19 +124,25 @@ class ProviderEvidence:
     capabilities: frozenset[str] = field(default_factory=frozenset)
     verified: bool = False
     test_only: bool = False
+    # The operator-selected request model, not a provider-certified identity.
+    configured_model: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("adapter_id", "adapter_version", "source"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"provider evidence {name} must be non-empty")
+        if self.configured_model is not None and (
+            not isinstance(self.configured_model, str) or not self.configured_model.strip()
+        ):
+            raise ValueError("configured model must be a non-empty string")
         if not isinstance(self.capabilities, frozenset):
             object.__setattr__(self, "capabilities", frozenset(self.capabilities))
         if not all(isinstance(capability, str) and capability.strip() for capability in self.capabilities):
             raise ValueError("provider capabilities must be non-empty strings")
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "adapter_id": self.adapter_id,
             "adapter_version": self.adapter_version,
             "source": self.source,
@@ -144,6 +150,10 @@ class ProviderEvidence:
             "verified": self.verified,
             "test_only": self.test_only,
         }
+        # Keep pre-existing evidence envelopes and their digests unchanged.
+        if self.configured_model is not None:
+            result["configured_model"] = self.configured_model
+        return result
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ProviderEvidence":
@@ -159,8 +169,12 @@ class ProviderEvidence:
             "verified",
             "test_only",
         }
-        if set(value) != required:
+        if set(value) not in (required, required | {"configured_model"}):
             raise ValueError("provider evidence has an invalid field set")
+        if "configured_model" in value and (
+            not isinstance(value["configured_model"], str) or not value["configured_model"].strip()
+        ):
+            raise ValueError("configured model must be a non-empty string")
         capabilities = value["capabilities"]
         if not isinstance(capabilities, (list, tuple, set, frozenset)):
             raise ValueError("provider evidence capabilities must be a sequence")
@@ -173,6 +187,7 @@ class ProviderEvidence:
             capabilities=frozenset(capabilities),
             verified=value["verified"],
             test_only=value["test_only"],
+            configured_model=value.get("configured_model"),
         )
 
 

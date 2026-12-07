@@ -17,6 +17,7 @@ from material_fixture import MaterialFixture
 from per_pulse.app import create_app
 from per_pulse.service import PulseSettings
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+from pulse_harness.core.provider import ProviderEvidence
 from pulse_harness.core.scope import HarnessScope
 from test_native_activity_policy import local_plan, rest, work
 from test_pulse_integration import eventually
@@ -33,6 +34,17 @@ DRAFT = "Draft estimate: 80 units.\n"
 RESULT = "# Calibration summary\n" + MEASURED
 
 
+def test_provider_evidence_preserves_legacy_envelope_and_optional_model():
+    legacy = ProviderEvidence("fixture", "1", "test", verified=True, test_only=True).as_dict()
+    assert "configured_model" not in legacy
+    assert ProviderEvidence.from_dict(legacy).as_dict() == legacy
+    configured = {**legacy, "configured_model": "explicit-selection-fixture"}
+    assert ProviderEvidence.from_dict(configured).as_dict() == configured
+    for invalid in (None, "", " ", 42):
+        with pytest.raises(ValueError):
+            ProviderEvidence.from_dict({**legacy, "configured_model": invalid})
+
+
 def assert_selecting_round(runtime, record, source):
     scope = HarnessScope.from_dict(record["source_scope"])
     rounds = runtime.kernel_service.store.model_rounds_for_turn(scope)
@@ -46,6 +58,7 @@ def assert_selecting_round(runtime, record, source):
     assert source["selector_model_round_id"] != tool_rounds[0].round_id
     assert source["source_action_id"] == f"{scope.digest}:fixture-posture-1"
     assert selecting.provider_evidence["test_only"] is True
+    assert source["selector_configured_model"] == selecting.provider_evidence["configured_model"]
     assert runtime.kernel_service.store.model_round_for_action(
         scope, record["source_action_id"]) == selecting
 
@@ -333,6 +346,7 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         if mixed_models:
             assert saved["source"]["selector_model_round_id"] == prepared_source["selector_model_round_id"]
             assert saved["source"]["selector_provider_evidence_digest"] == prepared_source["selector_provider_evidence_digest"]
+            assert saved["source"]["selector_configured_model"] == prepared_source["selector_configured_model"] == "explicit-selection-fixture"
             continuations = [body for body in fixture.requests[continuation_start:]
                              if any(row["role"] == "system" and
                                     "Internal provider continuation, not a user message." in row["content"]
@@ -398,6 +412,7 @@ def test_ordinary_prior_result_learning_keeps_selector_and_source_through_later_
         assert saved["record_type"] == "constructed_fixture"
         assert saved["excerpt"] == PASSAGE and saved["feedback"] == []
         if mixed_models:
+            assert saved["source"]["selector_configured_model"] == "explicit-selection-fixture"
             selection_requests = fixture.requests[selection_start:]
             assert selection_requests and all(body["model"] == "explicit-selection-fixture"
                                               for body in selection_requests)
