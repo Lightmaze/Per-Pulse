@@ -31,7 +31,7 @@ def rest(seconds):
 
 
 def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous_rate=0,
-                adaptive_connections=True, include_history=False):
+                adaptive_connections=True, include_history=False, request_trace=None):
     monkeypatch.setenv("PER_PULSE_PLAN_FIXTURE_KEY", "synthetic-credential")
     requests = []
 
@@ -42,6 +42,14 @@ def fixture_app(tmp_path, monkeypatch, decide, *, limit=4, rounds=4, spontaneous
             results = [json.loads(m["content"]) for m in current if m["role"] == "tool"]
             requests.append((scope, json.dumps(current[0])))
             action = decide(json.dumps(current if include_history else current[0]), results)
+            if request_trace is not None:
+                # This opt-in trace is limited to the synthetic provider fixture.
+                # Preserve the actual model-visible history and emitted action,
+                # not just the first user message (identical across rounds).
+                request_trace.append({
+                    "scope": repr(scope), "request_index": len(requests),
+                    "messages": messages, "decision": action,
+                })
             if action:
                 name, arguments = action
                 delta = {"tool_calls": [{"index": 0, "id": f"fixture-{len(requests)}",
@@ -1096,8 +1104,10 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
 
     # Keep the allowance ledger attributable to the two intended roots.
     # Adaptive cross-context propagation has separate end-to-end journeys.
+    request_trace = []
     app, requests = fixture_app(tmp_path, monkeypatch, decide, limit=1 if hourly_hold else 2,
-                                rounds=6, adaptive_connections=False, include_history=True)
+                                rounds=6, adaptive_connections=False, include_history=True,
+                                request_trace=request_trace)
     source = tmp_path / "workspace" / "cancelled-measurement.md"
     obsolete = tmp_path / "workspace" / "obsolete-result.md"
 
@@ -1126,6 +1136,7 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
         pytest.fail(json.dumps({
             "expected": expected, "usage": usage, "attempts": attempts,
             "fixture_requests": [{"scope": repr(scope), "input": text} for scope, text in requests],
+            "fixture_round_trace": request_trace,
         }, indent=2), pytrace=False)
 
     with TestClient(app(), base_url="http://localhost") as client:
@@ -1231,7 +1242,20 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
         else:
             assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
+        # The original held root and the replacement are the only autonomous
+        # origins allowed to spend here. The Home delivery is a separate event,
+        # never a replay of the retired plan.
+        ledger = runtime.storage.load_component_state(
+            f"autonomous-provider-week-v1:{runtime.world_id}:{usage['week']}"
+        ) or {}
+        origins = [attempt["source_event_id"] for attempt in ledger.get("attempts", {}).values()
+                   if attempt["status"] == "completed"]
+        expected_origins = {root.id: 1}
+        if replace_plan:
+            expected_origins[new_root.id] = 4
+        assert set(origins) == set(expected_origins), origins
         assert_usage(runtime, usage, 5 if replace_plan else 1)
+        assert {event_id: origins.count(event_id) for event_id in expected_origins} == expected_origins
 
         assert usage["states"]["uncertain"] == 0
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
