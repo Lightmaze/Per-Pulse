@@ -37,6 +37,8 @@ class ObservationFixture(MaterialFixture):
         self.prepared = None
         self.selected_paths = []
         self.before_action = []
+        self.multi_slice = False
+        self.continuation_reads = 0
 
     def handler(self, request):
         body = json.loads(request.content)
@@ -58,6 +60,9 @@ class ObservationFixture(MaterialFixture):
         continuation = max((i for i, row in enumerate(messages) if row["role"] == "system"
                             and "Internal provider continuation, not a user message." in row["content"]), default=-1)
         if continuation > user:
+            if self.multi_slice and not self.continuation_reads:
+                self.continuation_reads += 1
+                return self.response(tool="read_file", sequence=2, arguments={"path": "supporting-note.txt"})
             return self.response("The selected handbook observation is complete. [Explicit synthetic fixture]")
         current = messages[max(0, user):]
         instruction = current[0]["content"]
@@ -100,11 +105,13 @@ class ObservationFixture(MaterialFixture):
         return self.response("Completed this fixture step.")
 
 
-@pytest.mark.parametrize("retire", [None, "CANCEL_OBSERVATION", "REPLACE_OBSERVATION"],
-                         ids=["continue", "clear", "replace"])
-def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(tmp_path, monkeypatch, retire):
+@pytest.mark.parametrize("retire,multi_slice", [(None, False), ("CANCEL_OBSERVATION", False),
+                                                ("REPLACE_OBSERVATION", False), (None, True)],
+                         ids=["continue", "clear", "replace", "two-holds"])
+def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(tmp_path, monkeypatch, retire, multi_slice):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
+    fixture.multi_slice = multi_slice
 
     def app():
         return create_app(tmp_path, posture=True, model_factory=fixture.factory,
@@ -122,7 +129,8 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
 
     workspace = tmp_path / "workspace"
     with TestClient(app(), base_url="http://localhost") as client:
-        for name, text in [("handbook.txt", SOURCE), ("measured-input.txt", MEASURED), ("draft-input.txt", DRAFT)]:
+        for name, text in [("handbook.txt", SOURCE), ("measured-input.txt", MEASURED), ("draft-input.txt", DRAFT),
+                           ("supporting-note.txt", "Calibration units are recorded without conversion.\n")]:
             (workspace / name).write_bytes(text.encode())
         mtime = (workspace / "handbook.txt").stat().st_mtime_ns
         assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 2}).status_code == 200
@@ -159,12 +167,36 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
             eventually(lambda: source_records(runtime)[0],
                        lambda row: row["status"] == "cancelled", timeout=30)
 
+    terminal_child = child
+    if multi_slice:
+        # The first recovery consumes its new allowance on an actual source
+        # read, not a final answer. Keep the original learning pending through
+        # a second held continuation and another process restart.
+        with TestClient(app(), base_url="http://localhost") as client:
+            runtime = client.app.state.pages.runtime
+            assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+            assert client.get("/api/pulse").json()["paused"] is True
+            assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 3}).status_code == 200
+            assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+            eventually(lambda: runtime.causal_ledger.get_event(child.id),
+                       lambda e: e.status.value == "uncertain", timeout=30)
+            terminal_child = eventually(lambda: next((e for e in runtime.causal_ledger.get_children(child.id)
+                                        if e.metadata.get("context_pulse") == "provider_continuation"), None),
+                                        lambda e: e is not None and e.status.value == "queued", timeout=30)
+            assert terminal_child.causal_id == root.causal_id
+            assert source_records(runtime)[0]["experience_id"] == identity
+            assert source_records(runtime)[0]["status"] == "prepared"
+            assert journal(runtime) == []
+            assert fixture.continuation_reads == 1
+            assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == 3
+            assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+
     with TestClient(app(), base_url="http://localhost") as client:
         runtime = client.app.state.pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"] is True
-        assert runtime.causal_ledger.get_event(child.id).status.value == ("cancelled" if retire else "queued")
-        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 3}).status_code == 200
+        assert runtime.causal_ledger.get_event(terminal_child.id).status.value == ("cancelled" if retire else "queued")
+        assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 4 if multi_slice else 3}).status_code == 200
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
         if retire:
             assert runtime.pending_provider_continuations() == []
@@ -172,13 +204,13 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         else:
             completed = eventually(lambda: local_plan(client, center),
                                    lambda p: p and p.get("lastCompleted"), timeout=30)["lastCompleted"]
-            assert completed["rootEventId"] == root.id and completed["terminalEventId"] == child.id
-            assert runtime.causal_ledger.get_event(child.id).status.value == "settled"
+            assert completed["rootEventId"] == root.id and completed["terminalEventId"] == terminal_child.id
+            assert runtime.causal_ledger.get_event(terminal_child.id).status.value == "settled"
             eventually(lambda: source_records(runtime)[0],
                        lambda row: row["status"] != "prepared", timeout=30)
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        assert usage["consumed"] == (2 if retire else 3) and usage["held"] == 0 and usage["states"]["uncertain"] == 0
+        assert usage["consumed"] == (2 if retire else 4 if multi_slice else 3) and usage["held"] == 0 and usage["states"]["uncertain"] == 0
 
         # Ordinary foreground work receives no lesson ID or preferred filename
         # from the user. The explicit fixture chooses using admitted advice.
@@ -204,7 +236,7 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert client.get(download).content == delivered
         assert journal(runtime) == retained
         assert (workspace / "handbook.txt").stat().st_mtime_ns == mtime
-        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == (2 if retire else 3)
+        assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == (2 if retire else 4 if multi_slice else 3)
         if retire:
             assert runtime.causal_ledger.get_event(child.id).status.value == "cancelled"
             assert records[0]["status"] == "cancelled" and retained == []
@@ -224,6 +256,9 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert saved["source"]["selected_excerpt"]["sha256"] == hashlib.sha256(PASSAGE.encode()).hexdigest()
         assert saved["source"]["selector_evidence_class"] == "TEST_DOUBLE"
         assert saved["source"]["learning_settlement_turn_id"] != saved["source"]["learning_turn_id"]
-        assert runtime.causal_ledger.get_event(saved["source"]["learning_settlement_result_id"]).parent_event_id == child.id
+        assert runtime.causal_ledger.get_event(saved["source"]["learning_settlement_result_id"]).parent_event_id == terminal_child.id
+        if multi_slice:
+            assert runtime.causal_ledger.get_event(child.id).status.value == "uncertain"
+            assert fixture.continuation_reads == 1
         assert saved["feedback"] == [] and "outcome" not in saved["encounter"]
         assert fixture.selected_paths == ["measured-input.txt"]
