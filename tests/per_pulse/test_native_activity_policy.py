@@ -1241,10 +1241,33 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
             assert {e.id for e in activities(runtime, center, "intended_activity")} == {root.id, new_root.id}
         else:
             assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
+        # A Home report is visible as soon as its SELF stimulus is admitted,
+        # before the Home model response finishes. Wait for that exact input,
+        # not just the artifact projection or the Work's lastCompleted.
+        def report_inputs():
+            return [e for e in runtime.causal_ledger.list_events(world_id=world, limit=100)
+                    if e.source.value == "self"
+                    and e.metadata.get("stimulus_class") == "subject_reflection"
+                    and e.content.startswith("Selected update from Work ")
+                    and "Archived measurement." in e.content]
+
+        home_input, = eventually(report_inputs,
+                                 lambda es: len(es) == 1 and es[0].status.value == "settled",
+                                 timeout=20)
+        from pulse_system.service.weekly_requests import world_source_for_event
+        # The four Work rounds and one Home reflection are distinct physical
+        # sends. The latter inherits the original Work's causal request pool:
+        # autonomous replacement is charged; a user-requested archive is not.
+        assert world_source_for_event(runtime.causal_ledger, world, home_input.id) == (
+            new_root.id if replace_plan else None)
+        archive_calls = [(scope, text) for scope, text in requests
+                         if scope.context_id == "work:" + center
+                         and "ARCHIVE_CONFIRMED_MEASUREMENT" in text]
+        home_calls = [(scope, text) for scope, text in requests
+                      if scope.context_id == "" and "Archived measurement." in text]
+        assert len(archive_calls) == 4, request_trace
+        assert len(home_calls) == 1, request_trace
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        # The original held root and the replacement are the only autonomous
-        # origins allowed to spend here. The Home delivery is a separate event,
-        # never a replay of the retired plan.
         ledger = runtime.storage.load_component_state(
             f"autonomous-provider-week-v1:{runtime.world_id}:{usage['week']}"
         ) or {}
@@ -1252,9 +1275,9 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
                    if attempt["status"] == "completed"]
         expected_origins = {root.id: 1}
         if replace_plan:
-            expected_origins[new_root.id] = 4
+            expected_origins[new_root.id] = 5
         assert set(origins) == set(expected_origins), origins
-        assert_usage(runtime, usage, 5 if replace_plan else 1)
+        assert_usage(runtime, usage, 6 if replace_plan else 1)
         assert {event_id: origins.count(event_id) for event_id in expected_origins} == expected_origins
 
         assert usage["states"]["uncertain"] == 0
@@ -1272,6 +1295,9 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
             assert plan["options"] == []
         assert runtime.pending_provider_continuations() == []
         assert len(requests) == before
+        assert runtime.causal_ledger.get_event(home_input.id).status.value == "settled"
+        assert_usage(runtime, client.get("/api/pulse/weekly-usage").json()["usage"],
+                     6 if replace_plan else 1)
         assert source.stat().st_mtime_ns == mtime and not obsolete.exists()
         assert client.get(f"/api/pages/{target}/artifacts/{artifact['actionId']}/download").content == archive_text.encode()
         import sqlite3
