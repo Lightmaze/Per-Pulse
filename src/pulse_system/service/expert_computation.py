@@ -629,6 +629,9 @@ def result_posture_offers(store, scope, experience_id):
                 or receipt.get("plugin") != "expert_computation"
                 or receipt.get("mode") != "semantic"
                 or receipt.get("checkpoint") != "before_action"
+                # A completed fork may retain its cost receipt after its whole
+                # contribution was suppressed before main admission.
+                or receipt.get("status") == "suppressed_before_admission"
                 or not isinstance(fork, dict) or fork.get("source_scope_digest") != scope.digest
                 or fork.get("status") != TurnStatus.SUCCEEDED.value):
             continue

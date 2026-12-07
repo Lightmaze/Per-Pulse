@@ -12,6 +12,9 @@ import httpx
 
 from per_pulse.service import PageService
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+from pulse_harness.core import TranscriptStore
+from pulse_harness.core.turn_advice import TURN_ADVICE_PREFIX, decode_advice
+from pulse_system.service.native_posture import capture_result_anchor
 from test_native_report_sources import activate
 
 
@@ -36,10 +39,14 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             delta = {"content": private_reply if stage["value"] == "source"
                      else "Completed synthetic reply."}
             reason = "stop"
-            active = stage["value"] in {"current", "withdrawn"} and scope.context_id == work_context
+            active = stage["value"] in {"current", "suppressed", "withdrawn"} and scope.context_id == work_context
             if "WORK_MATERIAL_JSON" in view:
                 if active:
                     fork_requests.append(view)
+                    if (stage["value"] == "suppressed" and lesson in view
+                            and '"candidate_response"' not in view
+                            and stage.get("withdraw_before_admission")):
+                        stage.pop("withdraw_before_admission")()
                 delta = {"content": contribution if active and lesson in view
                          and '"candidate_response"' not in view else "PASS"}
             elif active:
@@ -136,10 +143,15 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
         expert = runtime.harness.expert
         packet = expert.posture_materials(scope)
         assert record["id"] not in {item["id"] for item in packet["episodes"]}
+        anchors = {}
         for state, expected in (("current", "Playable amber preview.\n"),
+                                ("suppressed", "Intake form.\n"),
                                 ("withdrawn", "Intake form.\n")):
-            if state == "withdrawn":
-                pages.learning.revise(source_page, record["id"], record["revision"], {"active": False})
+            if state == "suppressed":
+                # Withdraw after the provider received the old lesson but
+                # before its contribution can enter the ordinary main round.
+                stage["withdraw_before_admission"] = lambda: pages.learning.revise(
+                    source_page, record["id"], record["revision"], {"active": False})
             stage["value"] = state
             start = len(fork_requests)
             result = activate(pages, work_id, pages.send(work_id, "Finish it.")["messageId"])
@@ -153,6 +165,10 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             if state == "current":
                 assert any(lesson in fork and record["id"] in fork for fork in new_forks)
                 assert contribution in sent
+            elif state == "suppressed":
+                assert "withdraw_before_admission" not in stage
+                assert any(lesson in fork and record["id"] in fork for fork in new_forks)
+                assert contribution not in sent
             else:
                 assert all(lesson not in fork for fork in new_forks)
                 assert contribution not in sent
@@ -166,6 +182,36 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             assert returned["sourcePageId"] == work_id
             assert returned["sourceMessageId"] == result.result_event_id
             assert returned["reportedArtifact"]["artifactId"] == artifact["id"]
-        assert len(main_requests) == 2
+            anchor = capture_result_anchor(runtime, successor, work_context,
+                                           result.result_event_id, experience_id=record["id"])
+            assert anchor["result_offered_revisions"] == ([record["revision"]] if state == "current" else [])
+            anchors[state] = result.result_event_id
+            if state == "suppressed":
+                result_scope = scope.for_turn(anchor["result_turn_id"])
+                receipts = [decode_advice(m.content) for m in TranscriptStore(runtime.kernel_service.store).messages(result_scope)
+                            if m.item_id.startswith(TURN_ADVICE_PREFIX)]
+                suppressed = [item for item in receipts
+                              if item["receipt"].get("status") == "suppressed_before_admission"]
+                assert any(item["context"] is None
+                           and item["receipt"]["fork"]["status"] == "succeeded"
+                           and {"id": record["id"], "revision": record["revision"]}
+                               in item["receipt"]["offered_posture_revisions"]
+                           for item in suppressed)
+        assert len(main_requests) == 3
+    finally:
+        pages.runtime.close()
+
+    pages = open_pages()
+    try:
+        runtime = pages.runtime
+        assert runtime.continuity_engram_id == successor
+        for state, event_id in anchors.items():
+            anchor = capture_result_anchor(runtime, successor, work_context, event_id,
+                                           experience_id=record["id"])
+            assert anchor["result_offered_revisions"] == ([record["revision"]] if state == "current" else [])
+            artifact = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                            if row["path"] == state + "-ordinary.txt")
+            expected = "Playable amber preview.\n" if state == "current" else "Intake form.\n"
+            assert pages.artifacts.read(work_id, artifact["id"])["content"] == expected
     finally:
         pages.runtime.close()
