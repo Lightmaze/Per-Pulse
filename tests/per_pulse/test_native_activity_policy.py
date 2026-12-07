@@ -1105,6 +1105,29 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
         return [e for e in runtime.causal_ledger.list_events(world_id=runtime.world_id, limit=100)
                 if e.center_id == center and e.metadata.get("context_pulse") == kind]
 
+    def assert_usage(runtime, usage, expected):
+        if usage["consumed"] == expected and usage["held"] == 0:
+            return
+        # Read the same durable ledger used by the API, not an inferred
+        # request count. Keep failure diagnostics complete even in pytest's
+        # abbreviated assertion output.
+        state = runtime.storage.load_component_state(
+            f"autonomous-provider-week-v1:{runtime.world_id}:{usage['week']}"
+        ) or {}
+        attempts = []
+        for attempt in state.get("attempts", {}).values():
+            event = runtime.causal_ledger.get_event(attempt["source_event_id"])
+            attempts.append({
+                **attempt,
+                "source": event.source.value if event else None,
+                "content": event.content if event else None,
+                "event_status": event.status.value if event else None,
+            })
+        pytest.fail(json.dumps({
+            "expected": expected, "usage": usage, "attempts": attempts,
+            "fixture_requests": [{"scope": repr(scope), "input": text} for scope, text in requests],
+        }, indent=2), pytrace=False)
+
     with TestClient(app(), base_url="http://localhost") as client:
         assert client.patch("/api/pulse/weekly-usage",
                             json={"enabled": True, "weeklyLimit": 1}).status_code == 200
@@ -1143,9 +1166,22 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
             cancelled = eventually(lambda: runtime.causal_ledger.get_event(child.id),
                                    lambda e: e.status.value == "cancelled", timeout=20)
             assert cancelled.metadata["context_cancel_reason"] == "activity_plan_replaced"
+        # A plan receipt is visible before its foreground turn finishes.
+        # Restart only after the exact user revision settles, so this test
+        # isolates the held autonomous activity rather than interrupting a
+        # different foreground turn at an arbitrary tool boundary.
+        revision = eventually(
+            lambda: next((e for e in runtime.causal_ledger.list_events(
+                world_id=runtime.world_id, limit=100)
+                if e.center_id == center and e.source.value == "user"
+                and e.seq > root.seq and e.status.value == "settled"), None),
+            lambda e: e is not None, timeout=20,
+        )
+        assert revision.id != root.id
         assert runtime.pending_provider_continuations() == []
         assert source.stat().st_mtime_ns == mtime
         assert not obsolete.exists()
+        assert_usage(runtime, client.get("/api/pulse/weekly-usage").json()["usage"], 1)
         before = len(requests)
 
     with TestClient(app(), base_url="http://localhost") as client:
@@ -1195,8 +1231,7 @@ def test_plan_revision_retires_held_activity_but_preserves_confirmed_work(tmp_pa
         else:
             assert [e.id for e in activities(runtime, center, "intended_activity")] == [root.id]
         usage = client.get("/api/pulse/weekly-usage").json()["usage"]
-        assert usage["consumed"] == (5 if replace_plan else 1) and usage["held"] == 0, (
-            usage, [(repr(scope), text) for scope, text in requests])
+        assert_usage(runtime, usage, 5 if replace_plan else 1)
 
         assert usage["states"]["uncertain"] == 0
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
