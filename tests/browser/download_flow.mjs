@@ -120,15 +120,53 @@ try {
 
   await artifacts.getByRole('button', { name: new RegExp('Café 100%') }).click();
   await artifacts.getByRole('button', { name: 'Download file', exact: true }).waitFor();
-  assert.equal((await fetch(base + '/__fixture/replace-download', { method: 'POST' })).status, 200);
+  // Keep the original preview open while another actual Work revises the
+  // same file through the native approval and version-pinned write path.
+  const originPage = page;
+  const revisionPage = await context.newPage();
+  revisionPage.on('pageerror', error => errors.push(error.message));
+  page = revisionPage;
+  await page.goto(base);
+  const revisionId = await create('Revised report', 'WRITE_DOWNLOAD_REVISION');
+  const revisionView = await fetch(base + '/api/pages/' + revisionId).then(r => r.json());
+  const revisedArtifact = revisionView.artifacts[0];
+  const revisedBytes = Buffer.from('Verified revised report.\n');
+  assert.notEqual(revisedArtifact.id, artifact.id);
+  assert.equal(revisedArtifact.path, artifact.path);
+  assert.equal(revisedArtifact.sha256, createHash('sha256').update(revisedBytes).digest('hex'));
+  page = originPage;
   await artifacts.getByRole('button', { name: 'Download file', exact: true }).click();
   await artifacts.getByRole('alert').getByText('This file has changed since this page wrote it. Its current contents are not the recorded version.', { exact: true }).waitFor();
   assert.equal(downloadCount, 1);
-  assert.equal(await page.getByText('PRIVATE_LATER_WRITER', { exact: false }).count(), 0);
+  // No manual refresh is needed to withdraw the stale bytes and all of
+  // their download / Home / other Work / new Work actions.
+  await artifacts.locator('.document-source').waitFor({ state: 'hidden' });
+  assert.equal(await artifacts.locator('.artifact-actions').count(), 0);
+  assert.equal(await artifacts.getByText('Verified revised report.', { exact: false }).count(), 0);
   await artifacts.getByRole('button', { name: 'Refresh file preview', exact: true }).click();
   await artifacts.getByRole('status').getByText('This file has changed since this page wrote it. Its current contents are not the recorded version.', { exact: true }).waitFor();
   assert.equal(await artifacts.getByRole('button', { name: 'Download file', exact: true }).count(), 0);
-  checks.push('changing the file after preview refuses the old-version download and exposes no replacement content');
+  checks.push('a native revision in another Work invalidates an open old preview and all its handoff actions without a manual refresh');
+
+  // The new receipt is still useful: take its exact bytes away and carry
+  // that same verified version to the unsent Home draft with its Work source.
+  page = revisionPage;
+  const revisionArtifacts = page.getByRole('region', { name: 'Files from this page', exact: true });
+  await revisionArtifacts.getByRole('button', { name: /Café 100%/ }).click();
+  await revisionArtifacts.getByText('Verified revised report.', { exact: false }).waitFor();
+  const revisionDownload = page.waitForEvent('download');
+  await revisionArtifacts.getByRole('button', { name: 'Download file', exact: true }).click();
+  const revisedFile = await revisionDownload;
+  await revisedFile.saveAs(join(directory, 'revision.txt'));
+  assert.deepEqual(await readFile(join(directory, 'revision.txt')), revisedBytes);
+  await revisionArtifacts.getByRole('button', { name: 'Add full file to Home draft', exact: true }).click();
+  const homeDraft = page.getByRole('textbox', { name: 'Message Home', exact: true });
+  await homeDraft.waitFor();
+  await wait(async () => (await homeDraft.inputValue()).includes('Verified file from Revised report: ' + filename), 'revised file source in Home draft');
+  await page.getByRole('button', { name: 'Inspect ' + filename + ' before sending', exact: true }).waitFor();
+  checks.push('the later Work delivers exact revised bytes and attaches that verified version and source to the unsent Home draft');
+  page = originPage;
+  await revisionPage.close();
 
   await create('HTML as a file', 'WRITE_HTML');
   await page.getByRole('button', { name: /preview\.html/ }).click();
