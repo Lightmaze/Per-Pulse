@@ -152,6 +152,29 @@ try {
   assert.equal(projected.reportedArtifact.undone, false);
   await homeArticle.getByRole('button', { name: 'Open verified file' }).click();
   await homeArticle.getByText('This is the completed Work file.', { exact: true }).waitFor();
+  // Corrupt only the transfer after obtaining a genuine native response.
+  // The digest check must reject it without closing the verified preview.
+  const downloadUrl = base + '/api/pages/' + encodeURIComponent(report.workId) +
+    '/artifacts/' + encodeURIComponent(firstFileAction.id) + '/download';
+  let interruptedTransfers = 0;
+  let actualDownloads = 0;
+  const countDownload = () => { actualDownloads++; };
+  page.on('download', countDownload);
+  await page.route(downloadUrl, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    assert.equal(response.headers().etag, '"' + projected.reportedArtifact.sha256 + '"');
+    interruptedTransfers++;
+    const bytes = await response.body();
+    bytes[0] ^= 1;
+    await route.fulfill({ response, body: bytes });
+  }, { times: 1 });
+  await homeArticle.getByRole('button', { name: 'Download file', exact: true }).click();
+  await homeArticle.getByRole('alert').waitFor();
+  assert.equal(interruptedTransfers, 1);
+  assert.equal(actualDownloads, 0);
+  await homeArticle.getByText('This is the completed Work file.', { exact: true }).waitFor();
+  assert.equal(await homeComposer.inputValue(), homeDraft);
   const firstDownloadEvent = page.waitForEvent('download');
   await homeArticle.getByRole('button', { name: 'Download file', exact: true }).click();
   const firstDownload = await firstDownloadEvent;
@@ -159,6 +182,10 @@ try {
   const originalBytes = await readFile(await firstDownload.path());
   assert.equal(originalBytes.toString('utf8'), '# Report deliverable\n\nThis is the completed Work file.\n');
   assert.equal(createHash('sha256').update(originalBytes).digest('hex'), projected.reportedArtifact.sha256);
+  assert.equal(actualDownloads, 1);
+  page.off('download', countDownload);
+  assert.equal(await homeArticle.getByRole('alert').count(), 0);
+  checks.push('Home rejects a corrupted native transfer, retains the verified preview and draft, then retries and downloads only the exact original bytes');
   await homeArticle.getByRole('button', { name: 'Close file preview' }).click();
   checks.push('Home directly downloads exact original Work file bytes with native digest verification');
   assert.equal(projected.references.length, 0);
