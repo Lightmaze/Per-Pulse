@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -95,7 +95,84 @@ try {
   checks.push('the receiving Work explicitly sends the complete file with its original source');
   await page.locator('nav.page-nav').getByRole('link', { name: 'Launch plan', exact: true }).click();
   await page.getByRole('heading', { name: 'Launch plan', exact: true }).waitFor();
-  await files.getByRole('button', { name: 'Undo', exact: true }).click();
+  // Continue this same Work with a second native file, so an Undo response
+  // can arrive after the person has deliberately opened a different result.
+  await page.locator('.composer textarea').fill('WRITE_NOTES');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  const notesButton = files.getByRole('button', { name: /^notes\.md/ });
+  const planButton = files.getByRole('button', { name: /^plan\.md/ });
+  await notesButton.waitFor();
+  const launchId = (await json('/api/bootstrap')).pages.find(item => item.title === 'Launch plan').id;
+  const launch = await json('/api/pages/' + launchId);
+  const plan = launch.artifacts.find(item => item.path === 'plan.md');
+  const notes = launch.artifacts.find(item => item.path === 'notes.md');
+  assert.ok(plan && notes);
+  const notesRow = files.locator('li').filter({ has: page.getByRole('button', { name: /^notes\.md/ }) });
+  const planRow = files.locator('li').filter({ has: page.getByRole('button', { name: /^plan\.md/ }) });
+  const holdResponse = async url => {
+    let release, observe, finish;
+    const gate = new Promise(done => { release = done; });
+    const observed = new Promise(done => { observe = done; });
+    const finished = new Promise(done => { finish = done; });
+    const handler = async route => {
+      try {
+        const response = await route.fetch();
+        observe(response.status());
+        await gate;
+        await route.fulfill({ response }).catch(() => {});
+      } finally { finish(); }
+    };
+    await page.route(url, handler, { times: 1 });
+    let released = false;
+    return { observed, release: async () => {
+      if (released) return;
+      released = true;
+      release();
+      await finished;
+      await page.unroute(url, handler);
+    } };
+  };
+  await notesButton.click();
+  await notesRow.getByText('Review notes.', { exact: true }).waitFor();
+  const heldUndo = await holdResponse(base + '/api/pages/' + launchId + '/artifacts/' + notes.id + '/undo');
+  try {
+    await notesRow.getByRole('button', { name: 'Undo', exact: true }).click();
+    assert.equal(await heldUndo.observed, 200);
+    assert.equal((await json('/__undo/files'))['notes.md'], null, 'Undo already committed in the native World');
+    await planButton.click();
+    await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
+  } finally { await heldUndo.release(); }
+  await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor();
+  const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
+  await wait(() => planUndo.isEnabled(), 'late Undo finished');
+  assert.equal(await planButton.getAttribute('aria-expanded'), 'true');
+  await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
+  checks.push('a delayed successful Undo closes only its own preview and leaves the next Work result open');
+
+  // A successful Undo also closes its own preview. A real response already
+  // obtained for its pending download must not start a late browser save.
+  const downloadUrl = base + '/api/pages/' + launchId + '/artifacts/' + plan.id + '/download';
+  const heldDownload = await holdResponse(downloadUrl);
+  let downloads = 0;
+  const countDownload = () => downloads++;
+  page.on('download', countDownload);
+  try {
+    await planRow.getByRole('button', { name: 'Download file', exact: true }).click();
+    assert.equal(await heldDownload.observed, 200);
+    const aborted = page.waitForEvent('requestfailed', {
+      predicate: request => request.url() === downloadUrl, timeout: 10000,
+    }).then(() => true, () => false);
+    await planUndo.click();
+    await files.getByRole('button', { name: /^plan\.md Undone/ }).waitFor();
+    await wait(async () => await planButton.getAttribute('aria-expanded') === 'false', 'undone preview closed');
+    await heldDownload.release();
+    assert.equal(await aborted, true, 'closing the undone preview aborts its pending transfer');
+  } finally {
+    await heldDownload.release();
+  }
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  assert.equal(downloads, 0, 'the old response never starts a browser download');
+  checks.push('Undo cancels an in-flight verified download before the browser saves an undone version');
   await files.getByRole('button', { name: /^plan\.md Undone/ }).waitFor();
   assert.equal(await files.getByRole('button', { name: 'Undo', exact: true }).count(), 0);
   assert.equal((await json('/__undo/files'))['plan.md'], '# Launch plan\n\nShip on Friday.\n');
@@ -103,7 +180,21 @@ try {
   if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-after.png') });
 
   await create('Summary', 'WRITE_SUMMARY');
-  await files.getByRole('button', { name: /^summary\.md/ }).waitFor();
+  const summaryButton = files.getByRole('button', { name: /^summary\.md/ });
+  await summaryButton.waitFor();
+  await summaryButton.click();
+  await files.getByText('A short summary.', { exact: true }).waitFor();
+  const nextDownload = page.waitForEvent('download');
+  await files.getByRole('button', { name: 'Download file', exact: true }).click();
+  const saved = await nextDownload;
+  assert.equal(saved.suggestedFilename(), 'summary.md');
+  assert.equal(await readFile(await saved.path(), 'utf8'), 'A short summary.\n');
+  assert.equal(downloads, 1, 'only the later verified result downloads');
+  page.off('download', countDownload);
+  const received = (await json('/api/pages/' + receiverId)).messages.find(message =>
+    message.role === 'user' && message.materials?.some(material => material.name === 'plan.md'));
+  assert.ok(received?.materials.some(material => material.name === 'plan.md'), 'the receiving Work retains its historical material receipt');
+  checks.push('a later Work downloads its own exact new file and the earlier receiving Work retains its material receipt');
   await json('/__undo/edit-summary', { method: 'POST' });
   await files.getByRole('button', { name: 'Undo', exact: true }).click();
   await files.getByRole('alert').getByText('This file changed after this change. Undo the later change first.', { exact: true }).waitFor();

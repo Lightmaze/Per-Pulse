@@ -28,10 +28,12 @@ def handler(request):
     last_user = max((i for i, m in enumerate(messages) if m.get('role') == 'user'), default=0)
     current = messages[last_user:]
     text = json.dumps(current)
-    if not any(m.get('role') == 'tool' for m in current) and ('REVISE_PLAN' in text or 'WRITE_SUMMARY' in text):
+    if not any(m.get('role') == 'tool' for m in current) and ('REVISE_PLAN' in text or 'WRITE_SUMMARY' in text or 'WRITE_NOTES' in text):
         arguments = (
             {'path': 'plan.md', 'expected_digest': hashlib.sha256(original.encode()).hexdigest(), 'content': revised}
             if 'REVISE_PLAN' in text else
+            {'path': 'notes.md', 'expected_digest': None, 'content': 'Review notes.\n'}
+            if 'WRITE_NOTES' in text else
             {'path': 'summary.md', 'expected_digest': None, 'content': 'A short summary.\n'}
         )
         delta = {'tool_calls': [{'index': 0, 'id': 'fixture-edit', 'type': 'function', 'function': {
@@ -63,7 +65,7 @@ app = create_app(state, model_factory=factory, allow_workspace_actions=True, aut
 def files():
     workspace = state / 'workspace'
     return {name: (workspace / name).read_text(encoding='utf-8') if (workspace / name).exists() else None
-            for name in ('plan.md', 'summary.md')}
+            for name in ('plan.md', 'summary.md', 'notes.md')}
 
 
 @app.post('/__undo/edit-summary')

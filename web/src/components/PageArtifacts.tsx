@@ -16,6 +16,7 @@ function unavailableReason(reason: string | null, t: Translate): string {
 export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: PageView & { artifactsNextCursor?: string | null }; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {
   const { t, errorText } = useLanguage();
   const [opened, setOpened] = useState<string | null>(null);
+  const openedArtifact = useRef<string | null>(null);
   const [result, setResult] = useState<ArtifactRead | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -81,11 +82,20 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
   };
   if (!view.artifacts?.length && !view.artifactsTruncated) return null;
 
+  const closePreview = () => {
+    requestId.current++;
+    downloadRequest.current?.abort(); downloadRequest.current = null;
+    openedArtifact.current = null;
+    setOpened(null); setResult(null); setLoading(false); setError(null);
+    setDownloadState('ready');
+  };
+
   const read = async (artifact: Artifact, refresh = false) => {
+    if (openedArtifact.current === artifact.id && !refresh) { closePreview(); return; }
     const current = ++requestId.current;
     downloadRequest.current?.abort(); downloadRequest.current = null;
     setDownloadState('ready');
-    if (opened === artifact.id && !refresh) { setOpened(null); setResult(null); setLoading(false); return; }
+    openedArtifact.current = artifact.id;
     setOpened(artifact.id); setResult(null); setLoading(true); setError('');
     try {
       const next = await api.artifact(view.page.id, artifact.id);
@@ -144,7 +154,9 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
     try {
       await api.undoArtifact(view.page.id, artifact.id);
       setOlder(current => current.map(item => item.id === artifact.id ? { ...item, undone: true } : item));
-      if (opened === artifact.id) { requestId.current++; setOpened(null); setResult(null); }
+      // The person may have opened another result while Undo was pending.
+      // Close and cancel only the preview of the effect that was undone.
+      if (openedArtifact.current === artifact.id) closePreview();
       await onChanged?.();
     } catch (problem) {
       setUndoError({ id: artifact.id, problem });
