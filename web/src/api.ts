@@ -14,6 +14,15 @@ export class ApiError extends Error {
   }
 }
 
+// A native rejection of the recorded file is distinct from a failed transfer.
+export function invalidatedFile(problem: unknown): boolean {
+  return problem instanceof ApiError && [
+    'artifact_version_changed', 'artifact_undone', 'artifact_not_found',
+    'file_unavailable', 'path_unavailable', 'not_a_single_regular_file',
+    'material_changed', 'material_unavailable',
+  ].includes(problem.code);
+}
+
 async function fetchResponse(path: string, options: RequestInit = {}): Promise<Response> {
   let response: Response;
   try {

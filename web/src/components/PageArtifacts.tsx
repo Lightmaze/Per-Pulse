@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, ApiError } from '../api';
+import { api, ApiError, invalidatedFile } from '../api';
 import { useLanguage, type Translate } from '../i18n';
 import type { Artifact, ArtifactRead, PageView } from '../types';
 import { TextDocument } from './TextDocument';
@@ -11,14 +11,6 @@ function unavailableReason(reason: string | null, t: Translate): string {
   if (reason === 'file_changed_retry') return t('artifacts.retry');
   if (reason === 'artifact_undone') return t('artifacts.undone');
   return t('artifacts.missing');
-}
-
-function invalidatedFile(problem: unknown): boolean {
-  return problem instanceof ApiError && [
-    'artifact_version_changed', 'artifact_undone', 'artifact_not_found',
-    'file_unavailable', 'path_unavailable', 'not_a_single_regular_file',
-    'material_changed', 'material_unavailable',
-  ].includes(problem.code);
 }
 
 export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: PageView & { artifactsNextCursor?: string | null }; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {

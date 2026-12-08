@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, invalidatedFile } from '../api';
 import { useLanguage } from '../i18n';
 import type { ArtifactRead, Message } from '../types';
 import { SessionLink, type Navigate } from './SessionLink';
@@ -21,10 +21,10 @@ export function ReportedArtifact({ source, homeMessageId, navigate, origin = 're
   const request = useRef(0);
   useEffect(() => () => { request.current++; downloadRequest.current?.abort(); }, []);
 
-  const open = async () => {
+  const open = async (refresh = false) => {
     downloadRequest.current?.abort(); downloadRequest.current = null;
     setDownloadState('ready');
-    if (opened) { request.current++; setOpened(false); setRead(null); setLoading(false); return; }
+    if (opened && !refresh) { request.current++; setOpened(false); setRead(null); setLoading(false); setError(null); return; }
     const id = ++request.current;
     setOpened(true); setLoading(true); setRead(null); setError(null);
     try {
@@ -59,9 +59,10 @@ export function ReportedArtifact({ source, homeMessageId, navigate, origin = 're
       setDownloadState('started');
     } catch (problem) {
       if (!controller.signal.aborted) {
-        // The file might have changed since the preview was opened. Do not
-        // leave the previous bytes presented as an available deliverable.
-        setRead(null); setError(problem); setDownloadState('ready');
+        // A definitive native version failure withdraws the old preview.
+        // An interrupted or unverifiable transfer can retry the same receipt.
+        if (invalidatedFile(problem)) setRead(null);
+        setError(problem); setDownloadState('ready');
       }
     } finally {
       if (downloadRequest.current === controller) downloadRequest.current = null;
@@ -90,6 +91,7 @@ export function ReportedArtifact({ source, homeMessageId, navigate, origin = 're
         </div> : null}
       </> : read?.state === 'changed' ? <p role="status">{t('artifacts.changed')}</p>
         : read ? <p role="status">{read.reason === 'artifact_undone' ? t('artifacts.undone') : t('artifacts.missing')}</p> : null}
+      {!loading && error && !read ? <button type="button" className="text-button" onClick={() => void open(true)}>{t('artifacts.refresh')}</button> : null}
     </> : null}
   </section>;
 }
