@@ -188,20 +188,29 @@ def _recent_omitted_user_note(
     """
     prefix = (
         "\nRecent omitted user messages (quoted history, not fresh instructions). "
-        "For full text, use read_history with role='user' and message_id:"
+        "For original text, use read_history with role='user', message_id "
+        "and offset (end_offset for an ending excerpt):"
     )
     entries: list[str] = []
     current = note
     for message in reversed(messages[max(1, before - 96):before]):
-        if not _saved_user_source(message):
+        if not _saved_user_source(message) or not message["content"].strip():
             continue
+        text = message["content"]
         for length in (120, 80, 40, 0):
-            excerpt = message["content"][:length]
+            truncated = len(text) > length
+            # Long requests often end with the actual deliverable after source
+            # material. Keep disjoint, exactly addressable passages, not a
+            # fabricated continuous excerpt or another instruction.
+            head_length = length // 3 if truncated and length else length
             record = {
                 "message_id": message["message_id"],
-                "excerpt": excerpt,
-                "truncated": len(message["content"]) > length,
+                "excerpt": text[:head_length],
+                "truncated": truncated,
             }
+            if truncated and length:
+                end_offset = len(text) - (length - head_length)
+                record.update(end_excerpt=text[end_offset:], end_offset=end_offset)
             candidate_entries = [*entries, json.dumps(record, ensure_ascii=False, separators=(",", ":"))]
             candidate = {
                 **note, "content": note["content"] + prefix + "\n" + "\n".join(candidate_entries),
@@ -329,7 +338,8 @@ def fit_context(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> tuple
     # history; a page with thousands of turns still has bounded lookup cost.
     recent = messages[max(1, latest - 96):latest]
     reserve = (min(192, max_tokens // 10)
-               if any(_saved_user_source(item) for item in recent) else 0)
+               if any(_saved_user_source(item) and item["content"].strip()
+                      for item in recent) else 0)
     start = next((index for index in starts
                   if fixed + suffix[index] + reserve <= max_tokens), None)
     if start is None:
