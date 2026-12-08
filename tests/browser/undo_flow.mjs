@@ -109,35 +109,48 @@ try {
   assert.ok(plan && notes);
   const notesRow = files.locator('li').filter({ has: page.getByRole('button', { name: /^notes\.md/ }) });
   const planRow = files.locator('li').filter({ has: page.getByRole('button', { name: /^plan\.md/ }) });
+  // Match the native client's encoded identifiers exactly. A missed route
+  // must fail the journey with a useful message, not consume the CI job.
+  const artifactUrl = (artifact, operation) => base + '/api/pages/' +
+    encodeURIComponent(launchId) + '/artifacts/' + encodeURIComponent(artifact.id) + '/' + operation;
   const holdResponse = async url => {
-    let release, observe, finish;
+    let release;
     const gate = new Promise(done => { release = done; });
-    const observed = new Promise(done => { observe = done; });
-    const finished = new Promise(done => { finish = done; });
+    let started = false, finished = false, status, failure;
     const handler = async route => {
+      started = true;
       try {
-        const response = await route.fetch();
-        observe(response.status());
+        const response = await route.fetch({ timeout: 15000 });
+        status = response.status();
         await gate;
+        // An aborted browser fetch may no longer accept the held response.
         await route.fulfill({ response }).catch(() => {});
-      } finally { finish(); }
+      } catch (error) { failure = error; }
+      finally { finished = true; }
     };
     await page.route(url, handler, { times: 1 });
     let released = false;
-    return { observed, release: async () => {
-      if (released) return;
-      released = true;
-      release();
-      await finished;
-      await page.unroute(url, handler);
-    } };
+    return {
+      observed: async () => {
+        await wait(() => status !== undefined || failure, 'intercept native response: ' + url);
+        if (failure) throw failure;
+        return status;
+      },
+      release: async () => {
+        if (released) return;
+        released = true;
+        release();
+        await page.unroute(url, handler);
+        if (started) await wait(() => finished, 'release native response: ' + url);
+      },
+    };
   };
   await notesButton.click();
   await notesRow.getByText('Review notes.', { exact: true }).waitFor();
-  const heldUndo = await holdResponse(base + '/api/pages/' + launchId + '/artifacts/' + notes.id + '/undo');
+  const heldUndo = await holdResponse(artifactUrl(notes, 'undo'));
   try {
     await notesRow.getByRole('button', { name: 'Undo', exact: true }).click();
-    assert.equal(await heldUndo.observed, 200);
+    assert.equal(await heldUndo.observed(), 200);
     assert.equal((await json('/__undo/files'))['notes.md'], null, 'Undo already committed in the native World');
     await planButton.click();
     await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
@@ -151,14 +164,14 @@ try {
 
   // A successful Undo also closes its own preview. A real response already
   // obtained for its pending download must not start a late browser save.
-  const downloadUrl = base + '/api/pages/' + launchId + '/artifacts/' + plan.id + '/download';
+  const downloadUrl = artifactUrl(plan, 'download');
   const heldDownload = await holdResponse(downloadUrl);
   let downloads = 0;
   const countDownload = () => downloads++;
   page.on('download', countDownload);
   try {
     await planRow.getByRole('button', { name: 'Download file', exact: true }).click();
-    assert.equal(await heldDownload.observed, 200);
+    assert.equal(await heldDownload.observed(), 200);
     const aborted = page.waitForEvent('requestfailed', {
       predicate: request => request.url() === downloadUrl, timeout: 10000,
     }).then(() => true, () => false);
