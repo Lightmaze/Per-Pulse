@@ -218,6 +218,19 @@ class ExpertRuntime:
                     newest_first=True, exclude_turn_id=turn_id,
                     nonempty_only=True)
                 user_tasks = tuple(row["content"] for row in rows)
+            elif compacted and not internal and own_scopes():
+                # A fitted window can pin the opening message while omitting
+                # the more recent task. For a terse continuation, prefer the
+                # nearest durable user request in this same history center.
+                prompt = main_store.get_turn(request.scope).prompt
+                if (isinstance(prompt, str) and len(prompt) <= 120
+                        and len(_literal_task_terms(prompt)) < 3):
+                    rows = main_store.search_transcript(
+                        own_scopes()[0], "", role="user", limit=1,
+                        newest_first=True, exclude_turn_id=turn_id,
+                        nonempty_only=True)
+                    if rows:
+                        user_tasks = (prompt, rows[0]["content"])
         return _task_terms(request, previous_task=previous_task, user_tasks=user_tasks)
 
     def posture_materials(self, scope, *, task_terms=()):

@@ -10,6 +10,7 @@ import json
 import time
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from material_fixture import MaterialFixture
@@ -19,7 +20,8 @@ from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapte
 from test_pulse_integration import client_for, eventually, page, view
 
 
-def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch):
+@pytest.mark.parametrize("background", [True, False], ids=["quiet-pulse", "ordinary-followup"])
+def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, background):
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
     monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", "1024")
     lesson = "For interactive onboarding, offer the playable amber preview before intake."
@@ -151,14 +153,25 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch)
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"]
         assert not decisions
-        pause(client, False)
+        if background:
+            pause(client, False)
+        else:
+            # The same long Work is resumed by an ordinary user message
+            # while autonomous activity remains paused.
+            sent = client.post(f"/api/pages/{work}/messages", json={"content": "Finish it."})
+            assert sent.status_code == 202, sent.text
         settled = reply(client, work, "QUIET_DELIVERY_DONE", 1)
-        impulse, = eventually(
-            lambda: runtime.causal_ledger.list_events(kind="spontaneous", limit=20),
-            lambda rows: len(rows) == 1 and rows[0].status.value == "settled", timeout=20)
-        assert impulse.content is None
-        assert impulse.center_id == pages._front(work).center_id
-        assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+        if background:
+            impulse, = eventually(
+                lambda: runtime.causal_ledger.list_events(kind="spontaneous", limit=20),
+                lambda rows: len(rows) == 1 and rows[0].status.value == "settled", timeout=20)
+            assert impulse.content is None
+            assert impulse.center_id == pages._front(work).center_id
+            assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+        else:
+            assert client.get("/api/pulse").json()["paused"]
+            assert not runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
+            assert client.get("/api/pulse").json()["budget"]["remaining"] == 1
         assert len(decisions) == 1
         first_packet = json.loads(packets[0].split("WORK_MATERIAL_JSON\n", 1)[1])
         rows = first_packet["current_work"]["messages"]
@@ -185,13 +198,14 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch)
         runtime = pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"]
-        assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+        assert client.get("/api/pulse").json()["budget"]["remaining"] == (0 if background else 1)
         assert pages.artifacts.read(work, artifact["id"])["content"] == "Playable amber preview.\n"
-        assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
-        pause(client, False)
-        time.sleep(0.15)
+        if background:
+            assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
+            pause(client, False)
+            time.sleep(0.15)
         assert len(decisions) == 1
-        assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == 1
+        assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == int(background)
 
 
 def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
