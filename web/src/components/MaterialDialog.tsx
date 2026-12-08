@@ -29,11 +29,18 @@ export function MaterialDialog({ identity, pageId, materialId, close, browse, pa
   useEffect(() => {
     const controller = new AbortController();
     setPreview(null); setError(null); setReading(true);
+    setDownloading(false); setDownloadStarted(false);
     api.material(target.pageId, target.materialId, controller.signal).then(value => {
       if (!controller.signal.aborted) setPreview(value);
     }).catch(problem => { if (!controller.signal.aborted) setError(problem); })
       .finally(() => { if (!controller.signal.aborted) setReading(false); });
-    return () => { controller.abort(); downloadRequest.current?.abort(); };
+    return () => {
+      controller.abort();
+      // A source change cancels only the old source's download and releases
+      // its slot immediately, even if the transport settles much later.
+      downloadRequest.current?.abort();
+      downloadRequest.current = null;
+    };
   }, [target.pageId, target.materialId]);
   useEffect(() => { if (preview) heading.current?.focus({ preventScroll: true }); }, [preview]);
   async function download() {
@@ -53,8 +60,10 @@ export function MaterialDialog({ identity, pageId, materialId, close, browse, pa
     } catch (problem) {
       if (!controller.signal.aborted) setError(problem);
     } finally {
-      if (!controller.signal.aborted) setDownloading(false);
-      if (downloadRequest.current === controller) downloadRequest.current = null;
+      if (downloadRequest.current === controller) {
+        downloadRequest.current = null;
+        setDownloading(false);
+      }
     }
   }
   return <Dialog title={t('materials.title')} className="materials-dialog material-source-dialog" onClose={close}>

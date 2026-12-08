@@ -212,20 +212,58 @@ try {
   const secondMessage = second.messages.find(m => m.materials?.some(item => item.id === reused.id));
   await page.locator('[data-message-id="' + secondMessage.id + '"]').getByRole('button', { name: filename, exact: true }).click();
   await page.getByText('Original upload: Field notes', { exact: true }).waitFor();
-  const originalRead = page.waitForResponse(response =>
+  // Keep a real download of the reused source pending while following its
+  // original upload. The original must remain independently downloadable.
+  const reusedDownloadUrl = '**/api/pages/' + secondId + '/materials/' + reused.id + '/download';
+  let releaseReused, observeReused, finishReused;
+  const reusedGate = new Promise(resolve => { releaseReused = resolve; });
+  const reusedObserved = new Promise(resolve => { observeReused = resolve; });
+  const reusedFinished = new Promise(resolve => { finishReused = resolve; });
+  const holdReusedDownload = async route => {
+    try {
+      const response = await route.fetch();
+      observeReused(response.status());
+      await reusedGate;
+      await route.fulfill({ response }).catch(() => {});
+    } finally { finishReused(); }
+  };
+  await page.route(reusedDownloadUrl, holdReusedDownload);
+  let sourceDownloadCount = 0;
+  const countSourceDownload = () => sourceDownloadCount++;
+  page.on('download', countSourceDownload);
+  const sourceDialog = page.getByRole('dialog', { name: 'Source files', exact: true });
+  await sourceDialog.getByRole('button', { name: 'Download original', exact: true }).click();
+  try {
+    assert.equal(await reusedObserved, 200);
+    const originalRead = page.waitForResponse(response =>
     response.url().endsWith('/api/pages/' + firstId + '/materials/' + sourceReceipt.id) && response.status() === 200);
-  await page.getByRole('button', { name: 'Open original material from its source page', exact: true }).click();
-  await originalRead;
-  // The source inspector is titled "Source files"; the separate workspace
-  // picker is titled "Materials". Keep the exact source dialog visible
-  // throughout this native original-read transition.
-  await page.getByRole('dialog', { name: 'Source files', exact: true }).waitFor({ state: 'visible' });
-  await page.getByRole('button', { name: 'Open original material from its source page', exact: true }).waitFor({ state: 'detached' });
-  await page.getByRole('dialog', { name: 'Source files', exact: true }).getByRole('heading', { name: filename, exact: true }).waitFor();
-  assert.equal(new URL(page.url()).pathname.split('/').pop(), secondId, 'Inspecting the original source does not steal the active Work');
-  assert.equal((await page.getByRole('dialog', { name: 'Source files', exact: true }).getByRole('region', { name: 'Source file preview' }).textContent()).includes('A useful source stays available'), true);
+    await page.getByRole('button', { name: 'Open original material from its source page', exact: true }).click();
+    await originalRead;
+    // The source inspector is titled "Source files"; the separate workspace
+    // picker is titled "Materials". Keep the exact source dialog visible
+    // throughout this native original-read transition.
+    await page.getByRole('dialog', { name: 'Source files', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: 'Open original material from its source page', exact: true }).waitFor({ state: 'detached' });
+    await page.getByRole('dialog', { name: 'Source files', exact: true }).getByRole('heading', { name: filename, exact: true }).waitFor();
+    assert.equal(new URL(page.url()).pathname.split('/').pop(), secondId, 'Inspecting the original source does not steal the active Work');
+    assert.equal((await page.getByRole('dialog', { name: 'Source files', exact: true }).getByRole('region', { name: 'Source file preview' }).textContent()).includes('A useful source stays available'), true);
+    const originalDownload = page.waitForEvent('download');
+    await sourceDialog.getByRole('button', { name: 'Download original', exact: true }).click();
+    const savedOriginal = await originalDownload;
+    assert.equal(savedOriginal.suggestedFilename(), filename);
+    assert.equal(await readFile(await savedOriginal.path(), 'utf8'), source);
+    assert.equal(sourceDownloadCount, 1);
+  } finally {
+    releaseReused();
+    await reusedFinished;
+    await page.unroute(reusedDownloadUrl, holdReusedDownload);
+  }
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(sourceDownloadCount, 1, 'The canceled reused-source response cannot start another download');
+  page.off('download', countSourceDownload);
   await close();
-  checks.push('A second Work reuses the native file, then opens the verified original upload without crossing into its private conversation');
+  assert.equal((await fetch(base + '/api/pages/' + secondId).then(r => r.json())).messages.find(m => m.id === secondMessage.id).materials[0].sha256, sourceReceipt.sha256);
+  checks.push('A second Work follows the verified original upload while its reused-source download is pending, saves the exact original bytes, and stays in the current Work');
 
   await open();
   const picker = page.getByLabel('Choose a file', { exact: true });
