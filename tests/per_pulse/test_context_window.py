@@ -451,3 +451,27 @@ def test_long_work_fitting_does_not_reencode_omitted_source_bodies(monkeypatch):
     assert current[1] in fitted
     assert json.loads(fitted[-1]["content"])["output"]["context_window"]["message_id"] == "saved-active-read"
     assert tuple(current) == original
+
+
+
+def test_omitted_long_request_keeps_its_ending_task_and_ignores_blank_pulses():
+    """Source addresses and Unicode character offsets survive without splicing."""
+    text = "Source notes: " + "背景材料。" * 500 + "Final task: write the corrected report."
+    source = {**_user(text), "message_id": "saved-task", "transcript_seq": 3}
+    blank = {**_user(""), "message_id": "legacy-pulse", "transcript_seq": 5}
+    messages = [_user("Start."), _answer("Ready."), source, _answer("x" * 8000),
+                blank, _answer("y" * 8000), _user("Finish it.")]
+    fitted = fit_context(messages, 1024)
+    note = fitted[0]["content"]
+    entries = [json.loads(line) for line in note.splitlines()
+               if line.startswith('{"message_id":')]
+    entry, = entries
+    assert entry["message_id"] == source["message_id"]
+    assert "Final task: write the corrected report." in entry["end_excerpt"]
+    assert text.startswith(entry["excerpt"])
+    assert entry["end_offset"] > len(entry["excerpt"])
+    assert text[entry["end_offset"]:] == entry["end_excerpt"]
+    assert "legacy-pulse" not in note
+    assert sum(map(estimate_tokens, fitted)) <= 1024
+    assert source["content"] == text and source not in fitted
+    assert fitted[-1] == messages[-1]
