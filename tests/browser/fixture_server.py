@@ -140,6 +140,10 @@ def handler(request):
             arguments = {'path': document_name, 'expected_digest': hashlib.sha256(document.encode()).hexdigest(), 'content': document_revision}
         if 'WRITE_DOWNLOAD' in text:
             arguments = {'path': download_name, 'expected_digest': hashlib.sha256(download_before.encode()).hexdigest(), 'patch': {'edits': [{'old': 'DRAFT', 'new': 'FINAL'}]}}
+        if 'WRITE_DOWNLOAD_REVISION' in text:
+            final = download_before.replace('DRAFT', 'FINAL', 1)
+            arguments = {'path': download_name, 'expected_digest': hashlib.sha256(final.encode()).hexdigest(),
+                         'content': 'Verified revised report.\n'}
         if 'WRITE_HTML' in text:
             arguments = {'path': 'preview.html', 'expected_digest': None, 'content': '<!doctype html><script>fetch("/__fixture/should-not-run")</script><p>Explicit synthetic HTML result.</p>'}
         delta = {'tool_calls': [{'index': 0, 'id': 'fixture-file', 'type': 'function', 'function': {

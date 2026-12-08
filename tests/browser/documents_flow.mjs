@@ -223,7 +223,16 @@ try {
   await page.locator('.artifact-open').filter({ hasText: fixture.path }).click();
   await page.locator('.markdown-document').getByRole('heading', { name: 'A field note', exact: true }).waitFor();
   checks.push('Approved Work document becomes a version-bound, unsent Home attachment with source and both drafts preserved');
-  // A different Work changes the real shared file while this preview remains open.
+  // Keep two independent previews of the original receipt. Each stale action
+  // must discover the real conflict itself, before its controls disappear.
+  const handoff = await context.newPage();
+  handoff.setDefaultTimeout(12000);
+  handoff.on('pageerror', error => pageErrors.push(error.message));
+  handoff.on('response', response => { if (response.status() >= 400) networkErrors.push({ url: response.url(), status: response.status() }); });
+  await handoff.goto(base + '/page/' + firstId);
+  await handoff.locator('.artifact-open').filter({ hasText: fixture.path }).click();
+  await handoff.locator('.markdown-document').getByRole('heading', { name: 'A field note', exact: true }).waitFor();
+  // A different Work changes the real shared file while both previews remain open.
   const other = await context.newPage();
   await other.goto(base);
   await other.locator('.composer textarea').waitFor();
@@ -236,18 +245,29 @@ try {
   await page.getByRole('button', { name: 'Download file', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'This file has changed' }).waitFor();
   assert.equal(downloadsAfterChange, 0);
+  await page.locator('.artifact-preview .markdown-document').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('.artifact-preview .artifact-actions').count(), 0);
   assert.equal(await page.getByText(/PRIVATE_LATER_WORK_RESULT/).count(), 0);
   const rejected = await fetch(base + '/api/pages/' + firstId + '/artifacts/' + encodeURIComponent(artifactId) + '/download');
   assert.equal(rejected.status, 409);
   assert.ok(!(await rejected.text()).includes('PRIVATE_LATER_WORK_RESULT'));
   await save(other, { path: fixture.path, content: fixture.revision, sha256: createHash('sha256').update(fixture.revision).digest('hex') });
-  // The previously opened file is stale. Returning it to Home must not
-  // create a new reference, navigate, or expose the later Work's private bytes.
-  await page.getByRole('button', { name: 'Add full file to Home draft', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'changed' }).waitFor();
-  assert.equal(new URL(page.url()).pathname, '/page/' + firstId);
-  assert.equal((await fetch(base + '/api/pages/home/materials').then(r => r.json())).materials.length, 1);
-  checks.push('A replaced native file cannot be reattached or navigate Home from a stale preview');
+  // The independent handoff preview has not yet observed a version error.
+  // Exercise the actual reference endpoint, then verify immediate invalidation.
+  const handoffConflict = handoff.waitForResponse(response =>
+    response.url().endsWith('/materials/reference') && response.status() === 409);
+  await handoff.getByRole('button', { name: 'Add full file to Home draft', exact: true }).click();
+  await handoffConflict;
+  await handoff.getByRole('alert').filter({ hasText: 'changed' }).waitFor();
+  await handoff.locator('.artifact-preview .markdown-document').waitFor({ state: 'hidden' });
+  assert.equal(await handoff.locator('.artifact-preview .artifact-actions').count(), 0);
+  assert.equal(await handoff.getByText(/PRIVATE_LATER_WORK_RESULT/).count(), 0);
+  assert.equal(new URL(handoff.url()).pathname, '/page/' + firstId);
+  const retainedHome = await fetch(base + '/api/pages/home/materials').then(r => r.json());
+  assert.equal(retainedHome.materials.length, 1);
+  assert.equal(retainedHome.materials[0].sha256, fixture.sha256);
+  await handoff.close();
+  checks.push('A stale handoff independently hits native version rejection, withdraws all actions and preserves the original Home attachment');
   assert.notEqual(secondId, firstId);
   checks.push('Saving rechecks the native version after another Work changes the file; no later content leaks under the old result');
   // Explicit UI projection fixture only: the separate native integration

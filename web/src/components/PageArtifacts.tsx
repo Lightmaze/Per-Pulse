@@ -13,6 +13,14 @@ function unavailableReason(reason: string | null, t: Translate): string {
   return t('artifacts.missing');
 }
 
+function invalidatedFile(problem: unknown): boolean {
+  return problem instanceof ApiError && [
+    'artifact_version_changed', 'artifact_undone', 'artifact_not_found',
+    'file_unavailable', 'path_unavailable', 'not_a_single_regular_file',
+    'material_changed', 'material_unavailable',
+  ].includes(problem.code);
+}
+
 export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: PageView & { artifactsNextCursor?: string | null }; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {
   const { t, errorText } = useLanguage();
   const [opened, setOpened] = useState<string | null>(null);
@@ -111,17 +119,28 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       setDownloadState('started');
     } catch (problem) {
-      if (!controller.signal.aborted) { setError(problem); setDownloadState('ready'); }
+      if (!controller.signal.aborted) {
+        // A definitive version failure invalidates the displayed file and all
+        // of its handoff actions. A transport or integrity failure can retry.
+        if (invalidatedFile(problem)) setResult(null);
+        setError(problem); setDownloadState('ready');
+      }
     } finally { if (downloadRequest.current === controller) downloadRequest.current = null; }
   };
 
   const useInHome = async (artifact: Artifact) => {
     if (!onUseInHome || carryingRequest.current) return;
+    const current = requestId.current;
     carryingRequest.current = true; setCarrying(true); setError(null);
     try {
       await onUseInHome(artifact);
     } catch (problem) {
-      setError(problem);
+      if (current === requestId.current) {
+        if (invalidatedFile(problem)) {
+          setResult(null); setDownloadState('ready');
+        }
+        setError(problem);
+      }
     } finally {
       carryingRequest.current = false; setCarrying(false);
     }
