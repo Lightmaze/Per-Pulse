@@ -113,18 +113,22 @@ try {
   // must fail the journey with a useful message, not consume the CI job.
   const artifactUrl = (artifact, operation) => base + '/api/pages/' +
     encodeURIComponent(launchId) + '/artifacts/' + encodeURIComponent(artifact.id) + '/' + operation;
-  const holdResponse = async url => {
+  const holdResponse = async (url, { allowAbort = false } = {}) => {
     let release;
     const gate = new Promise(done => { release = done; });
-    let started = false, finished = false, status, failure;
+    let started = false, finished = false, status, failure, deliveryFailure;
     const handler = async route => {
       started = true;
       try {
         const response = await route.fetch({ timeout: 15000 });
+        const body = await response.body();
         status = response.status();
         await gate;
-        // An aborted browser fetch may no longer accept the held response.
-        await route.fulfill({ response }).catch(() => {});
+        // Buffer the exact upstream response before the gate. Do not hide a
+        // failed Undo delivery; only the intentionally canceled download may
+        // lose its route, and the caller independently checks requestfailed.
+        try { await route.fulfill({ response, body }); }
+        catch (error) { deliveryFailure = error; }
       } catch (error) { failure = error; }
       finally { finished = true; }
     };
@@ -140,14 +144,21 @@ try {
         if (released) return;
         released = true;
         release();
-        await page.unroute(url, handler);
         if (started) await wait(() => finished, 'release native response: ' + url);
+        await page.unroute(url, handler);
+        if (failure) throw failure;
+        if (deliveryFailure && !allowAbort) throw deliveryFailure;
       },
     };
   };
   await notesButton.click();
   await notesRow.getByText('Review notes.', { exact: true }).waitFor();
-  const heldUndo = await holdResponse(artifactUrl(notes, 'undo'));
+  const undoUrl = artifactUrl(notes, 'undo');
+  const heldUndo = await holdResponse(undoUrl);
+  const deliveredUndo = page.waitForResponse(response => response.url() === undoUrl &&
+    response.request().method() === 'POST', { timeout: 30000 }).then(async response => ({
+      status: response.status(), receipt: await response.json(),
+    }), error => ({ error })).catch(error => ({ error }));
   try {
     await notesRow.getByRole('button', { name: 'Undo', exact: true }).click();
     assert.equal(await heldUndo.observed(), 200);
@@ -155,7 +166,20 @@ try {
     await planButton.click();
     await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
   } finally { await heldUndo.release(); }
-  await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor();
+  const delivery = await deliveredUndo;
+  if (delivery.error) throw delivery.error;
+  assert.equal(delivery.status, 200);
+  assert.equal(delivery.receipt.artifact.id, notes.id);
+  assert.equal(delivery.receipt.artifact.undone, true, 'the browser received the real Undo receipt');
+  await wait(async () => (await json('/api/pages/' + launchId)).artifacts.some(item =>
+    item.id === notes.id && item.undone), 'native page projection records Undo');
+  try {
+    await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor({ timeout: 10000 });
+  } catch (error) {
+    console.error('Native Undo committed and delivered; current file panel:', await files.innerText());
+    if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-late-receipt-failure.png') });
+    throw error;
+  }
   const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
   await wait(() => planUndo.isEnabled(), 'late Undo finished');
   assert.equal(await planButton.getAttribute('aria-expanded'), 'true');
@@ -165,7 +189,7 @@ try {
   // A successful Undo also closes its own preview. A real response already
   // obtained for its pending download must not start a late browser save.
   const downloadUrl = artifactUrl(plan, 'download');
-  const heldDownload = await holdResponse(downloadUrl);
+  const heldDownload = await holdResponse(downloadUrl, { allowAbort: true });
   let downloads = 0;
   const countDownload = () => downloads++;
   page.on('download', countDownload);
