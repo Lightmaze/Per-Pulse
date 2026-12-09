@@ -259,6 +259,32 @@ def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
             request = SimpleNamespace(scope=quiet, messages=messages)
             assert "onboarding" in expert.task_terms(request, store)
 
+        # A quota-resumed continuation is a system item, not a new user
+        # prompt. Even before the context window compacts, legacy empty
+        # Pulse rows must not displace the actual task.
+        internal = scope.for_turn("resumed")
+        notice = "Internal provider continuation, not a user message."
+        store.create_turn(internal, notice)
+        store.append_transcript(internal, role="system", content=notice,
+                                item_id="internal-input:resumed")
+        complete = [
+            {"role": "user",
+             "content": "Prepare the interactive onboarding prototype for delivery.",
+             "item_id": "user-prompt:actual-task"},
+            *({"role": "user", "content": "",
+               "item_id": "user-prompt:legacy-pulse-" + str(index)}
+              for index in range(12)),
+            {"role": "system", "content": notice, "item_id": "internal-input:resumed"},
+        ]
+        for messages in (complete, [
+            {"role": "system", "content": "Omitted history",
+             "item_id": "context-window:omitted"},
+            complete[-1],
+        ]):
+            request = SimpleNamespace(scope=internal, messages=messages)
+            cues = expert.task_terms(request, store)
+            assert "onboarding" in cues and "continuation" not in cues
+
         fresh = saved("fresh", "Check the quarterly inventory totals.")
         request = SimpleNamespace(scope=fresh, messages=[
             {"role": "user", "content": "Check the quarterly inventory totals.",
