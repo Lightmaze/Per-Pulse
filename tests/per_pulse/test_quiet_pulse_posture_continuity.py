@@ -104,6 +104,12 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                     if not means_calls:
                         decisions.append(text)
                         assert advice in text or exception_advice in text
+                        exposed = {tool["function"]["name"] for tool in body["tools"]}
+                        first = json.loads(packets[0].split("WORK_MATERIAL_JSON\n", 1)[1])
+                        projected = first["current_work"]["executor_tools"]
+                        names = {row["name"] for row in projected["tools"]}
+                        assert names <= exposed
+                        assert len(names) + projected["omitted_tools"] == len(exposed)
                         if exception_advice in text:
                             return call("work", {"op": "inspect", "work_id": source,
                                                  "include_files": True})
@@ -206,7 +212,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                                      pages.artifacts.snapshot(source)["artifacts"]})
             assert set(source_artifacts) == set(source_contents)
         original_id = next(row["id"] for row in original["messages"]
-                           if row["role"] == "assistant")
+                           if row["role"] == "assistant" and private_reply in row["content"])
         feedback = client.post(f"/api/pages/{source}/messages", json={"content": correction})
         assert feedback.status_code == 202, feedback.text
         reply(client, source, private_reply, 2)

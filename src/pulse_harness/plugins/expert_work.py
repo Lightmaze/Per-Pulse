@@ -123,8 +123,11 @@ def executor_tool_inventory(request, *, byte_budget: int) -> dict:
         # Allocate the remaining space across the remaining descriptors rather
         # than letting a long early tool description starve later tools.
         limit = min(512, max(0, (byte_budget - size()) // (len(included) - index)))
-        while limit >= 64:
-            description = clip(descriptor.description, limit)
+        while limit >= 16:
+            # The structured clipping flag describes this exact prefix. Do
+            # not use the durable text marker, whose minimum size is 128.
+            description = descriptor.description.encode("utf-8")[:limit].decode(
+                "utf-8", errors="ignore")
             item["description"] = description
             item["description_clipped"] = description != descriptor.description
             if size() <= byte_budget:
