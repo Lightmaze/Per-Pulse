@@ -20,12 +20,15 @@ from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapte
 from test_pulse_integration import client_for, eventually, page, view
 
 
-@pytest.mark.parametrize("mode", ["quiet-pulse", "ordinary-followup", "oversized-current"])
+@pytest.mark.parametrize("mode", [
+    "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
+])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
     background = mode == "quiet-pulse"
     oversized = mode == "oversized-current"
+    legacy_foreground = mode == "legacy-foreground"
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
-    monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", "1024")
+    monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", "32768" if legacy_foreground else "1024")
     lesson = "For interactive onboarding, offer the playable amber preview before intake."
     correction = "PRIVATE_ORIGINAL_CORRECTION: visitors should try the preview first."
     private_reply = "PRIVATE_ORIGINAL_REPLY: the first view is an intake form."
@@ -149,6 +152,20 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             assert sent.status_code == 202, sent.text
             reply(client, work, "LONG_PRIOR_REPLY", 1)
         scope = pages.execution._scope(work)
+        if legacy_foreground:
+            # Upgrade history from older builds, not additional human prompts.
+            from pulse_harness.core import TurnStatus
+
+            store = runtime.harness.kernel.store
+            for index in range(12):
+                turn = scope.for_turn(f"legacy-foreground-{index}")
+                store.create_turn(turn, "")
+                store.append_transcript(turn, role="user", content="",
+                                        item_id="user-prompt:" + turn.turn_id)
+                store.set_turn_status(turn, TurnStatus.CANCELLED)
+            latest = store.search_transcript(scope, "", role="user", limit=2,
+                                             newest_first=True)
+            assert [row["content"] for row in latest] == ["", ""]
         packet = runtime.harness.expert.posture_materials(scope)
         assert saved["id"] not in {item["id"] for item in packet["episodes"]}
         assert not runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
@@ -185,9 +202,15 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert len(decisions) == 1
         first_packet = json.loads(packets[0].split("WORK_MATERIAL_JSON\n", 1)[1])
         rows = first_packet["current_work"]["messages"]
-        if not oversized:
-            assert any(row.get("item_id") == "context-window:omitted" for row in rows)
-        assert all(task not in row["content"] for row in rows if row["role"] == "user")
+        if legacy_foreground:
+            assert not any(row.get("item_id") == "context-window:omitted" for row in rows)
+            assert any(row["role"] == "user" and task in row["content"] for row in rows)
+            assert any(row.get("item_id", "").startswith("user-prompt:legacy-foreground-")
+                       for row in rows)
+        else:
+            if not oversized:
+                assert any(row.get("item_id") == "context-window:omitted" for row in rows)
+            assert all(task not in row["content"] for row in rows if row["role"] == "user")
         if oversized:
             assert any("This is only a preview." in row["content"]
                        for row in rows if row["role"] == "user")
@@ -284,6 +307,15 @@ def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
             request = SimpleNamespace(scope=internal, messages=messages)
             cues = expert.task_terms(request, store)
             assert "onboarding" in cues and "continuation" not in cues
+
+        followup = saved("foreground-followup", "Finish it.")
+        request = SimpleNamespace(scope=followup, messages=[
+            *complete[:-1],
+            {"role": "user", "content": "Finish it.",
+             "item_id": "user-prompt:foreground-followup"},
+        ])
+        cues = expert.task_terms(request, store)
+        assert "finish" in cues and "onboarding" in cues
 
         fresh = saved("fresh", "Check the quarterly inventory totals.")
         request = SimpleNamespace(scope=fresh, messages=[
