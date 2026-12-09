@@ -22,9 +22,11 @@ from test_pulse_integration import client_for, eventually, page, view
 
 @pytest.mark.parametrize("mode", [
     "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
+    "changed-condition",
 ])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
-    background = mode == "quiet-pulse"
+    changed_condition = mode == "changed-condition"
+    background = mode in {"quiet-pulse", "changed-condition"}
     oversized = mode == "oversized-current"
     legacy_foreground = mode == "legacy-foreground"
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
@@ -33,7 +35,11 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     correction = "PRIVATE_ORIGINAL_CORRECTION: visitors should try the preview first."
     private_reply = "PRIVATE_ORIGINAL_REPLY: the first view is an intake form."
     task = "Prepare the interactive onboarding prototype for delivery."
+    if changed_condition:
+        task += " Mandatory registration must be completed first."
     advice = "CURRENT_EXPERIENCE_ADVICE: " + lesson
+    exception_advice = "CURRENT_CONDITION_ADVICE: Complete mandatory registration before the preview."
+    expected_file = "Mandatory registration first.\n" if changed_condition else "Playable amber preview.\n"
     stage = "source"
     work_context = None
     packets, decisions = [], []
@@ -48,9 +54,15 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                               if "WORK_MATERIAL_JSON" in row["content"])
                 if active:
                     packets.append(packet)
-                return MaterialFixture.response(
-                    advice if active and lesson in packet
-                    and '"candidate_response"' not in packet else "PASS")
+                if active and lesson in packet and '"candidate_response"' not in packet:
+                    material = json.loads(packet.split("WORK_MATERIAL_JSON\n", 1)[1])
+                    continuing = material["current_work"].get("continuing_user_task", {})
+                    # Deliberately explicit fixture: the exception can only
+                    # change the action if the actual request reaches this fork.
+                    if "Mandatory registration must be completed first." in continuing.get("content", ""):
+                        return MaterialFixture.response(exception_advice)
+                    return MaterialFixture.response(advice)
+                return MaterialFixture.response("PASS")
             if active:
                 results = [json.loads(row["content"]) for row in messages
                            if row["role"] == "tool"]
@@ -58,7 +70,8 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                     decisions.append(text)
                     return MaterialFixture.response(tool="mutate_file", arguments={
                         "path": "quiet-preview.txt", "expected_digest": None,
-                        "content": "Playable amber preview.\n" if advice in text else "Intake form.\n",
+                        "content": ("Mandatory registration first.\n" if exception_advice in text
+                                    else "Playable amber preview.\n" if advice in text else "Intake form.\n"),
                     })
                 assert results[-1]["status"] == "succeeded", results
                 if len(results) == 1:
@@ -216,11 +229,20 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                        for row in rows if row["role"] == "user")
             assert all(current not in row["content"] for row in rows)
         assert lesson in packets[0] and saved["id"] in packets[0]
-        assert advice in decisions[0]
+        if changed_condition:
+            continuing = first_packet["current_work"]["continuing_user_task"]
+            assert continuing["content"] == task
+            scope = pages.execution._scope(work)
+            row = runtime.harness.kernel.store.read_transcript_message(
+                scope, continuing["message_id"], role="user")
+            assert row["content"] == task and row["event_id"] == continuing["event_id"]
+            assert exception_advice in decisions[0] and advice not in decisions[0]
+        else:
+            assert advice in decisions[0]
         assert all(private_reply not in p and correction not in p for p in packets + decisions)
         artifact = next(row for row in pages.artifacts.snapshot(work)["artifacts"]
                         if row["path"] == "quiet-preview.txt")
-        assert pages.artifacts.read(work, artifact["id"])["content"] == "Playable amber preview.\n"
+        assert pages.artifacts.read(work, artifact["id"])["content"] == expected_file
         report = eventually(lambda: view(client, "home"), lambda state: any(
             (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"]
             for row in state["messages"]), timeout=20)
@@ -237,7 +259,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"]
         assert client.get("/api/pulse").json()["budget"]["remaining"] == (0 if background else 1)
-        assert pages.artifacts.read(work, artifact["id"])["content"] == "Playable amber preview.\n"
+        assert pages.artifacts.read(work, artifact["id"])["content"] == expected_file
         if background:
             assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
             pause(client, False)
