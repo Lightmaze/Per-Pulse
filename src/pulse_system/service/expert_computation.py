@@ -82,9 +82,12 @@ def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, .
     user task; borrow a few missing cues from that task only. These are
     retrieval candidates, not a resolution of intent or authority.
     """
+    # Legacy quiet Pulse rows are empty user messages, not task revisions.
+    # Skip them even on an ordinary foreground follow-up whose full history
+    # still fits; otherwise the nearest real task is hidden by the empty row.
     tasks = (iter(user_tasks) if user_tasks is not None else
              (row.get("content", "") for row in reversed(request.messages)
-              if row.get("role") == "user"))
+              if row.get("role") == "user" and row.get("content", "") != ""))
     latest = next(tasks, "")
     if not isinstance(latest, str):
         return ()
