@@ -90,7 +90,8 @@ def _project_saved_user_input(message: Mapping[str, Any], max_tokens: int) -> Ma
             preview = content[:preview_chars]
             if preview_chars and len(content) > preview_chars:
                 preview += "…"
-        projected = {**message, "content": preview + instruction}
+        projected = {**message, "content": preview + instruction,
+                     "context_window_user_preview": True}
         if (estimate_tokens(projected) <= max_tokens // 2
                 and estimate_tokens(projected) < estimate_tokens(message)):
             return projected

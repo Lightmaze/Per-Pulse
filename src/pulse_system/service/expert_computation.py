@@ -218,6 +218,13 @@ class ExpertRuntime:
                     newest_first=True, exclude_turn_id=turn_id,
                     nonempty_only=True)
                 user_tasks = tuple(row["content"] for row in rows)
+            elif any(row.get("item_id") == prompt_id
+                     and row.get("context_window_user_preview") is True
+                     for row in request.messages):
+                # The preview includes host-generated history instructions.
+                # Select experience using the saved user purpose instead of
+                # spending literal cue slots on that projection text.
+                user_tasks = (main_store.get_turn(request.scope).prompt,)
             elif compacted and not internal and own_scopes():
                 # A fitted window can pin the opening message while omitting
                 # the more recent task. For a terse continuation, prefer the

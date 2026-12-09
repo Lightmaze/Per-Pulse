@@ -20,8 +20,10 @@ from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapte
 from test_pulse_integration import client_for, eventually, page, view
 
 
-@pytest.mark.parametrize("background", [True, False], ids=["quiet-pulse", "ordinary-followup"])
-def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, background):
+@pytest.mark.parametrize("mode", ["quiet-pulse", "ordinary-followup", "oversized-current"])
+def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
+    background = mode == "quiet-pulse"
+    oversized = mode == "oversized-current"
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
     monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", "1024")
     lesson = "For interactive onboarding, offer the playable amber preview before intake."
@@ -137,9 +139,10 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         work = page(client, "Later deliverable", "Start.")
         work_context = "work:" + pages._front(work).center_id
         reply(client, work, "Ready.", 1)
-        sent = client.post(f"/api/pages/{work}/messages", json={"content": task})
-        assert sent.status_code == 202, sent.text
-        reply(client, work, "LONG_PRIOR_REPLY", 1)
+        if not oversized:
+            sent = client.post(f"/api/pages/{work}/messages", json={"content": task})
+            assert sent.status_code == 202, sent.text
+            reply(client, work, "LONG_PRIOR_REPLY", 1)
         scope = pages.execution._scope(work)
         packet = runtime.harness.expert.posture_materials(scope)
         assert saved["id"] not in {item["id"] for item in packet["episodes"]}
@@ -158,7 +161,9 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         else:
             # The same long Work is resumed by an ordinary user message
             # while autonomous activity remains paused.
-            sent = client.post(f"/api/pages/{work}/messages", json={"content": "Finish it."})
+            current = ("notes " * 1500 + "Return the playable preview."
+                       if oversized else "Finish it.")
+            sent = client.post(f"/api/pages/{work}/messages", json={"content": current})
             assert sent.status_code == 202, sent.text
         settled = reply(client, work, "QUIET_DELIVERY_DONE", 1)
         if background:
@@ -177,6 +182,10 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         rows = first_packet["current_work"]["messages"]
         assert any(row.get("item_id") == "context-window:omitted" for row in rows)
         assert all(task not in row["content"] for row in rows if row["role"] == "user")
+        if oversized:
+            assert any("This is only a preview." in row["content"]
+                       for row in rows if row["role"] == "user")
+            assert all(current not in row["content"] for row in rows)
         assert lesson in packets[0] and saved["id"] in packets[0]
         assert advice in decisions[0]
         assert all(private_reply not in p and correction not in p for p in packets + decisions)
