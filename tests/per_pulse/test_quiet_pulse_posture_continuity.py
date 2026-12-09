@@ -6,6 +6,8 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
+from dataclasses import replace
 import json
 import time
 
@@ -23,10 +25,11 @@ from test_pulse_integration import client_for, eventually, page, view
 @pytest.mark.parametrize("mode", [
     "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
     "changed-condition", "means-preview", "means-registration",
-    "means-registration-bounded",
+    "means-registration-bounded", "means-registration-sliced",
 ])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
-    bounded_registration = mode == "means-registration-bounded"
+    autonomous_slice = mode == "means-registration-sliced"
+    bounded_registration = mode == "means-registration-bounded" or autonomous_slice
     means = mode in {"means-preview", "means-registration"} or bounded_registration
     changed_condition = mode in {"changed-condition", "means-registration"} or bounded_registration
     background = mode in {"quiet-pulse", "changed-condition"} or means
@@ -99,10 +102,15 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 return MaterialFixture.response("PASS")
             if stage == "recover-delivery" and scope.context_id == work_context:
                 # The first activation wrote the exact version and prepared a
-                # report, but its turn did not settle. The user's new request
-                # authorizes finishing delivery, not repeating the file effect.
+                # report, but its turn did not settle. Finish delivery from
+                # the retained effect, either after a user request or a native
+                # continuation, without repeating the file effect.
                 if not recovery_calls:
-                    assert "Return quiet-preview.txt to Home" in text
+                    if autonomous_slice:
+                        assert "Internal provider continuation, not a user message." in text
+                        assert "Return quiet-preview.txt to Home" not in text
+                    else:
+                        assert "Return quiet-preview.txt to Home" in text
                     assert selected_source is not None
                     recovery_calls.append("work")
                     return MaterialFixture.response(tool="work", sequence=1, arguments={
@@ -238,7 +246,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
 
     # Four dependent calls plus the final reply cannot fit the default
     # four-round background slice. Exercise an explicitly configured longer
-    # slice AND the unchanged default boundary with ordinary user recovery.
+    # slice AND the default boundary with user or retained autonomous recovery.
     settings = PulseSettings(enabled=True, spontaneous_rate=1,
         check_interval_seconds=0.02, refractory_seconds=0.05,
         max_background_pulses_per_hour=1, max_propagation_depth=0,
@@ -333,7 +341,8 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert client.get("/api/pulse").json()["paused"]
 
     stage = "quiet"
-    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+    with ExitStack() as stack:
+        client = stack.enter_context(TestClient(create_app(tmp_path, **options), base_url="http://localhost"))
         pages = client.app.state.pages
         runtime = pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
@@ -353,8 +362,8 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 assert not fixture_errors, fixture_errors
                 return view(client, work)
             stopped = eventually(failed_view, lambda state:
-                state["execution"]["failureCode"] == "model_loop_limit"
-                and state["page"]["status"] == "idle", timeout=20)
+                state["execution"]["failureCode"] == "autonomous_round_slice_complete"
+                and state["page"]["status"] != "working", timeout=20)
             original_artifact, = stopped["artifacts"]
             assert original_artifact["path"] == "quiet-preview.txt"
             assert pages.artifacts.read(work, original_artifact["id"])["content"] == expected_file
@@ -363,21 +372,56 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             assert not any((row.get("reportedArtifact") or {}).get("artifactId")
                            == original_artifact["id"] for row in view(client, "home")["messages"])
             assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+            root, = runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
+            assert root.metadata["context_pulse"] == "reentry"
+            eventually(lambda: pages.pulse_status()["pendingContinuationsByPage"],
+                       lambda rows: rows == [{"pageId": work, "count": 1}], timeout=20)
+            original_mtime = (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns
+            original_user_messages = [row["content"] for row in stopped["messages"] if row["role"] == "user"]
             stage = "recover-delivery"
-            sent = client.post(f"/api/pages/{work}/messages", json={
-                "content": "Return quiet-preview.txt to Home with the registration source already read."})
-            assert sent.status_code == 202, sent.text
+            if autonomous_slice:
+                # Model rounds remain four. Reopen the same World with one
+                # extra hourly activation; fresh spontaneous reentry is off,
+                # so only the retained causal child can finish this delivery.
+                stack.close()
+                options = {**options, "pulse": replace(settings,
+                    max_background_pulses_per_hour=2, spontaneous_rate=0)}
+                client = stack.enter_context(TestClient(create_app(tmp_path, **options),
+                                                        base_url="http://localhost"))
+                pages = client.app.state.pages
+                runtime = pages.runtime
+                assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+                assert client.get("/api/pulse").json()["paused"]
+                assert client.get("/api/pulse").json()["budget"]["used"] == 1
+                assert not recovery_calls
+                assert not any((row.get("reportedArtifact") or {}).get("artifactId")
+                               == original_artifact["id"] for row in view(client, "home")["messages"])
+                pause(client, False)
+            else:
+                sent = client.post(f"/api/pages/{work}/messages", json={
+                    "content": "Return quiet-preview.txt to Home with the registration source already read."})
+                assert sent.status_code == 202, sent.text
         settled = reply(client, work, "QUIET_DELIVERY_DONE", 1)
         if bounded_registration:
             delivered_artifact, = pages.artifacts.snapshot(work)["artifacts"]
             assert delivered_artifact["id"] == original_artifact["id"]
             assert delivered_artifact["sha256"] == original_artifact["sha256"]
             assert recovery_calls == ["work"]
+            assert (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns == original_mtime
+            if autonomous_slice:
+                assert [row["content"] for row in settled["messages"] if row["role"] == "user"] == original_user_messages
         if background:
-            impulse, = eventually(
+            impulses = eventually(
                 lambda: runtime.causal_ledger.list_events(kind="spontaneous", limit=20),
-                lambda rows: len(rows) == 1 and (
-                    bounded_registration or rows[0].status.value == "settled"), timeout=20)
+                lambda rows: len(rows) == (2 if autonomous_slice else 1) and (
+                    bounded_registration and not autonomous_slice
+                    or any(row.status.value == "settled" for row in rows)), timeout=20)
+            impulse, = [row for row in impulses if row.metadata["context_pulse"] == "reentry"]
+            if autonomous_slice:
+                child, = [row for row in impulses if row.metadata["context_pulse"] == "provider_continuation"]
+                assert child.parent_event_id == impulse.id == root.id
+                assert child.status.value == "settled"
+                assert child.center_id == impulse.center_id
             assert impulse.content is None
             assert impulse.center_id == pages._front(work).center_id
             assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
@@ -450,10 +494,13 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         if background:
             if not bounded_registration:
                 assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
+            if autonomous_slice:
+                assert runtime.causal_ledger.get_event(child.id).status.value == "settled"
+                assert (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns == original_mtime
             pause(client, False)
             time.sleep(0.15)
         assert len(decisions) == 1
-        assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == int(background)
+        assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == (2 if autonomous_slice else int(background))
 
 
 def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):

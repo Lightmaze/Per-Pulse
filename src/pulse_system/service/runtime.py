@@ -8685,9 +8685,9 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 or (event.kind is CausalEventKind.PULSE and event.source is CausalEventSource.SELF)):
             limit = config.max_background_main_model_rounds_per_turn
             if permits_round_slice(event):
-                # Yield only at a native model-round boundary, after the previous
-                # round's tool effects settle. Ordinary quiet reentry keeps its
-                # existing round ceiling unless a new local user input is waiting.
+                # Yield at a native model-round boundary, after the previous
+                # round's tool effects settle. Quiet reentry uses the same
+                # retained continuation as intended activity and first departure.
                 # Explicit ticks and propagation retain their existing semantics.
                 from pulse_harness.core.errors import ProviderUnavailable
 
@@ -8696,7 +8696,7 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 rounds = self._harness.kernel.store.next_model_round_index(scope)
                 revision_waiting = (rounds > 0
                                     and self._causal_ledger.has_queued_user_revision(event))
-                slice_limit = event.metadata.get("context_pulse") != "reentry" and rounds >= limit
+                slice_limit = rounds >= limit
                 if revision_waiting or slice_limit:
                     raise ProviderUnavailable(
                         "The retained background task reached its local round boundary.",
