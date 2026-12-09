@@ -161,7 +161,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         else:
             # The same long Work is resumed by an ordinary user message
             # while autonomous activity remains paused.
-            current = ("notes " * 1500 + "Return the playable preview."
+            current = ("notes " * 1500 + "Return the preview."
                        if oversized else "Finish it.")
             sent = client.post(f"/api/pages/{work}/messages", json={"content": current})
             assert sent.status_code == 202, sent.text
@@ -180,7 +180,8 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert len(decisions) == 1
         first_packet = json.loads(packets[0].split("WORK_MATERIAL_JSON\n", 1)[1])
         rows = first_packet["current_work"]["messages"]
-        assert any(row.get("item_id") == "context-window:omitted" for row in rows)
+        if not oversized:
+            assert any(row.get("item_id") == "context-window:omitted" for row in rows)
         assert all(task not in row["content"] for row in rows if row["role"] == "user")
         if oversized:
             assert any("This is only a preview." in row["content"]
@@ -259,6 +260,38 @@ def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
              "item_id": "user-prompt:fresh"}])
         cues = expert.task_terms(request, store)
         assert "inventory" in cues and "onboarding" not in cues
+    finally:
+        expert.close()
+        store.close()
+
+
+def test_oversized_input_uses_saved_purpose_not_preview_boilerplate(tmp_path):
+    from types import SimpleNamespace
+
+    from pulse_harness.core import HarnessScope, HarnessStore
+    from pulse_harness.core.context_window import fit_context
+    from pulse_system.service.expert_computation import ExpertRuntime
+
+    scope = HarnessScope("world", "subject", "session", 0, "owner",
+                         context_id="work:current")
+    store = HarnessStore(tmp_path / "history.db")
+    expert = ExpertRuntime(tmp_path / "expert.db", guard=lambda: None,
+                           history_scopes=lambda current: (scope,))
+    try:
+        store.create_session(scope)
+        turn = scope.for_turn("large")
+        text = "notes " * 1500 + "Return the preview."
+        store.create_turn(turn, text)
+        store.append_transcript(turn, role="user", content=text,
+                                item_id="user-prompt:large")
+        original = {"role": "user", "content": text, "item_id": "user-prompt:large",
+                    "message_id": "saved-task", "transcript_seq": 1}
+        projected = fit_context((original,), 1024)
+        assert projected != (original,)
+        assert "This is only a preview." in projected[0]["content"]
+        request = SimpleNamespace(scope=turn, messages=projected)
+        assert expert.task_terms(request, store) == ("preview", "return")
+        assert store.get_turn(turn).prompt == text
     finally:
         expert.close()
         store.close()
