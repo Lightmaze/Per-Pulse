@@ -392,8 +392,24 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 runtime = pages.runtime
                 assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
                 assert client.get("/api/pulse").json()["paused"]
-                assert client.get("/api/pulse").json()["budget"]["used"] == 1
+                # Admission reserves a slot even during an operator hold.
+                # Pause gates dispatch, not retention of a safe causal child.
+                queued = eventually(
+                    lambda: runtime.causal_ledger.list_events(kind="spontaneous", limit=20),
+                    lambda rows: len(rows) == 2, timeout=20)
+                retained, = [row for row in queued if row.metadata["context_pulse"] == "provider_continuation"]
+                assert retained.parent_event_id == root.id
+                assert retained.center_id == root.center_id
+                assert retained.status.value == "queued"
+                budget = client.get("/api/pulse").json()["budget"]
+                assert (budget["limit"], budget["used"], budget["remaining"]) == (2, 2, 0)
+                # Several scheduler checks while held must not dispatch the
+                # reserved child, repeat a write, or deliver an unsettled report.
+                time.sleep(0.15)
+                assert runtime.causal_ledger.get_event(retained.id).status.value == "queued"
+                assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == 2
                 assert not recovery_calls
+                assert (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns == original_mtime
                 assert not any((row.get("reportedArtifact") or {}).get("artifactId")
                                == original_artifact["id"] for row in view(client, "home")["messages"])
                 pause(client, False)
@@ -419,6 +435,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             impulse, = [row for row in impulses if row.metadata["context_pulse"] == "reentry"]
             if autonomous_slice:
                 child, = [row for row in impulses if row.metadata["context_pulse"] == "provider_continuation"]
+                assert child.id == retained.id
                 assert child.parent_event_id == impulse.id == root.id
                 assert child.status.value == "settled"
                 assert child.center_id == impulse.center_id
