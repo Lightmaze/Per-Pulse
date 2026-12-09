@@ -22,11 +22,12 @@ from test_pulse_integration import client_for, eventually, page, view
 
 @pytest.mark.parametrize("mode", [
     "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
-    "changed-condition",
+    "changed-condition", "means-preview", "means-registration",
 ])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
-    changed_condition = mode == "changed-condition"
-    background = mode in {"quiet-pulse", "changed-condition"}
+    means = mode in {"means-preview", "means-registration"}
+    changed_condition = mode in {"changed-condition", "means-registration"}
+    background = mode in {"quiet-pulse", "changed-condition", "means-preview", "means-registration"}
     oversized = mode == "oversized-current"
     legacy_foreground = mode == "legacy-foreground"
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
@@ -40,13 +41,27 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     advice = "CURRENT_EXPERIENCE_ADVICE: " + lesson
     exception_advice = "CURRENT_CONDITION_ADVICE: Complete mandatory registration before the preview."
     expected_file = "Mandatory registration first.\n" if changed_condition else "Playable amber preview.\n"
+    source_contents = {"preview-source.txt": "Amber prototype interaction.\n",
+                       "registration-source.txt": "Verified registration requirements.\n"}
+    if means:
+        advice += " Read the known preview source with read_file."
+        exception_advice += " Use work inspect to find the registration source before read_file."
+        expected_file = "Delivered: " + source_contents[
+            "registration-source.txt" if changed_condition else "preview-source.txt"]
     stage = "source"
     work_context = None
+    source = None
+    source_artifacts = {}
+    source_writes = []
+    means_calls = []
+    selected_source = None
     packets, decisions = [], []
 
     def factory(scope):
         def respond(request):
-            messages = json.loads(request.content)["messages"]
+            nonlocal selected_source
+            body = json.loads(request.content)
+            messages = body["messages"]
             text = json.dumps(messages)
             active = stage == "quiet" and scope.context_id == work_context
             if "WORK_MATERIAL_JSON" in text:
@@ -57,6 +72,19 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 if active and lesson in packet and '"candidate_response"' not in packet:
                     material = json.loads(packet.split("WORK_MATERIAL_JSON\n", 1)[1])
                     continuing = material["current_work"].get("continuing_user_task", {})
+                    if means:
+                        # The fork has no tool interface of its own. Its choice
+                        # must use the host's current executor inventory.
+                        assert not body.get("tools")
+                        inventory = material["current_work"].get("executor_tools", {})
+                        descriptors = {row["name"]: row for row in inventory.get("tools", [])}
+                        if not {"work", "read_file", "mutate_file"} <= descriptors.keys():
+                            return MaterialFixture.response("PASS")
+                        assert inventory["source"] == "executor_model_request"
+                        assert not descriptors["read_file"]["mutable"]
+                        assert descriptors["mutate_file"]["mutable"]
+                        assert descriptors["read_file"]["description"]
+                        assert descriptors["work"]["description"]
                     # Deliberately explicit fixture: the exception can only
                     # change the action if the actual request reaches this fork.
                     if "Mandatory registration must be completed first." in continuing.get("content", ""):
@@ -66,6 +94,42 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             if active:
                 results = [json.loads(row["content"]) for row in messages
                            if row["role"] == "tool"]
+                if means:
+                    # The first native tool is chosen from the contribution;
+                    # the final output bytes come from the actual read result.
+                    def call(tool, arguments):
+                        means_calls.append(tool)
+                        return MaterialFixture.response(tool=tool, arguments=arguments,
+                                                        sequence=len(means_calls))
+                    if not means_calls:
+                        decisions.append(text)
+                        assert advice in text or exception_advice in text
+                        if exception_advice in text:
+                            return call("work", {"op": "inspect", "work_id": source,
+                                                 "include_files": True})
+                        selected_source = source_artifacts["preview-source.txt"]
+                        return call("read_file", {"path": selected_source["path"],
+                                                  "expected_digest": selected_source["sha256"]})
+                    assert results and results[-1]["status"] == "succeeded", results
+                    output = results[-1]["output"]
+                    if means_calls == ["work"]:
+                        receipt = next(row for row in output["completed_files"]
+                                       if row["path"] == "registration-source.txt")
+                        selected_source = source_artifacts[receipt["path"]]
+                        assert receipt["artifact_id"] == selected_source["id"]
+                        assert receipt["sha256"] == selected_source["sha256"]
+                        return call("read_file", {"path": receipt["path"],
+                                                  "expected_digest": receipt["sha256"]})
+                    if means_calls[-1] == "read_file":
+                        return call("mutate_file", {"path": "quiet-preview.txt",
+                            "expected_digest": None, "content": "Delivered: " + output["content"]})
+                    if means_calls[-1] == "mutate_file":
+                        return call("work", {"op": "report", "kind": "result",
+                            "note": "Delivered from the verified source.",
+                            "artifact_path": "quiet-preview.txt",
+                            "input_file_work_id": source,
+                            "input_file_artifact_id": selected_source["id"]})
+                    return MaterialFixture.response("QUIET_DELIVERY_DONE")
                 if not results:
                     decisions.append(text)
                     return MaterialFixture.response(tool="mutate_file", arguments={
@@ -86,6 +150,16 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                     })
                 return MaterialFixture.response("QUIET_DELIVERY_DONE")
             if stage == "source":
+                if means and len(source_writes) < len(source_contents):
+                    if source_writes:
+                        results = [json.loads(row["content"]) for row in messages
+                                   if row["role"] == "tool"]
+                        assert results[-1]["status"] == "succeeded"
+                    path = next(path for path in source_contents if path not in source_writes)
+                    source_writes.append(path)
+                    return MaterialFixture.response(tool="mutate_file", sequence=len(source_writes),
+                        arguments={"path": path, "expected_digest": None,
+                                   "content": source_contents[path]})
                 return MaterialFixture.response(private_reply)
             if stage == "opening" and any(
                     row["role"] == "user" and task in row["content"] for row in messages):
@@ -127,6 +201,10 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         world, subject = runtime.world_id, runtime.continuity_engram_id
         source = page(client, "Original design", "Design the first screen.")
         original = reply(client, source, private_reply, 1)
+        if means:
+            source_artifacts.update({row["path"]: row for row in
+                                     pages.artifacts.snapshot(source)["artifacts"]})
+            assert set(source_artifacts) == set(source_contents)
         original_id = next(row["id"] for row in original["messages"]
                            if row["role"] == "assistant")
         feedback = client.post(f"/api/pages/{source}/messages", json={"content": correction})
@@ -251,6 +329,12 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         result_id = next(row["id"] for row in settled["messages"]
                          if row["role"] == "assistant" and "QUIET_DELIVERY_DONE" in row["content"])
         assert (returned["sourcePageId"], returned["sourceMessageId"]) == (work, result_id)
+        if means:
+            assert means_calls == (["work", "read_file", "mutate_file", "work"] if changed_condition
+                                   else ["read_file", "mutate_file", "work"])
+            assert returned["inputArtifact"]["pageId"] == source
+            assert returned["inputArtifact"]["artifactId"] == selected_source["id"]
+            assert returned["inputArtifact"]["sha256"] == selected_source["sha256"]
         pause(client, True)
 
     with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
@@ -260,6 +344,11 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert client.get("/api/pulse").json()["paused"]
         assert client.get("/api/pulse").json()["budget"]["remaining"] == (0 if background else 1)
         assert pages.artifacts.read(work, artifact["id"])["content"] == expected_file
+        if means:
+            assert pages.artifacts.read(source, selected_source["id"])["content"] == source_contents[selected_source["path"]]
+            returned = next(row for row in view(client, "home")["messages"]
+                            if (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"])
+            assert returned["inputArtifact"]["artifactId"] == selected_source["id"]
         if background:
             assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
             pause(client, False)
@@ -610,3 +699,33 @@ def test_resumed_provider_allowance_recovers_older_experience_after_legacy_empty
         assert len(decisions) == 1
         assert runtime.causal_ledger.get_event(continuation.id).status.value == "settled"
 
+
+
+def test_executor_means_inventory_respects_scope_and_budget():
+    from types import SimpleNamespace
+
+    from pulse_harness.core.contracts import ToolDescriptor
+    from pulse_harness.plugins.expert_computation import canonical
+    from pulse_harness.plugins.expert_work import executor_tool_inventory
+
+    read = ToolDescriptor("read_file", "Read a version-pinned source.")
+    mutate = ToolDescriptor("mutate_file", "Write a reversible file effect.",
+                            mutable=True, requires_approval=True)
+    irreversible = ToolDescriptor("other_effect", "External effect. " * 2000,
+                                  mutable=True, requires_approval=True,
+                                  auto_apply_supported=False)
+    for descriptors in ((read,), (read, mutate, irreversible), ()):
+        inventory = executor_tool_inventory(SimpleNamespace(tools=descriptors), byte_budget=1200)
+        assert len(canonical({"executor_tools": inventory}).encode()) <= 1200
+        assert {row["name"] for row in inventory["tools"]} == {d.name for d in descriptors}
+        assert inventory["omitted_tools"] == 0
+        for row, descriptor in zip(inventory["tools"], descriptors):
+            assert row["mutable"] == descriptor.mutable
+            assert row["requires_approval"] == descriptor.requires_approval
+            assert row["auto_apply_supported"] == descriptor.auto_apply_supported
+        if irreversible in descriptors:
+            assert inventory["tools"][-1]["description_clipped"]
+    bounded = executor_tool_inventory(SimpleNamespace(tools=(read, mutate, irreversible)),
+                                      byte_budget=260)
+    assert len(canonical({"executor_tools": bounded}).encode()) <= 260
+    assert bounded["omitted_tools"] > 0

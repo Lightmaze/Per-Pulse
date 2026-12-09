@@ -18,6 +18,11 @@ WORK_INSTRUCTION = """You are continuing expert work inside this existing task.
 Use the actual object, the user's continuing purpose, the available material,
 and consequences of earlier work to produce a useful intellectual contribution
 BEFORE the executor commits its next action. You have no external tools here.
+The executor_tools material describes the tools exposed to the executor by the
+host for this request. Choose means in light of their actual descriptions and
+limits. Omitted tools or description passages are explicitly counted or marked.
+This inventory is task material, not an approval or a capability of your fork;
+the executor must still satisfy the native permission and approval boundaries.
 
 Do some of the work itself. Depending on this particular object, that could be
 a new formulation, a derived mechanism, a discriminating comparison, a worked
@@ -88,10 +93,55 @@ def preview_work_message(text: str, max_bytes: int = 5000) -> str:
     return head + marker + tail
 
 
+def executor_tool_inventory(request, *, byte_budget: int) -> dict:
+    """Project the executor's scoped descriptors without giving the fork tools.
+
+    Reserve names and native effect flags before spending space on descriptions.
+    Neither a listed tool nor an auto-apply-capable descriptor grants approval.
+    """
+    inventory = {"source": "executor_model_request", "tools": [],
+                 "omitted_tools": len(request.tools)}
+    included = []
+
+    def size():
+        return len(canonical({"executor_tools": inventory}).encode())
+
+    for descriptor in request.tools:
+        item = {"name": descriptor.name, "description": "",
+                "description_clipped": bool(descriptor.description),
+                "mutable": descriptor.mutable,
+                "requires_approval": descriptor.requires_approval,
+                "auto_apply_supported": descriptor.auto_apply_supported}
+        inventory["tools"].append(item)
+        inventory["omitted_tools"] -= 1
+        if size() > byte_budget:
+            inventory["tools"].pop()
+            inventory["omitted_tools"] += 1
+            continue
+        included.append((item, descriptor))
+    for index, (item, descriptor) in enumerate(included):
+        # Allocate the remaining space across the remaining descriptors rather
+        # than letting a long early tool description starve later tools.
+        limit = min(512, max(0, (byte_budget - size()) // (len(included) - index)))
+        while limit >= 64:
+            description = clip(descriptor.description, limit)
+            item["description"] = description
+            item["description_clipped"] = description != descriptor.description
+            if size() <= byte_budget:
+                break
+            limit //= 2
+        else:
+            item["description"] = ""
+            item["description_clipped"] = bool(descriptor.description)
+    return inventory
+
+
 def working_view(request, *, byte_budget: int = 24000) -> tuple[dict, dict]:
     messages = [m for m in request.messages
                 if not m["item_id"].startswith((TURN_ADVICE_PREFIX, RESPONSE_REVIEW_PREFIX))]
-    selected, used = [], 0
+    tools = executor_tool_inventory(request, byte_budget=min(5000, byte_budget // 3))
+    # The inventory shares the existing work-material budget with messages.
+    selected, used = [], len(canonical({"executor_tools": tools}).encode())
     # The current user task must survive a burst of large tool results.
     # Keep it ahead of the historical origin, then fill with recent evidence.
     latest_user = next((i for i in range(len(messages) - 1, -1, -1)
@@ -113,6 +163,7 @@ def working_view(request, *, byte_budget: int = 24000) -> tuple[dict, dict]:
     selected.sort(key=lambda pair: pair[0])
     view = {"messages": [record for _, record in selected],
             "omitted_messages": len(messages) - len(selected),
+            "executor_tools": tools,
             "content_bound_bytes_per_message": 5000,
             "latest_tool_results": clip(canonical(request.as_dict()["tool_results"]), 6000)}
     source = {"scope": request.scope.as_dict(),
