@@ -28,6 +28,9 @@ Make clear what your contribution changes in the next action and why that
 matters to the user's purpose. Preserve an adequate current approach when it is
 already sound. A routine implementation may be exactly what this task needs.
 
+A continuing_user_task, when present, is an attributed earlier user request
+recovered from this Work. Read it with the latest explicit request; it is
+not a new message and does not supersede a later revision.
 Earlier contributions are revisable working ideas, not doctrine. Read their
 actual consequences and any later correction. Develop, replace or leave them
 behind as the present evidence warrants. A completed task, adopted suggestion,

@@ -17,7 +17,10 @@ from pulse_harness.core.replay import bound_text, digest_json
 from pulse_harness.core.turn_advice import TURN_ADVICE_PREFIX, TurnAdvice, decode_advice
 from pulse_harness.core.response_review import RESPONSE_REVIEW_PREFIX, ResponseReview, decode_review_envelope, review_receipts
 from pulse_harness.plugins.expert_computation import ExpertStore, canonical, fingerprint
-from pulse_harness.plugins.expert_work import working_view, make_work_prompt, contribution_context, WorkMaterialBudgetExceeded
+from pulse_harness.plugins.expert_work import (
+    working_view, make_work_prompt, contribution_context, preview_work_message,
+    WorkMaterialBudgetExceeded,
+)
 from pulse_harness.plugins.posture import pack_posture_materials, posture_contribution_context
 from .coverme import _BorrowedModel, _NoTools
 from . import native_replay
@@ -246,6 +249,49 @@ class ExpertRuntime:
                         user_tasks = (prompt, rows[0]["content"])
         return _task_terms(request, previous_task=previous_task, user_tasks=user_tasks)
 
+    def working_view(self, request, main_store, *, byte_budget):
+        """Keep a missing continuing user purpose available to expert work.
+
+        Task cues can find a relevant lesson without preserving the condition
+        that makes it inapplicable. When a quiet/internal turn or a brief
+        follow-up refers to a previous request, project that exact native row
+        if the bounded expert view no longer contains it. Keep it separate
+        from the current request and never invent a transcript event.
+        """
+        view, source = working_view(request, byte_budget=byte_budget)
+        if self.history_scopes is None or not request.scope.turn_id:
+            return view, source
+        turn_id = request.scope.turn_id
+        internal = any(row.get("item_id") == "internal-input:" + turn_id
+                       for row in request.messages)
+        prompt = main_store.get_turn(request.scope).prompt
+        continuing = internal or prompt == ""
+        brief = isinstance(prompt, str) and len(prompt) <= 120 and len(_literal_task_terms(prompt)) < 3
+        if not continuing and not brief:
+            return view, source
+        scopes = self.history_scopes(request.scope)
+        if not scopes:
+            return view, source
+        rows = main_store.search_transcript(
+            scopes[0], "", role="user", limit=1, newest_first=True,
+            exclude_turn_id=turn_id, nonempty_only=True)
+        if not rows or rows[0]["item_id"] in source["visible_items"]:
+            return view, source
+        row = rows[0]
+        task = {
+            "message_id": row["message_id"], "item_id": row["item_id"],
+            "event_id": row["event_id"], "transcript_seq": row["transcript_seq"],
+            "relation": ("last_user_request_before_internal_activity" if continuing
+                         else "earlier_user_request_for_followup"),
+            "content": preview_work_message(row["content"], 3000),
+        }
+        # Reserve the projection inside the existing work material budget.
+        cost = len(canonical({"continuing_user_task": task}).encode())
+        view, source = working_view(request, byte_budget=byte_budget - cost)
+        view["continuing_user_task"] = task
+        source["continuing_user_task_message_id"] = row["message_id"]
+        return view, source
+
     def posture_materials(self, scope, *, task_terms=()):
         if self.posture_memory is None:
             return None
@@ -445,7 +491,8 @@ class _Advisor:
                     "omitted_posture_revisions": posture_packet["omitted_posture_revisions"],
                 })
             return None
-        view, source = working_view(request, byte_budget=18000 if has_posture else 24000)
+        view, source = self.runtime.working_view(
+            request, self.main_store, byte_budget=18000 if has_posture else 24000)
         situation = bound_text(canonical(view), 32000)[0]
         owner = scope.world_id + ":" + scope.engram_id
         if not self.continues:
@@ -592,7 +639,7 @@ class _PostureReviewer:
                                            "status": ("materials_exceed_budget" if posture_packet and posture_packet["eligible_count"]
                                                       else "no_eligible_experience"),
                                            "omitted_posture_revisions": (posture_packet or {}).get("omitted_posture_revisions", [])})
-        view, source = working_view(request, byte_budget=14000)
+        view, source = self.runtime.working_view(request, self.main_store, byte_budget=14000)
         source.update(native_model_round=self.main_store.next_model_round_index(request.scope),
                       candidate_response_digest=fingerprint(response_text), source_round_id=round_id)
         owner = request.scope.world_id + ":" + request.scope.engram_id
