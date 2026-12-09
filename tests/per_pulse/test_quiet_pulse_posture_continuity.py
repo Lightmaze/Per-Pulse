@@ -23,11 +23,13 @@ from test_pulse_integration import client_for, eventually, page, view
 @pytest.mark.parametrize("mode", [
     "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
     "changed-condition", "means-preview", "means-registration",
+    "means-registration-bounded",
 ])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
-    means = mode in {"means-preview", "means-registration"}
-    changed_condition = mode in {"changed-condition", "means-registration"}
-    background = mode in {"quiet-pulse", "changed-condition", "means-preview", "means-registration"}
+    bounded_registration = mode == "means-registration-bounded"
+    means = mode in {"means-preview", "means-registration"} or bounded_registration
+    changed_condition = mode in {"changed-condition", "means-registration"} or bounded_registration
+    background = mode in {"quiet-pulse", "changed-condition"} or means
     oversized = mode == "oversized-current"
     legacy_foreground = mode == "legacy-foreground"
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
@@ -54,6 +56,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     source_artifacts = {}
     source_writes = []
     means_calls = []
+    recovery_calls = []
     fixture_errors = []
     inspection_pages = []
     inspection_message = None
@@ -94,6 +97,25 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                         return MaterialFixture.response(exception_advice)
                     return MaterialFixture.response(advice)
                 return MaterialFixture.response("PASS")
+            if stage == "recover-delivery" and scope.context_id == work_context:
+                # The first activation wrote the exact version and prepared a
+                # report, but its turn did not settle. The user's new request
+                # authorizes finishing delivery, not repeating the file effect.
+                if not recovery_calls:
+                    assert "Return quiet-preview.txt to Home" in text
+                    assert selected_source is not None
+                    recovery_calls.append("work")
+                    return MaterialFixture.response(tool="work", sequence=1, arguments={
+                        "op": "report", "kind": "result",
+                        "note": "Delivered from the verified source.",
+                        "artifact_path": "quiet-preview.txt",
+                        "input_file_work_id": source,
+                        "input_file_artifact_id": selected_source["id"],
+                    })
+                results = [json.loads(row["content"]) for row in messages
+                           if row["role"] == "tool"]
+                assert results and results[-1]["status"] == "succeeded", results
+                return MaterialFixture.response("QUIET_DELIVERY_DONE")
             if active:
                 results = [json.loads(row["content"]) for row in messages
                            if row["role"] == "tool"]
@@ -214,9 +236,13 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             credential_env="QUIET_POSTURE_FIXTURE_KEY", max_retries=0),
             transport=httpx.MockTransport(checked_respond))
 
+    # Four dependent calls plus the final reply cannot fit the default
+    # four-round background slice. Exercise an explicitly configured longer
+    # slice AND the unchanged default boundary with ordinary user recovery.
     settings = PulseSettings(enabled=True, spontaneous_rate=1,
         check_interval_seconds=0.02, refractory_seconds=0.05,
-        max_background_pulses_per_hour=1, max_propagation_depth=0)
+        max_background_pulses_per_hour=1, max_propagation_depth=0,
+        max_background_main_model_rounds_per_turn=8 if mode == "means-registration" else 4)
     options = dict(pulse=settings, model_factory=factory, posture=True,
                    allow_workspace_actions=True, auto_apply_edits=True)
 
@@ -322,11 +348,36 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                        if oversized else "Finish it.")
             sent = client.post(f"/api/pages/{work}/messages", json={"content": current})
             assert sent.status_code == 202, sent.text
+        if bounded_registration:
+            def failed_view():
+                assert not fixture_errors, fixture_errors
+                return view(client, work)
+            stopped = eventually(failed_view, lambda state:
+                state["execution"]["failureCode"] == "model_loop_limit"
+                and state["page"]["status"] == "idle", timeout=20)
+            original_artifact, = stopped["artifacts"]
+            assert original_artifact["path"] == "quiet-preview.txt"
+            assert pages.artifacts.read(work, original_artifact["id"])["content"] == expected_file
+            assert means_calls == ["work", "read_file", "mutate_file", "work"]
+            pause(client, True)
+            assert not any((row.get("reportedArtifact") or {}).get("artifactId")
+                           == original_artifact["id"] for row in view(client, "home")["messages"])
+            assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+            stage = "recover-delivery"
+            sent = client.post(f"/api/pages/{work}/messages", json={
+                "content": "Return quiet-preview.txt to Home with the registration source already read."})
+            assert sent.status_code == 202, sent.text
         settled = reply(client, work, "QUIET_DELIVERY_DONE", 1)
+        if bounded_registration:
+            delivered_artifact, = pages.artifacts.snapshot(work)["artifacts"]
+            assert delivered_artifact["id"] == original_artifact["id"]
+            assert delivered_artifact["sha256"] == original_artifact["sha256"]
+            assert recovery_calls == ["work"]
         if background:
             impulse, = eventually(
                 lambda: runtime.causal_ledger.list_events(kind="spontaneous", limit=20),
-                lambda rows: len(rows) == 1 and rows[0].status.value == "settled", timeout=20)
+                lambda rows: len(rows) == 1 and (
+                    bounded_registration or rows[0].status.value == "settled"), timeout=20)
             assert impulse.content is None
             assert impulse.center_id == pages._front(work).center_id
             assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
@@ -397,7 +448,8 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                             if (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"])
             assert returned["inputArtifact"]["artifactId"] == selected_source["id"]
         if background:
-            assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
+            if not bounded_registration:
+                assert runtime.causal_ledger.get_event(impulse.id).status.value == "settled"
             pause(client, False)
             time.sleep(0.15)
         assert len(decisions) == 1
