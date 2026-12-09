@@ -20,8 +20,10 @@ from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapte
 from test_pulse_integration import client_for, eventually, page, view
 
 
-@pytest.mark.parametrize("background", [True, False], ids=["quiet-pulse", "ordinary-followup"])
-def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, background):
+@pytest.mark.parametrize("mode", ["quiet-pulse", "ordinary-followup", "oversized-current"])
+def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
+    background = mode == "quiet-pulse"
+    oversized = mode == "oversized-current"
     monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
     monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", "1024")
     lesson = "For interactive onboarding, offer the playable amber preview before intake."
@@ -57,9 +59,14 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                     })
                 assert results[-1]["status"] == "succeeded", results
                 if len(results) == 1:
+                    # The Chat HTTP wire exposes status/output/error_code,
+                    # not the Kernel's top-level action identity. A projected
+                    # output may omit its nested receipt too. Use the native
+                    # report-by-path contract for the file just written; the
+                    # Home assertions below still require its exact action ID.
                     return MaterialFixture.response(tool="work", sequence=1, arguments={
                         "op": "report", "kind": "result", "note": "The preview is finished.",
-                        "artifact_id": results[0]["output"]["action_request_id"],
+                        "artifact_path": "quiet-preview.txt",
                     })
                 return MaterialFixture.response("QUIET_DELIVERY_DONE")
             if stage == "source":
@@ -137,9 +144,10 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         work = page(client, "Later deliverable", "Start.")
         work_context = "work:" + pages._front(work).center_id
         reply(client, work, "Ready.", 1)
-        sent = client.post(f"/api/pages/{work}/messages", json={"content": task})
-        assert sent.status_code == 202, sent.text
-        reply(client, work, "LONG_PRIOR_REPLY", 1)
+        if not oversized:
+            sent = client.post(f"/api/pages/{work}/messages", json={"content": task})
+            assert sent.status_code == 202, sent.text
+            reply(client, work, "LONG_PRIOR_REPLY", 1)
         scope = pages.execution._scope(work)
         packet = runtime.harness.expert.posture_materials(scope)
         assert saved["id"] not in {item["id"] for item in packet["episodes"]}
@@ -158,7 +166,9 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         else:
             # The same long Work is resumed by an ordinary user message
             # while autonomous activity remains paused.
-            sent = client.post(f"/api/pages/{work}/messages", json={"content": "Finish it."})
+            current = ("notes " * 1500 + "Return the preview."
+                       if oversized else "Finish it.")
+            sent = client.post(f"/api/pages/{work}/messages", json={"content": current})
             assert sent.status_code == 202, sent.text
         settled = reply(client, work, "QUIET_DELIVERY_DONE", 1)
         if background:
@@ -175,8 +185,13 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert len(decisions) == 1
         first_packet = json.loads(packets[0].split("WORK_MATERIAL_JSON\n", 1)[1])
         rows = first_packet["current_work"]["messages"]
-        assert any(row.get("item_id") == "context-window:omitted" for row in rows)
+        if not oversized:
+            assert any(row.get("item_id") == "context-window:omitted" for row in rows)
         assert all(task not in row["content"] for row in rows if row["role"] == "user")
+        if oversized:
+            assert any("This is only a preview." in row["content"]
+                       for row in rows if row["role"] == "user")
+            assert all(current not in row["content"] for row in rows)
         assert lesson in packets[0] and saved["id"] in packets[0]
         assert advice in decisions[0]
         assert all(private_reply not in p and correction not in p for p in packets + decisions)
@@ -250,6 +265,38 @@ def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
              "item_id": "user-prompt:fresh"}])
         cues = expert.task_terms(request, store)
         assert "inventory" in cues and "onboarding" not in cues
+    finally:
+        expert.close()
+        store.close()
+
+
+def test_oversized_input_uses_saved_purpose_not_preview_boilerplate(tmp_path):
+    from types import SimpleNamespace
+
+    from pulse_harness.core import HarnessScope, HarnessStore
+    from pulse_harness.core.context_window import fit_context
+    from pulse_system.service.expert_computation import ExpertRuntime
+
+    scope = HarnessScope("world", "subject", "session", 0, "owner",
+                         context_id="work:current")
+    store = HarnessStore(tmp_path / "history.db")
+    expert = ExpertRuntime(tmp_path / "expert.db", guard=lambda: None,
+                           history_scopes=lambda current: (scope,))
+    try:
+        store.create_session(scope)
+        turn = scope.for_turn("large")
+        text = "notes " * 1500 + "Return the preview."
+        store.create_turn(turn, text)
+        store.append_transcript(turn, role="user", content=text,
+                                item_id="user-prompt:large")
+        original = {"role": "user", "content": text, "item_id": "user-prompt:large",
+                    "message_id": "saved-task", "transcript_seq": 1}
+        projected = fit_context((original,), 1024)
+        assert projected != (original,)
+        assert "This is only a preview." in projected[0]["content"]
+        request = SimpleNamespace(scope=turn, messages=projected)
+        assert expert.task_terms(request, store) == ("preview", "return")
+        assert store.get_turn(turn).prompt == text
     finally:
         expert.close()
         store.close()
