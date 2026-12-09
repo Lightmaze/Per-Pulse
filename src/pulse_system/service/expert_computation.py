@@ -206,7 +206,10 @@ class ExpertRuntime:
             prompt_id = "user-prompt:" + turn_id
             item_ids = {row.get("item_id") for row in request.messages}
             compacted = "context-window:omitted" in item_ids
-            internal = compacted and "internal-input:" + turn_id in item_ids
+            # Internal continuation input is not a user purpose even when the
+            # whole transcript fits. Older empty Pulse inputs may otherwise
+            # hide the last genuine user task.
+            internal = "internal-input:" + turn_id in item_ids
             blank_input = any(
                 row.get("item_id") == prompt_id and row.get("role") == "user"
                 and row.get("content") == "" for row in request.messages)

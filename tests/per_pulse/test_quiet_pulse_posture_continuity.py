@@ -259,6 +259,32 @@ def test_legacy_empty_pulses_do_not_hide_durable_task_cues(tmp_path):
             request = SimpleNamespace(scope=quiet, messages=messages)
             assert "onboarding" in expert.task_terms(request, store)
 
+        # A quota-resumed continuation is a system item, not a new user
+        # prompt. Even before the context window compacts, legacy empty
+        # Pulse rows must not displace the actual task.
+        internal = scope.for_turn("resumed")
+        notice = "Internal provider continuation, not a user message."
+        store.create_turn(internal, notice)
+        store.append_transcript(internal, role="system", content=notice,
+                                item_id="internal-input:resumed")
+        complete = [
+            {"role": "user",
+             "content": "Prepare the interactive onboarding prototype for delivery.",
+             "item_id": "user-prompt:actual-task"},
+            *({"role": "user", "content": "",
+               "item_id": "user-prompt:legacy-pulse-" + str(index)}
+              for index in range(12)),
+            {"role": "system", "content": notice, "item_id": "internal-input:resumed"},
+        ]
+        for messages in (complete, [
+            {"role": "system", "content": "Omitted history",
+             "item_id": "context-window:omitted"},
+            complete[-1],
+        ]):
+            request = SimpleNamespace(scope=internal, messages=messages)
+            cues = expert.task_terms(request, store)
+            assert "onboarding" in cues and "continuation" not in cues
+
         fresh = saved("fresh", "Check the quarterly inventory totals.")
         request = SimpleNamespace(scope=fresh, messages=[
             {"role": "user", "content": "Check the quarterly inventory totals.",
@@ -300,3 +326,233 @@ def test_oversized_input_uses_saved_purpose_not_preview_boilerplate(tmp_path):
     finally:
         expert.close()
         store.close()
+
+def test_resumed_provider_allowance_recovers_older_experience_after_legacy_empty_inputs(
+        tmp_path, monkeypatch):
+    """A real held Work resumes its user purpose, not empty historical inputs.
+
+    Legacy empty transcript rows are seeded explicitly to exercise upgrade
+    compatibility. All new work, quota admission, continuation, effects and
+    delivery run through the native World and Kernel.
+    """
+    from autonomous_practice_fixture import response
+    from pulse_harness.core import TurnStatus
+    from test_weekly_host import _enqueue_self
+
+    monkeypatch.setenv("QUIET_POSTURE_FIXTURE_KEY", "explicit-synthetic")
+    monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", "32768")
+    task = "Prepare the interactive onboarding prototype for delivery."
+    lesson = "For interactive onboarding, offer the playable amber preview before intake."
+    advice = "CURRENT_EXPERIENCE_ADVICE: " + lesson
+    correction = "Visitors should try the preview first."
+    original_reply = "The first view is an intake form."
+    notice = "Internal provider continuation, not a user message."
+    phase = "source"
+    work_context = None
+    packets, decisions = [], []
+
+    def factory(scope):
+        def respond(request):
+            messages = json.loads(request.content)["messages"]
+            material = json.dumps(messages)
+            active = phase == "resumed" and scope.context_id == work_context
+            if "WORK_MATERIAL_JSON" in material:
+                packet = next(row["content"] for row in messages
+                              if "WORK_MATERIAL_JSON" in row["content"])
+                if active:
+                    packets.append(packet)
+                return response(content=advice if active and lesson in packet
+                                and '"candidate_response"' not in packet else "PASS")
+            if phase == "source":
+                return response(content=original_reply)
+            if scope.context_id == work_context:
+                if phase == "holding" and "WRITE_RESUME" in material:
+                    return response(tool="mutate_file", call_id="retained-effect", arguments={
+                        "path": "retained-before-hold.txt", "expected_digest": None,
+                        "content": "Keep this exact effect.\n",
+                    })
+                if phase == "revision":
+                    return response(content="REVISION_ACCEPTED")
+                if active:
+                    assert any(row["role"] == "system" and notice in row["content"]
+                               for row in messages)
+                    boundary = max(i for i, row in enumerate(messages)
+                                   if row["role"] == "user" and row["content"] == task)
+                    results = [json.loads(row["content"]) for row in messages[boundary:]
+                               if row["role"] == "tool"]
+                    if not results:
+                        decisions.append(material)
+                        return response(tool="mutate_file", call_id="resumed-preview", arguments={
+                            "path": "resumed-preview.txt", "expected_digest": None,
+                            "content": "Playable amber preview.\n" if advice in material
+                            else "Intake form.\n",
+                        })
+                    assert all(row["status"] == "succeeded" for row in results), results
+                    if len(results) == 1:
+                        return response(tool="work", call_id="resumed-report", arguments={
+                            "op": "report", "kind": "result", "note": "The preview is finished.",
+                            "artifact_path": "resumed-preview.txt",
+                        })
+                    return response(content="RESUMED_DELIVERY_DONE")
+            return response(content="Ready.")
+
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://fixture.invalid/chat/completions", "quiet-posture-fixture",
+            credential_env="QUIET_POSTURE_FIXTURE_KEY", max_retries=0),
+            transport=httpx.MockTransport(respond))
+
+    options = dict(pulse=PulseSettings(enabled=True, spontaneous_rate=0,
+                                     refractory_seconds=0, check_interval_seconds=0.02),
+                   model_factory=factory, posture=True,
+                   allow_workspace_actions=True, auto_apply_edits=True)
+
+    def reply(client, work, marker, count=1):
+        return eventually(lambda: view(client, work), lambda state:
+            state["page"]["status"] == "idle" and sum(
+                row["role"] == "assistant" and marker in row["content"]
+                for row in state["messages"]) >= count, timeout=20)
+
+    def allowance(client):
+        return client.get("/api/pulse/weekly-usage").json()["usage"]
+
+    def set_allowance(client, enabled, limit=None):
+        payload = {"enabled": enabled}
+        if limit is not None:
+            payload["weeklyLimit"] = limit
+        result = client.patch("/api/pulse/weekly-usage", json=payload)
+        assert result.status_code == 200, result.text
+
+    def queued_continuations(runtime):
+        return [event for event in runtime.causal_ledger.list_events(
+            world_id=runtime.world_id, limit=100)
+                if event.metadata.get("context_pulse") == "provider_continuation"
+                and event.status.value == "queued"]
+
+    retained = tmp_path / "workspace" / "retained-before-hold.txt"
+    with client_for(tmp_path, **options) as client:
+        pages = client.app.state.pages
+        runtime = pages.runtime
+        world, subject = runtime.world_id, runtime.continuity_engram_id
+        source = page(client, "Original design", "Design the first screen.")
+        original = reply(client, source, original_reply)
+        original_id = next(row["id"] for row in original["messages"]
+                           if row["role"] == "assistant")
+        feedback = client.post(f"/api/pages/{source}/messages", json={"content": correction})
+        assert feedback.status_code == 202, feedback.text
+        reply(client, source, original_reply, 2)
+
+        phase = "opening"
+        work = page(client, "Later deliverable", "Start.")
+        work_context = "work:" + pages._front(work).center_id
+        reply(client, work, "Ready.")
+        phase = "holding"
+        set_allowance(client, True, 1)
+        _enqueue_self(runtime, "WRITE_RESUME", "fixture-legacy-continuation",
+                      center_id=pages._front(work).center_id)
+        eventually(lambda: view(client, work), lambda state:
+            state["execution"]["providerWaiting"] and len(state["artifacts"]) == 1,
+            timeout=20)
+        assert retained.read_bytes() == b"Keep this exact effect.\n"
+        retained_mtime = retained.stat().st_mtime_ns
+        continuation, = eventually(lambda: queued_continuations(runtime),
+                                   lambda events: len(events) == 1, timeout=20)
+        assert allowance(client)["consumed"] == 1
+
+        # Foreground revision is still available while the autonomous allowance
+        # is exhausted. Preserve the pending native continuation.
+        phase = "revision"
+        sent = client.post(f"/api/pages/{work}/messages", json={"content": task})
+        assert sent.status_code == 202, sent.text
+        eventually(lambda: view(client, work), lambda state:
+            state["page"]["status"] != "working" and any(
+                row["role"] == "assistant" and row["content"] == "REVISION_ACCEPTED"
+                for row in state["messages"]), timeout=20)
+        assert runtime.causal_ledger.get_event(continuation.id).status.value == "queued"
+        assert allowance(client)["consumed"] == 1
+
+        # Simulate persisted rows from a historical build; these are not new
+        # user requests or fabricated model calls. They carry no effect.
+        scope = pages.execution._scope(work)
+        store = runtime.harness.kernel.store
+        for index in range(12):
+            turn = scope.for_turn(f"legacy-resumed-pulse-{index}")
+            store.create_turn(turn, "")
+            store.append_transcript(turn, role="user", content="",
+                                    item_id="user-prompt:" + turn.turn_id)
+            store.set_turn_status(turn, TurnStatus.CANCELLED)
+        latest = store.search_transcript(scope, "", role="user", limit=2, newest_first=True)
+        assert [row["content"] for row in latest] == ["", ""]
+
+        saved = pages.learning.create(source, {
+            "sourceMessageId": original_id, "feedbackMessageId": feedback.json()["messageId"],
+            "title": "Interactive onboarding", "lesson": lesson,
+            "conditions": {"all": ["The visitor can try the central experience."]},
+            "counterexamples": ["Mandatory registration."],
+            "shift": {"understanding": "Identify the visitor's first useful interaction.",
+                      "candidates": "Prefer the playable preview.",
+                      "delivery": "Return a preview the visitor can try."},
+            "scope": "subject",
+        })["experience"]
+        for index in range(180):
+            runtime.harness.posture_memory.add_experience(
+                experience_id=f"resumed-decoy-{index:03d}", subject_id=subject,
+                context_id="work:fixture-decoys", title=f"Routine {index}",
+                encounter={"situation": "Routine", "action": "Routine", "outcome": "Routine"},
+                source={"kind": "synthetic_fixture", "message_id": f"routine-{index}"},
+                record_type="constructed_fixture", scope="subject",
+                lesson="Inspect the routine inventory.", conditions="Inventory is requested.",
+                counterexamples=["An unrelated task."],
+                shift={"understanding": "Read the inventory.",
+                       "candidates": "Check the count.", "delivery": "Return the count."},
+            )
+        packet = runtime.harness.expert.posture_materials(scope)
+        assert saved["id"] not in {item["id"] for item in packet["episodes"]}
+
+    phase = "resumed"
+    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+        pages = client.app.state.pages
+        runtime = pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert allowance(client)["remaining"] == 0
+        assert runtime.causal_ledger.get_event(continuation.id).status.value == "queued"
+        assert not decisions
+        set_allowance(client, True, 20)
+        settled = reply(client, work, "RESUMED_DELIVERY_DONE")
+        eventually(lambda: runtime.causal_ledger.get_event(continuation.id),
+                   lambda event: event.status.value == "settled", timeout=20)
+        assert len(decisions) == 1
+        first_packet = json.loads(packets[0].split("WORK_MATERIAL_JSON\n", 1)[1])
+        rows = first_packet["current_work"]["messages"]
+        assert any(row["role"] == "system" and notice in row["content"] for row in rows)
+        assert not any(row.get("item_id") == "context-window:omitted" for row in rows)
+        assert sum(row["role"] == "user" and row["content"] == "" for row in rows) >= 2
+        assert saved["id"] in packets[0] and lesson in packets[0]
+        assert advice in decisions[0]
+        artifact = next(row for row in pages.artifacts.snapshot(work)["artifacts"]
+                        if row["path"] == "resumed-preview.txt")
+        assert pages.artifacts.read(work, artifact["id"])["content"] == "Playable amber preview.\n"
+        report = eventually(lambda: view(client, "home"), lambda state: any(
+            (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"]
+            for row in state["messages"]), timeout=20)
+        returned = next(row for row in report["messages"]
+                        if (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"])
+        result_id = next(row["id"] for row in settled["messages"]
+                         if row["role"] == "assistant" and "RESUMED_DELIVERY_DONE" in row["content"])
+        assert (returned["sourcePageId"], returned["sourceMessageId"]) == (work, result_id)
+        assert retained.read_bytes() == b"Keep this exact effect.\n"
+        assert retained.stat().st_mtime_ns == retained_mtime
+        set_allowance(client, False)
+        used = allowance(client)["consumed"]
+        assert 1 < used <= 20
+
+    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+        pages = client.app.state.pages
+        runtime = pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+        assert not allowance(client)["enabled"]
+        assert allowance(client)["consumed"] == used
+        assert pages.artifacts.read(work, artifact["id"])["content"] == "Playable amber preview.\n"
+        assert retained.stat().st_mtime_ns == retained_mtime
+        assert len(decisions) == 1
+        assert runtime.causal_ledger.get_event(continuation.id).status.value == "settled"
+
