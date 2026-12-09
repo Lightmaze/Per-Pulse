@@ -102,8 +102,9 @@ def test_current_user_task_survives_large_tool_batch_before_the_next_action():
         current = next(row["content"] for row in view["messages"] if row["item_id"] == "user-2")
         assert current.startswith("Compare the four prepared release notes.")
         assert current.endswith("Use the verified result rather than a provisional candidate.")
-        assert "result-3" in evidence["visible_items"]
-        assert view["omitted_messages"] > 0
+        assert all(f"result-{i}" in evidence["visible_items"] for i in range(4))
+        assert any("WORK_MESSAGE_MIDDLE_OMITTED" in row["content"]
+                   for row in view["messages"] if row["role"] == "tool")
         assert evidence["visible_items"] == [
             message["item_id"] for message in messages
             if message["item_id"] in evidence["visible_items"]
@@ -167,3 +168,38 @@ def test_fitted_history_and_auxiliary_context_keep_request_order_without_inventi
     assert source["transcript_cursor"] == 3
     assert source["visible_items"] == [row["item_id"] for row in request.messages]
     assert "transcript_seq" not in auxiliary
+
+
+def test_scoped_means_do_not_displace_current_comparison_evidence():
+    from pulse_harness.core.contracts import ToolDescriptor
+    from pulse_harness.plugins.expert_computation import canonical
+
+    task = ("Review the earlier release catalogue. " + "catalogue " * 900
+            + " Instead use the interoperability hypothesis for planning.")
+    original = _request(task)
+    omission = {"role": "system", "item_id": "context-window:omitted",
+                "content": "Earlier history is omitted; original messages remain available."}
+    results = tuple(
+        {"role": "tool", "item_id": f"read-{i}", "transcript_seq": i + 2,
+         "content": json.dumps({"output": {"content": f"Candidate {i}: "
+                                           + "Source observation. " * 500}})}
+        for i in range(4)
+    )
+    descriptors = tuple(ToolDescriptor(name, "Native capability. " * 100)
+                        for name in ("read_file", "mutate_file", "work", "read_history"))
+    request = ModelRequest(original.scope, (omission, *original.messages, *results),
+                           descriptors, 0)
+    for budget in (18000, 14000):
+        view, source = working_view(request, byte_budget=budget)
+        assert [row["name"] for row in view["executor_tools"]["tools"]] == [
+            tool.name for tool in descriptors]
+        assert view["messages"][0]["item_id"] == omission["item_id"]
+        assert view["messages"][1]["content"].endswith(
+            "Instead use the interoperability hypothesis for planning.")
+        for i in range(4):
+            evidence = next(row for row in view["messages"] if row["item_id"] == f"read-{i}")
+            assert f"Candidate {i}:" in evidence["content"]
+        assert source["visible_items"] == [row["item_id"] for row in view["messages"]]
+        used = (len(canonical({"executor_tools": view["executor_tools"]}).encode())
+                + sum(len(canonical(row).encode()) for row in view["messages"]))
+        assert used <= budget

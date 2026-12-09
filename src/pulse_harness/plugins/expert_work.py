@@ -150,19 +150,42 @@ def working_view(request, *, byte_budget: int = 24000) -> tuple[dict, dict]:
     latest_user = next((i for i in range(len(messages) - 1, -1, -1)
                         if messages[i]["role"] == "user"), None)
     priority = ([latest_user] if latest_user is not None else []) + ([0] if messages else [])
-    order = dict.fromkeys(priority + list(range(len(messages) - 1, -1, -1)))
-    for index in order:
+    included_indices = set()
+
+    def include(index, allowance):
+        nonlocal used
+        if index in included_indices:
+            return
         message = messages[index]
-        record = {"item_id": message["item_id"], "role": message["role"],
-                  "content": preview_work_message(message["content"], 5000)}
-        size = len(canonical(record).encode())
-        if used + size > byte_budget:
-            continue
-        # Context fitting and native auxiliary context can add projected
-        # messages without a durable transcript sequence. Keep their actual
-        # request order; they are context, not new transcript events.
-        selected.append((index, record))
-        used += size
+        limit = 5000
+        while limit >= 256:
+            record = {"item_id": message["item_id"], "role": message["role"],
+                      "content": preview_work_message(message["content"], limit)}
+            size = len(canonical(record).encode())
+            if size <= min(allowance, byte_budget - used):
+                # Preserve actual request order, not invented transcript sequences.
+                selected.append((index, record))
+                included_indices.add(index)
+                used += size
+                return
+            limit //= 2
+
+    for index in dict.fromkeys(priority):
+        include(index, byte_budget - used)
+
+    # A tool batch is a set of alternatives the executor has actually observed.
+    # Reserving a means inventory must not silently turn a comparison into a
+    # view of only its last result. Give each current-task receipt a bounded
+    # preview before spending the remainder on older history. The original
+    # receipt remains available through native history when a preview is clipped.
+    start = latest_user + 1 if latest_user is not None else 0
+    current_tools = [i for i in range(len(messages) - 1, start - 1, -1)
+                     if messages[i]["role"] == "tool" and i not in included_indices]
+    for position, index in enumerate(current_tools):
+        include(index, (byte_budget - used) // (len(current_tools) - position))
+
+    for index in range(len(messages) - 1, -1, -1):
+        include(index, byte_budget - used)
     selected.sort(key=lambda pair: pair[0])
     view = {"messages": [record for _, record in selected],
             "omitted_messages": len(messages) - len(selected),
