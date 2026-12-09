@@ -59,9 +59,15 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                     })
                 assert results[-1]["status"] == "succeeded", results
                 if len(results) == 1:
+                    # The native receipt retains its action ID at the top
+                    # level even when context fitting pages its output.
+                    # Report the actual completed action, not a fixture-only
+                    # field inside an optionally projected payload.
+                    artifact_id = results[0]["action_request_id"]
+                    assert isinstance(artifact_id, str) and artifact_id
                     return MaterialFixture.response(tool="work", sequence=1, arguments={
                         "op": "report", "kind": "result", "note": "The preview is finished.",
-                        "artifact_id": results[0]["output"]["action_request_id"],
+                        "artifact_id": artifact_id,
                     })
                 return MaterialFixture.response("QUIET_DELIVERY_DONE")
             if stage == "source":
