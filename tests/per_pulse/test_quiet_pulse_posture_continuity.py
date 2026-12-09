@@ -54,12 +54,15 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     source_artifacts = {}
     source_writes = []
     means_calls = []
+    fixture_errors = []
+    inspection_pages = []
+    inspection_message = None
     selected_source = None
     packets, decisions = [], []
 
     def factory(scope):
         def respond(request):
-            nonlocal selected_source
+            nonlocal selected_source, inspection_message
             body = json.loads(request.content)
             messages = body["messages"]
             text = json.dumps(messages)
@@ -112,13 +115,38 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                         assert len(names) + projected["omitted_tools"] == len(exposed)
                         if exception_advice in text:
                             return call("work", {"op": "inspect", "work_id": source,
-                                                 "include_files": True})
+                                                 "query": "registration", "include_files": True})
                         selected_source = source_artifacts["preview-source.txt"]
                         return call("read_file", {"path": selected_source["path"],
                                                   "expected_digest": selected_source["sha256"]})
                     assert results and results[-1]["status"] == "succeeded", results
                     output = results[-1]["output"]
-                    if means_calls == ["work"]:
+                    if means_calls[0] == "work" and all(
+                            name == "read_history" for name in means_calls[1:]):
+                        # An inspection is a real tool result. Under the small
+                        # context budget the host may page it rather than send
+                        # its full JSON. Follow the exact saved receipt instead
+                        # of inventing a file identity or bypassing the host.
+                        if "context_window" in output:
+                            window = output["context_window"]
+                            assert window["state"] == "saved_result_available_by_page", window
+                            assert inspection_message is None, window
+                            inspection_message = window["message_id"]
+                            return call("read_history", {"role": "tool",
+                                "message_id": inspection_message, "offset": 0, "max_chars": 768})
+                        if means_calls[-1] == "read_history":
+                            assert output["kind"] == "historical_reference", output
+                            assert output["source"]["message_id"] == inspection_message
+                            assert output["offset"] == sum(map(len, inspection_pages))
+                            inspection_pages.append(output["content"])
+                            if output["next_offset"] is not None:
+                                assert len(inspection_pages) < 32
+                                return call("read_history", {"role": "tool",
+                                    "message_id": inspection_message,
+                                    "offset": output["next_offset"], "max_chars": 768})
+                            original = json.loads("".join(inspection_pages))
+                            assert original["status"] == "succeeded", original
+                            output = original["output"]
                         receipt = next(row for row in output["completed_files"]
                                        if row["path"] == "registration-source.txt")
                         selected_source = source_artifacts[receipt["path"]]
@@ -174,10 +202,17 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 return MaterialFixture.response("LONG_PRIOR_REPLY " + "x" * 8000)
             return MaterialFixture.response("Ready.")
 
+        def checked_respond(request):
+            try:
+                return respond(request)
+            except Exception as error:
+                fixture_errors.append(f"{type(error).__name__}: {error}")
+                raise
+
         return ChatHTTPModelAdapter(ChatHTTPConfig(
             "https://fixture.invalid/chat/completions", "quiet-posture-fixture",
             credential_env="QUIET_POSTURE_FIXTURE_KEY", max_retries=0),
-            transport=httpx.MockTransport(respond))
+            transport=httpx.MockTransport(checked_respond))
 
     settings = PulseSettings(enabled=True, spontaneous_rate=1,
         check_interval_seconds=0.02, refractory_seconds=0.05,
@@ -194,7 +229,10 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         assert response.status_code == 200, response.text
 
     def reply(client, work, marker, count):
-        return eventually(lambda: view(client, work), lambda state:
+        def checked_view():
+            assert not fixture_errors, fixture_errors
+            return view(client, work)
+        return eventually(checked_view, lambda state:
             state["page"]["status"] == "idle" and sum(
                 row["role"] == "assistant" and marker in row["content"]
                 for row in state["messages"]) >= count, timeout=20)
@@ -336,8 +374,11 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                          if row["role"] == "assistant" and "QUIET_DELIVERY_DONE" in row["content"])
         assert (returned["sourcePageId"], returned["sourceMessageId"]) == (work, result_id)
         if means:
-            assert means_calls == (["work", "read_file", "mutate_file", "work"] if changed_condition
+            effect_path = [name for name in means_calls if name != "read_history"]
+            assert effect_path == (["work", "read_file", "mutate_file", "work"] if changed_condition
                                    else ["read_file", "mutate_file", "work"])
+            if inspection_message is not None:
+                assert inspection_pages and "completed_files" in "".join(inspection_pages)
             assert returned["inputArtifact"]["pageId"] == source
             assert returned["inputArtifact"]["artifactId"] == selected_source["id"]
             assert returned["inputArtifact"]["sha256"] == selected_source["sha256"]
