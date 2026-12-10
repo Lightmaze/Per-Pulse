@@ -28,10 +28,11 @@ from test_pulse_integration import client_for, eventually, page, view
     "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
     "changed-condition", "means-preview", "means-registration",
     "means-registration-bounded", "means-registration-sliced",
-    "means-registration-hourly-rollover",
+    "means-registration-hourly-rollover", "means-registration-token-rollover",
 ])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
-    rolling_window = mode == "means-registration-hourly-rollover"
+    token_rollover = mode == "means-registration-token-rollover"
+    rolling_window = token_rollover or mode == "means-registration-hourly-rollover"
     autonomous_slice = mode == "means-registration-sliced" or rolling_window
     bounded_registration = mode == "means-registration-bounded" or autonomous_slice
     means = mode in {"means-preview", "means-registration"} or bounded_registration
@@ -253,9 +254,15 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     # Four dependent calls plus the final reply cannot fit the default
     # four-round background slice. Exercise an explicitly configured longer
     # slice AND the default boundary with user or retained autonomous recovery.
+    # For token rollover, leave activity slots free. One outstanding or
+    # uncertain token reservation alone must prevent another admission.
+    initial_hourly_limit = 3 if token_rollover else 1
+    token_reservation = 8192
     settings = PulseSettings(enabled=True, spontaneous_rate=1,
         check_interval_seconds=0.02, refractory_seconds=0.05,
-        max_background_pulses_per_hour=1, max_propagation_depth=0,
+        max_background_pulses_per_hour=initial_hourly_limit, max_propagation_depth=0,
+        max_background_provider_tokens_per_hour=token_reservation if token_rollover else None,
+        background_provider_token_reservation=token_reservation,
         max_background_main_model_rounds_per_turn=8 if mode == "means-registration" else 4)
     options = dict(pulse=settings, model_factory=factory, posture=True,
                    allow_workspace_actions=True, auto_apply_edits=True)
@@ -439,7 +446,14 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             pause(client, True)
             assert not any((row.get("reportedArtifact") or {}).get("artifactId")
                            == original_artifact["id"] for row in view(client, "home")["messages"])
-            assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+            status = client.get("/api/pulse").json()
+            assert status["budget"]["remaining"] == (2 if token_rollover else 0)
+            if token_rollover:
+                tokens = status["providerTokenBudget"]
+                assert tokens["limit"] == tokens["reservationPerAdmission"] == token_reservation
+                assert tokens["trackedAdmissions"] == 1
+                assert tokens["charged"] >= token_reservation
+                assert tokens["remaining"] == 0
             root, = runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
             assert root.metadata["context_pulse"] == "reentry"
             eventually(lambda: pages.pulse_status()["pendingContinuationsByPage"],
@@ -453,7 +467,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 # The rolling-window case keeps the original hourly limit.
                 calls_before_hold = len(wire_calls)
                 stack.close()
-                hourly_limit = 1 if rolling_window else 2
+                hourly_limit = initial_hourly_limit if rolling_window else 2
                 options = {**options, "pulse": replace(settings,
                     max_background_pulses_per_hour=hourly_limit, spontaneous_rate=0)}
                 if rolling_window:
@@ -470,7 +484,14 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                     only_root, = runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
                     assert only_root.id == root.id and only_root.created_at == root.created_at
                     budget = client.get("/api/pulse").json()["budget"]
-                    assert (budget["limit"], budget["used"], budget["remaining"]) == (1, 1, 0)
+                    assert (budget["limit"], budget["used"], budget["remaining"]) == (
+                        hourly_limit, 1, hourly_limit - 1)
+                    if token_rollover:
+                        tokens = client.get("/api/pulse").json()["providerTokenBudget"]
+                        assert tokens["limit"] == tokens["reservationPerAdmission"] == token_reservation
+                        assert tokens["trackedAdmissions"] == 1
+                        assert tokens["charged"] >= token_reservation
+                        assert tokens["remaining"] == 0
                     assert len(wire_calls) == calls_before_hold
                     assert (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns == original_mtime
                     assert not any((row.get("reportedArtifact") or {}).get("artifactId")
@@ -496,7 +517,16 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 assert retained.status.value == "queued"
                 budget = client.get("/api/pulse").json()["budget"]
                 assert (budget["limit"], budget["used"], budget["remaining"]) == (
-                    hourly_limit, hourly_limit, 0)
+                    hourly_limit, 1 if token_rollover else hourly_limit,
+                    hourly_limit - 1 if token_rollover else 0)
+                if token_rollover:
+                    tokens = client.get("/api/pulse").json()["providerTokenBudget"]
+                    # The old terminal root aged out. Only the queued child
+                    # is a future liability; it has not executed while paused.
+                    assert tokens["limit"] == tokens["reservationPerAdmission"] == token_reservation
+                    assert tokens["trackedAdmissions"] == 1
+                    assert tokens["charged"] == tokens["unaccountedReservations"] == token_reservation
+                    assert tokens["remaining"] == tokens["accountedTokens"] == 0
                 if rolling_window:
                     assert retained.created_at > root.created_at + timedelta(hours=1)
                 # Several scheduler checks while held must not dispatch the
@@ -538,7 +568,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 assert child.center_id == impulse.center_id
             assert impulse.content is None
             assert impulse.center_id == pages._front(work).center_id
-            assert client.get("/api/pulse").json()["budget"]["remaining"] == 0
+            assert client.get("/api/pulse").json()["budget"]["remaining"] == (2 if token_rollover else 0)
         else:
             assert client.get("/api/pulse").json()["paused"]
             assert not runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
@@ -598,7 +628,13 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         runtime = pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"]
-        assert client.get("/api/pulse").json()["budget"]["remaining"] == (0 if background else 1)
+        status = client.get("/api/pulse").json()
+        assert status["budget"]["remaining"] == (2 if token_rollover else 0 if background else 1)
+        if token_rollover:
+            tokens = status["providerTokenBudget"]
+            assert tokens["limit"] == tokens["reservationPerAdmission"] == token_reservation
+            assert tokens["trackedAdmissions"] == 1
+            # No new grant or enlarged cap was required for the resumed Work.
         assert pages.artifacts.read(work, artifact["id"])["content"] == expected_file
         if means:
             assert pages.artifacts.read(source, selected_source["id"])["content"] == source_contents[selected_source["path"]]
