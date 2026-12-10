@@ -115,7 +115,7 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
                     assert receipt["status"] == "succeeded", receipt
                     source_text = receipt["output"]["content"]
                     assert source_text == "Approved evidence.\n"
-                    source_review_receipts.append((scope.turn_id, source_text))
+                    source_review_receipts.append(source_text)
                     return MaterialFixture.response(
                         "FOREGROUND_DONE: " + task + "\n" + source_text)
             elif "ACTIVE_SOURCE_CREATE" in task:
@@ -159,6 +159,14 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
         response = client.post(f"/api/pages/{work}/messages", json={"content": content})
         assert response.status_code == 202, response.text
         return reply(client, work, "FOREGROUND_DONE: " + content)
+
+    def pinned_reads(client, work):
+        pages = client.app.state.pages
+        scope = pages.execution._scope(work).session_scope()
+        return pages.runtime.kernel_service.store.actions_for_session(
+            scope, tool_name="read_file",
+            argument_matches={"path": "active-approved.md", "expected_digest": original["sha256"]},
+        )
 
     def pulse_state(client):
         response = client.get("/api/pulse")
@@ -241,7 +249,15 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
                 assert background_requests == 2
                 assert not release.is_set()
             assert len(source_review_receipts) == count
-            assert len({turn for turn, _ in source_review_receipts}) == count
+            # The model factory is session-scoped, not turn-scoped.
+            # Read actual durable Kernel receipts outside the timed loop.
+            reads = pinned_reads(client, source)
+            assert len(reads) == count
+            assert all(row.status.value == "succeeded" and row.result_delivered for row in reads)
+            read_ids = {row.action_request_id for row in reads}
+            turn_ids = {row.scope.turn_id for row in reads}
+            assert len(read_ids) == count
+            assert len(turn_ids) == count and "" not in turn_ids
             sample = min(20, max(1, count // 4))
             for label, times in (
                 ("early", review_durations[:sample]),
@@ -311,6 +327,10 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
         assert client.get(f"/api/pages/{destination}/artifacts/{output['id']}/download").content == (
             b"# Delivered\nVerified evidence from the approved version.\n")
         assert client.get(f"/api/pages/{source}/artifacts/{approved['id']}/download").content == b"Approved evidence.\n"
+        restored_reads = pinned_reads(client, source)
+        assert {row.action_request_id for row in restored_reads} == read_ids
+        assert {row.scope.turn_id for row in restored_reads} == turn_ids
+        assert all(row.status.value == "succeeded" and row.result_delivered for row in restored_reads)
         send(client, destination, "Continue after cold restart while paused.")
         third = prepare_work(client, "Follow-on from prior delivery", destination, destination_message)
         assert background_requests == 2
