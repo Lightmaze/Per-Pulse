@@ -396,21 +396,42 @@ def test_directory_cursor_continues_after_bounded_scan_of_protected_entries(tmp_
             (root / f"hidden-{index}.pem").write_text("Do not list", encoding="utf-8")
         (root / "visible.txt").write_text("Can be reached", encoding="utf-8")
         page = client.get("/api/workspace/files", headers=identity).json()
-        # Cursors are base64, not encryption. A page scanning only protected
-        # entries must not leak an internal filename through its resume token.
-        first_cursor = page["nextCursor"]
-        assert first_cursor
-        decoded = base64.urlsafe_b64decode(first_cursor + "=" * (-len(first_cursor) % 4))
-        assert b"hidden-" not in decoded
-        assert json.loads(decoded)["v"] == 1
-        found = [row["name"] for row in page["entries"]]
+        # Native directory enumeration has no creation-order guarantee.
+        # Inspect every continuation, including at least one all-protected
+        # page (seven protected entries, one visible entry, a scan bound of three).
+        found = []
+        protected_only_pages = 0
+        seen_cursors = set()
+        assert page["nextCursor"]
         for _ in range(8):
-            if not page["nextCursor"]:
+            names = [row["name"] for row in page["entries"]]
+            found.extend(names)
+            cursor = page["nextCursor"]
+            if not cursor:
                 break
+            assert cursor not in seen_cursors
+            seen_cursors.add(cursor)
+            # Cursors are base64, not encryption. Neither kind of cursor
+            # may expose any protected filename.
+            decoded = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+            assert b"hidden-" not in decoded
+            value = json.loads(decoded)
+            if not names:
+                protected_only_pages += 1
+                assert value["v"] == 1
+                assert "after" not in value
+            else:
+                assert value["v"] == 2
+                assert value["after"] in names
             response = client.get("/api/workspace/files",
-                                  params={"cursor": page["nextCursor"]}, headers=identity)
+                                  params={"cursor": cursor}, headers=identity)
             assert response.status_code == 200, response.text
             page = response.json()
-            found.extend(row["name"] for row in page["entries"])
+        assert protected_only_pages >= 1
         assert found == ["visible.txt"]
+        assert page["nextCursor"] is None
         assert page["truncated"] is False
+        preview = client.get("/api/workspace/files/content",
+                             params={"path": "visible.txt"}, headers=identity)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["content"] == "Can be reached"
