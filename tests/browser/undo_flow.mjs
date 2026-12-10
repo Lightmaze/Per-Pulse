@@ -165,10 +165,21 @@ try {
   const observationUrl = base + '/api/pages/' + encodeURIComponent(launchId);
   let releaseObservation, observationStarted = false;
   const observationGate = new Promise(done => { releaseObservation = done; });
+  const observationFailures = [];
   const holdObservation = async route => {
-    observationStarted = true;
-    await observationGate;
-    await route.continue();
+    // Buffer native observations before holding their delivery. The workspace
+    // may abort a superseded poll while the gate is closed.
+    const request = route.request();
+    try {
+      const response = await route.fetch({ timeout: 15000 });
+      const body = await response.body();
+      observationStarted = true;
+      await observationGate;
+      await route.fulfill({ response, body });
+    } catch (error) {
+      // Only an actual canceled browser request may lose its response.
+      if (!request.failure()) observationFailures.push(error);
+    }
   };
   const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
   try {
@@ -201,7 +212,10 @@ try {
     checks.push('a delayed successful Undo closes only its own preview and leaves the next Work result open before page refresh');
   } finally {
     releaseObservation();
-    await page.unroute(observationUrl, holdObservation);
+    // Drain every active handler before starting the next file operation.
+    // No other route is registered at this point (heldUndo was released).
+    await page.unrouteAll({ behavior: 'wait' });
+    if (observationFailures.length) throw observationFailures[0];
   }
 
   // A successful Undo also closes its own preview. A real response already
