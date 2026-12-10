@@ -4731,25 +4731,23 @@ class HarnessStore:
             "UPDATE sessions SET cursor = ?, revision = revision + 1, updated_at = ? WHERE session_id = ?",
             (seq, now, draft.scope.session_id),
         )
-        # Distinct sequence numbers in the retained range give an upper bound,
-        # not necessarily an exact count: the cursor can be ahead of the last
-        # retained event. Below the limit there is nothing to evict. Above it,
-        # use the actual row count to preserve the existing retention semantics.
-        count = seq - int(session["retained_from"]) + 1
-        if count > self.max_events_per_session:
-            count = int(
-                self._db.execute(
-                    "SELECT COUNT(*) AS count FROM events WHERE session_id = ?",
-                    (draft.scope.session_id,),
-                ).fetchone()["count"]
-            )
-        if count > self.max_events_per_session:
-            overflow = count - self.max_events_per_session
-            self._db.execute(
-                """DELETE FROM events WHERE event_id IN
-                (SELECT event_id FROM events WHERE session_id = ? ORDER BY seq ASC LIMIT ?)""",
-                (draft.scope.session_id, overflow),
-            )
+        # The sequence span is only an upper bound on retained rows. Once
+        # it crosses the limit, find the oldest of the newest N rows through
+        # the existing session/seq index and delete only older rows. This
+        # preserves exact row-count retention even when the cursor is ahead
+        # or a caller reopens with a smaller limit, without a separate count
+        # and event-id lookup on every append in a long-running Work.
+        if seq - int(session["retained_from"]) + 1 > self.max_events_per_session:
+            deleted = self._db.execute(
+                """DELETE FROM events WHERE session_id = ? AND seq <
+                (SELECT seq FROM events WHERE session_id = ?
+                 ORDER BY seq DESC LIMIT 1 OFFSET ?)""",
+                (draft.scope.session_id, draft.scope.session_id,
+                 self.max_events_per_session - 1),
+            ).rowcount
+        else:
+            deleted = 0
+        if deleted:
             retained = self._db.execute(
                 "SELECT MIN(seq) AS retained FROM events WHERE session_id = ?",
                 (draft.scope.session_id,),

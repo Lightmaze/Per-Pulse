@@ -298,3 +298,44 @@ def test_action_claim_reuses_validated_snapshot_but_rechecks_other_work(
             ).fetchone()[0] == ActionStatus.INTENT.value
     finally:
         store.close()
+
+
+def test_retention_range_is_scoped_and_keeps_exact_newest_rows_after_limit_change(tmp_path):
+    path = tmp_path / "kernel.db"
+    scope = _scope("t1")
+    sibling = HarnessScope("world", "subject", "sibling", 0, "owner",
+                           context_id="other-work", turn_id="t1")
+    with HarnessStore(path, max_events_per_session=32) as store:
+        for work in (scope, sibling):
+            store.create_session(work)
+            store.create_turn(work, "Read the source")
+        for index in range(24):
+            for work in (scope, sibling):
+                store.append_transcript(work, role="user", content=f"Source {index}",
+                                        item_id=f"{work.session_id}-source-{index}")
+        other = store.replay(sibling, limit=32)
+        assert len(other.events) == 24
+
+    with HarnessStore(path, max_events_per_session=8) as store:
+        # Changing the limit can require evicting many rows at once. The
+        # sibling must not lose its observer rows just because this Work runs.
+        store.append_transcript(scope, role="assistant", content="Finished",
+                                item_id="result")
+        page = store.replay(scope, limit=8)
+        assert page.gap and page.retained_from == 18
+        assert [event.seq for event in page.events] == list(range(18, 26))
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT COUNT(*) FROM events WHERE session_id = ?",
+                              (sibling.session_id,)).fetchone()[0] == 24
+        assert len(store.transcript_rows(scope)) == 25
+        assert len(store.transcript_rows(sibling)) == 24
+
+    with HarnessStore(path, max_events_per_session=8) as store:
+        store.append_transcript(scope, role="assistant", content="Continued",
+                                item_id="next-result")
+        page = store.replay(scope, limit=8)
+        assert page.retained_from == 19
+        assert [event.seq for event in page.events] == list(range(19, 27))
+        assert [row["content"] for row in store.transcript_rows(scope)] == [
+            *(f"Source {index}" for index in range(24)), "Finished", "Continued",
+        ]
