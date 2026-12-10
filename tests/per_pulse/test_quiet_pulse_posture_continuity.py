@@ -260,17 +260,27 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     options = dict(pulse=settings, model_factory=factory, posture=True,
                    allow_workspace_actions=True, auto_apply_edits=True)
 
-    # Move only the native application's wall-clock aliases, after shutting
-    # down the World. The causal timestamp factories, admission, lease,
-    # scheduling and provider accounting clocks see the same offset.
-    # Keep elapsed-time waits and external libraries on the real clock.
+    # Shift native application wall time only after shutting down the World.
+    # All timestamps returned by the test clock remain genuine datetime values;
+    # the shutdown evidence contract intentionally checks their exact type.
+    # Physical elapsed-time waits and external libraries keep their real clocks.
     clock_offset = timedelta(0)
 
     class ClockType(type):
         def __instancecheck__(cls, value):
             return isinstance(value, datetime)
 
-    class WorldDateTime(datetime, metaclass=ClockType):
+        def __subclasscheck__(cls, value):
+            return issubclass(value, datetime)
+
+        def __call__(cls, *args, **kwargs):
+            return datetime(*args, **kwargs)
+
+        def __getattr__(cls, name):
+            # Parsing and constructors must not introduce a fake datetime type.
+            return getattr(datetime, name)
+
+    class WorldDateTime(metaclass=ClockType):
         @classmethod
         def now(cls, tz=None):
             return datetime.now(tz) + clock_offset
@@ -280,14 +290,37 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             return datetime.utcnow() + clock_offset
 
     def advance_world_clock(offset):
+        from datetime import timezone
+
+        from pulse_system.core.runtime import shutdown
+
         nonlocal clock_offset
         assert offset > clock_offset
         clock_offset = offset
         for name, module in tuple(sys.modules.items()):
-            if (module is not None
+            if (module is not None and module is not shutdown
                     and name.split(".", 1)[0] in {"pulse_system", "pulse_harness", "per_pulse"}
                     and vars(module).get("datetime") is datetime):
                 monkeypatch.setattr(module, "datetime", WorldDateTime)
+
+        # Unlike the other clock aliases, shutdown.datetime is also the exact
+        # type authority for persisted evidence. Use its existing injectable UTC
+        # clocks, including the defaults captured by imported callers, rather
+        # than replacing that authority or relaxing the validator.
+        def shifted_utc_now():
+            return WorldDateTime.now(timezone.utc)
+
+        monkeypatch.setattr(shutdown, "_utc_now", shifted_utc_now)
+        for function in (shutdown.component_report, shutdown.ShutdownReportBuilder.__init__):
+            defaults = function.__kwdefaults__
+            assert defaults is not None and "utc_clock" in defaults
+            monkeypatch.setattr(function, "__kwdefaults__",
+                                {**defaults, "utc_clock": shifted_utc_now})
+        observed = shifted_utc_now()
+        assert shutdown.datetime is datetime
+        assert type(observed) is datetime
+        assert type(WorldDateTime.fromisoformat(observed.isoformat())) is datetime
+        assert shutdown._aware_utc(observed, "fixture_clock") == observed
 
     def pause(client, paused):
         response = client.patch("/api/pulse", json={"paused": paused})
