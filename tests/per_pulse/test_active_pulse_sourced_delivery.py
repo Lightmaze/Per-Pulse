@@ -14,6 +14,7 @@ import time
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
 
 from material_fixture import MaterialFixture
 from per_pulse.app import create_app
@@ -22,7 +23,15 @@ from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapte
 from test_pulse_integration import client_for, eventually, page, view
 
 
-def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, monkeypatch):
+# The existing long-work workflow runs this file with 200 turns. Compare
+# cache reuse against the same translator without memoization, without
+# changing the workflow shared with the other runtime branch.
+@pytest.mark.parametrize(
+    "reuse_wire",
+    [True, False] if int(os.environ.get("PER_PULSE_ACTIVE_WORK_TURNS", "12")) >= 200 else [True],
+    ids=lambda enabled: "cached" if enabled else "uncached",
+)
+def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, monkeypatch, reuse_wire):
     monkeypatch.setenv("PER_PULSE_ACTIVE_WORK_FIXTURE_KEY", "explicit-synthetic-credential")
     blocked = threading.Event()
     release = threading.Event()
@@ -37,6 +46,8 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
     follow_on_outcomes = []
     follow_on_source = {}
     source_review_receipts = []
+    measure_wire = False
+    wire_samples = []
     count = int(os.environ.get("PER_PULSE_ACTIVE_WORK_TURNS", "12"))
     assert count >= 2
     # The long Work performs a real pinned read per revision. Keep the
@@ -132,11 +143,37 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
             name, arguments = plan[len(results)]
             return MaterialFixture.response(tool=name, arguments=arguments, sequence=len(results))
 
-        return ChatHTTPModelAdapter(
+        adapter = ChatHTTPModelAdapter(
             ChatHTTPConfig("https://fixture.invalid/chat/completions", "active-work-fixture",
                            credential_env="PER_PULSE_ACTIVE_WORK_FIXTURE_KEY", max_retries=0),
             transport=httpx.MockTransport(respond),
         )
+        cache = adapter._short_assistant_tool_wire
+        if not reuse_wire:
+            # Bypass only the candidate's assistant-envelope cache. The
+            # translator, tool-result cache, authority and transport are identical.
+            def uncached(*args):
+                return cache.__wrapped__(*args)
+
+            uncached.cache_clear = cache.cache_clear
+            monkeypatch.setattr(adapter, "_short_assistant_tool_wire", uncached)
+
+        request_body = adapter.request_body
+
+        def measured_body(request):
+            if not measure_wire:
+                return request_body(request)
+            before = cache.cache_info()
+            began = time.perf_counter_ns()
+            body = request_body(request)
+            elapsed = time.perf_counter_ns() - began
+            after = cache.cache_info()
+            with lock:
+                wire_samples.append((elapsed, after.hits - before.hits, after.misses - before.misses))
+            return body
+
+        monkeypatch.setattr(adapter, "request_body", measured_body)
+        return adapter
 
     settings = PulseSettings(
         enabled=True, spontaneous_rate=1, check_interval_seconds=0.02,
@@ -235,11 +272,19 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
             assert admitted[0].status.value == "running"
             started = time.perf_counter()
             review_durations = []
+            wire_durations = []
+            measure_wire = True
             for index in range(count):
+                with lock:
+                    wire_start = len(wire_samples)
                 revision = f"ACTIVE_SOURCE_REVIEW {index + 1}."
                 revision_started = time.perf_counter()
                 reviewed = send(client, source, revision)
                 review_durations.append(time.perf_counter() - revision_started)
+                with lock:
+                    turn_wire = wire_samples[wire_start:]
+                assert turn_wire, "Expected native provider request construction"
+                wire_durations.append(sum(item[0] for item in turn_wire) / 1_000_000)
                 assert any(
                     message["role"] == "assistant"
                     and message["content"].strip() == (
@@ -248,6 +293,7 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
                 )
                 assert background_requests == 2
                 assert not release.is_set()
+            measure_wire = False
             assert len(source_review_receipts) == count
             # The model factory is session-scoped, not turn-scoped.
             # Read actual durable Kernel receipts outside the timed loop.
@@ -269,6 +315,20 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
                     f"max={max(times):.3f}s",
                     flush=True,
                 )
+            if count >= 200:
+                # Observations, not wall-clock pass/fail thresholds. A full
+                # source/receipt/ownership journey must succeed in both modes.
+                print("Active Pulse assistant wire A/B " + json.dumps({
+                    "mode": "cached" if reuse_wire else "uncached",
+                    "turns": count,
+                    "requests": len(wire_samples),
+                    "cache_hits": sum(item[1] for item in wire_samples),
+                    "cache_misses": sum(item[2] for item in wire_samples),
+                    "request_body_early_median_ms": statistics.median(wire_durations[:sample]),
+                    "request_body_late_median_ms": statistics.median(wire_durations[-sample:]),
+                    "request_body_total_ms": sum(wire_durations),
+                    "foreground_total_seconds": sum(review_durations),
+                }, sort_keys=True), flush=True)
             delivery_started = time.perf_counter()
             sent = client.post(f"/api/pages/{destination}/messages",
                                json={"content": "ACTIVE_TARGET_DELIVER"})
