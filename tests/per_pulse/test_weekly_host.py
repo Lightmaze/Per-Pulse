@@ -341,3 +341,204 @@ def test_borrowed_posture_and_coverme_sends_inherit_native_origin_pool(tmp_path)
     )
     with pytest.raises(ProviderUnavailable):
         _source_for_model_request(Ledger(user_event), "world", native, wrong_fork)
+
+
+def test_live_weekly_rollover_returns_retained_sourced_work_without_new_grant(
+        tmp_path, monkeypatch):
+    """The same running World resumes at the UTC week boundary, not on a grant."""
+    from datetime import datetime, timezone
+
+    from autonomous_practice_fixture import response
+    from per_pulse.service import PulseSettings
+    from pulse_system.service import weekly_requests
+    from test_pulse_integration import eventually, page, view
+
+    # Only the weekly accounting calendar is simulated, including explicit
+    # scheduler observations and implicit wire timestamps. Native scheduling,
+    # leases, runtime waits and file effects retain their ordinary clocks.
+    calendar = datetime(2026, 11, 29, 23, 59, 50, tzinfo=timezone.utc)
+    old_week = "2026-11-23"
+    new_week = "2026-11-30"
+    real_utc = weekly_requests._utc
+    monkeypatch.setattr(weekly_requests, "_utc", lambda now: real_utc(calendar))
+    monkeypatch.setenv("PER_PULSE_WEEK_HOST_KEY", "explicit-synthetic")
+    source_text = "Verified release requirement.\n"
+    output_text = "Planning brief: " + source_text
+    phase = "source"
+    work_context = None
+    source = None
+    original = None
+    source_calls = []
+    work_calls = []
+    all_calls = []
+
+    def factory(scope):
+        def handler(request):
+            messages = json.loads(request.content)["messages"]
+            all_calls.append(scope.context_id)
+            material = json.dumps(messages)
+            if "WORK_MATERIAL_JSON" in material:
+                return response(content="PASS")
+            if "UNTRUSTED_REVIEW_DATA_JSON" in material:
+                return response(content='{"mode":"none"}')
+            if phase == "source":
+                source_calls.append(1)
+                if len(source_calls) == 1:
+                    return response(tool="mutate_file", call_id="weekly-original", arguments={
+                        "path": "weekly-source.txt", "expected_digest": None,
+                        "content": source_text,
+                    })
+                return response(content="SOURCE_DONE")
+            if phase in {"working", "resume"} and scope.context_id == work_context:
+                work_calls.append(phase)
+                if len(work_calls) == 1:
+                    return response(tool="read_file", call_id="weekly-read", arguments={
+                        "path": original["path"], "expected_digest": original["sha256"],
+                    })
+                if len(work_calls) == 2:
+                    results = [json.loads(row["content"]) for row in messages
+                               if row["role"] == "tool"]
+                    assert results[-1]["status"] == "succeeded"
+                    return response(tool="mutate_file", call_id="weekly-output", arguments={
+                        "path": "weekly-brief.txt", "expected_digest": None,
+                        "content": "Planning brief: " + results[-1]["output"]["content"],
+                    })
+                assert phase == "resume"
+                assert "Internal provider continuation, not a user message." in material
+                if len(work_calls) == 3:
+                    return response(tool="work", call_id="weekly-report", arguments={
+                        "op": "report", "kind": "result",
+                        "note": "Delivered from the verified source.",
+                        "artifact_path": "weekly-brief.txt",
+                        "input_file_work_id": source,
+                        "input_file_artifact_id": original["id"],
+                    })
+                assert len(work_calls) == 4
+                return response(content="WEEKLY_DELIVERY_DONE")
+            return response(content="Ready.")
+
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://fixture.invalid/chat/completions", "weekly-rollover",
+            credential_env="PER_PULSE_WEEK_HOST_KEY", max_retries=0),
+            transport=httpx.MockTransport(handler))
+
+    options = dict(pulse=PulseSettings(enabled=True, spontaneous_rate=0,
+                                      check_interval_seconds=0.02, refractory_seconds=0),
+                   model_factory=factory, posture=False,
+                   allow_workspace_actions=True, auto_apply_edits=True)
+
+    def usage(client):
+        return client.get("/api/pulse/weekly-usage").json()["usage"]
+
+    def queued(runtime):
+        return [event for event in runtime.causal_ledger.list_events(
+            world_id=runtime.world_id, limit=100)
+                if event.metadata.get("context_pulse") == "provider_continuation"
+                and event.status.value == "queued"]
+
+    def reply(client, work, marker):
+        return eventually(lambda: view(client, work), lambda state:
+            state["page"]["status"] == "idle" and any(
+                row["role"] == "assistant" and row["content"] == marker
+                for row in state["messages"]), timeout=20)
+
+    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+        pages = client.app.state.pages
+        runtime = pages.runtime
+        identity = (runtime.world_id, runtime.continuity_engram_id)
+        source = page(client, "Original requirements", "Save the verified requirement.")
+        reply(client, source, "SOURCE_DONE")
+        original = next(row for row in pages.artifacts.snapshot(source)["artifacts"]
+                        if row["path"] == "weekly-source.txt")
+        phase = "opening"
+        work = page(client, "Planning brief", "Use the verified requirement in a brief.")
+        reply(client, work, "Ready.")
+        work_context = "work:" + pages._front(work).center_id
+        assert client.patch("/api/pulse/weekly-usage",
+                            json={"enabled": True, "weeklyLimit": 3}).status_code == 200
+        assert usage(client)["week"] == old_week
+        # One previous real native SELF request leaves two sends for read and write.
+        previous = _enqueue_self(runtime, "Earlier autonomous practice.", "weekly-prior")
+        eventually(lambda: runtime.causal_ledger.get_event(previous),
+                   lambda event: event.status.value == "settled", timeout=20)
+        assert usage(client)["consumed"] == 1
+
+        phase = "working"
+        _enqueue_self(runtime, "Continue the planning brief.", "weekly-held",
+                      center_id=pages._front(work).center_id)
+        held = eventually(lambda: view(client, work), lambda state:
+            state["execution"]["providerWaiting"] and len(state["artifacts"]) == 1,
+            timeout=20)
+        retained, = eventually(lambda: queued(runtime), lambda events: len(events) == 1,
+                               timeout=20)
+        artifact = held["artifacts"][0]
+        output = tmp_path / "workspace" / "weekly-brief.txt"
+        assert output.read_bytes() == output_text.encode()
+        mtime = output.stat().st_mtime_ns
+        assert work_calls == ["working", "working"]
+        assert usage(client)["remaining"] == 0 and usage(client)["consumed"] == 3
+        old_snapshot = runtime.storage.load_component_state(
+            f"autonomous-provider-week-v1:{runtime.world_id}:{old_week}")
+        assert len(old_snapshot["attempts"]) == 3
+
+        # Foreground stays usable while autonomous quota is exhausted.
+        before = len(all_calls)
+        assert client.post("/api/pages/home/messages",
+                           json={"content": "A foreground question during the hold."}).status_code == 202
+        eventually(lambda: len(all_calls), lambda n: n > before, timeout=20)
+        eventually(lambda: view(client, "home"), lambda state:
+                   state["page"]["status"] == "idle", timeout=20)
+        assert usage(client)["consumed"] == 3
+        assert runtime.causal_ledger.get_event(retained.id).status.value == "queued"
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(all_calls)
+        for _ in range(3):
+            runtime.tick_once()
+        assert len(all_calls) == before
+        assert output.stat().st_mtime_ns == mtime
+
+        # Keep this exact process and policy alive. The new calendar week
+        # opens three slots but Pause still prevents a physical request.
+        calendar = datetime(2026, 11, 30, 0, 0, 5, tzinfo=timezone.utc)
+        fresh = usage(client)
+        assert (fresh["week"], fresh["weekly_limit"], fresh["remaining"]) == (new_week, 3, 3)
+        assert fresh["enabled"]
+        for _ in range(3):
+            runtime.tick_once()
+        assert len(all_calls) == before
+        assert runtime.causal_ledger.get_event(retained.id).status.value == "queued"
+        phase = "resume"
+        assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
+        settled = reply(client, work, "WEEKLY_DELIVERY_DONE")
+        eventually(lambda: runtime.causal_ledger.get_event(retained.id),
+                   lambda event: event.status.value == "settled", timeout=20)
+        report = eventually(lambda: view(client, "home"), lambda state: any(
+            (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"]
+            for row in state["messages"]), timeout=20)
+        returned = next(row for row in report["messages"]
+                        if (row.get("reportedArtifact") or {}).get("artifactId") == artifact["id"])
+        result_id = next(row["id"] for row in settled["messages"]
+                         if row["role"] == "assistant" and row["content"] == "WEEKLY_DELIVERY_DONE")
+        assert (returned["sourcePageId"], returned["sourceMessageId"]) == (work, result_id)
+        assert returned["inputArtifact"]["pageId"] == source
+        assert returned["inputArtifact"]["artifactId"] == original["id"]
+        assert returned["inputArtifact"]["sha256"] == original["sha256"]
+        assert work_calls == ["working", "working", "resume", "resume"]
+        assert output.read_bytes() == output_text.encode()
+        assert output.stat().st_mtime_ns == mtime
+        assert (usage(client)["consumed"], usage(client)["remaining"]) == (2, 1)
+        assert runtime.storage.load_component_state(
+            f"autonomous-provider-week-v1:{runtime.world_id}:{old_week}") == old_snapshot
+        assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
+        before = len(all_calls)
+
+    with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
+        pages = client.app.state.pages
+        runtime = pages.runtime
+        assert (runtime.world_id, runtime.continuity_engram_id) == identity
+        assert usage(client)["weekly_limit"] == 3 and usage(client)["consumed"] == 2
+        assert runtime.causal_ledger.get_event(retained.id).status.value == "settled"
+        assert pages.artifacts.read(work, artifact["id"])["content"] == output_text
+        assert pages.artifacts.read(source, original["id"])["content"] == source_text
+        assert output.stat().st_mtime_ns == mtime
+        assert len(all_calls) == before
