@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 import threading
 import time
 
@@ -35,8 +36,13 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
     target_outcomes = []
     follow_on_outcomes = []
     follow_on_source = {}
+    source_review_receipts = []
     count = int(os.environ.get("PER_PULSE_ACTIVE_WORK_TURNS", "12"))
     assert count >= 2
+    # The long Work performs a real pinned read per revision. Keep the
+    # fixture transport held until foreground delivery, with a finite test
+    # watchdog independent of the application's activity allowance.
+    background_watchdog = 900 if count >= 200 else 300
 
     def factory(scope):
         def respond(request):
@@ -59,7 +65,7 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
             if reading:
                 if ordinal == 2:
                     blocked.set()
-                    if not release.wait(timeout=300):
+                    if not release.wait(timeout=background_watchdog):
                         return httpx.Response(504, text="Synthetic background timeout")
                 if ordinal == 3:
                     second_blocked.set()
@@ -101,6 +107,17 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
                 if len(results) == len(plan):
                     target_outcomes.extend(results)
                     return MaterialFixture.response("TARGET_DONE")
+            elif task.startswith("ACTIVE_SOURCE_REVIEW "):
+                plan = [("read_file", {"path": "active-approved.md",
+                                       "expected_digest": original["sha256"]})]
+                if len(results) == len(plan):
+                    receipt = results[0]
+                    assert receipt["status"] == "succeeded", receipt
+                    source_text = receipt["output"]["content"]
+                    assert source_text == "Approved evidence.\n"
+                    source_review_receipts.append(source_text)
+                    return MaterialFixture.response(
+                        "FOREGROUND_DONE: " + task + "\n" + source_text)
             elif "ACTIVE_SOURCE_CREATE" in task:
                 plan = [
                     ("mutate_file", {"path": "active-draft.md", "expected_digest": None,
@@ -142,6 +159,14 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
         response = client.post(f"/api/pages/{work}/messages", json={"content": content})
         assert response.status_code == 202, response.text
         return reply(client, work, "FOREGROUND_DONE: " + content)
+
+    def pinned_reads(client, work):
+        pages = client.app.state.pages
+        scope = pages.execution._scope(work).session_scope()
+        return pages.runtime.kernel_service.store.actions_for_session(
+            scope, tool_name="read_file",
+            argument_matches={"path": "active-approved.md", "expected_digest": original["sha256"]},
+        )
 
     def pulse_state(client):
         response = client.get("/api/pulse")
@@ -209,8 +234,42 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
             assert admitted[0].center_id == runtime.world.get_task_front(background).center_id
             assert admitted[0].status.value == "running"
             started = time.perf_counter()
+            review_durations = []
             for index in range(count):
-                send(client, source, f"Review revision {index + 1}.")
+                revision = f"ACTIVE_SOURCE_REVIEW {index + 1}."
+                revision_started = time.perf_counter()
+                reviewed = send(client, source, revision)
+                review_durations.append(time.perf_counter() - revision_started)
+                assert any(
+                    message["role"] == "assistant"
+                    and message["content"].strip() == (
+                        "FOREGROUND_DONE: " + revision + "\nApproved evidence.")
+                    for message in reviewed["messages"]
+                )
+                assert background_requests == 2
+                assert not release.is_set()
+            assert len(source_review_receipts) == count
+            # The model factory is session-scoped, not turn-scoped.
+            # Read actual durable Kernel receipts outside the timed loop.
+            reads = pinned_reads(client, source)
+            assert len(reads) == count
+            assert all(row.status.value == "succeeded" and row.result_delivered for row in reads)
+            read_ids = {row.action_request_id for row in reads}
+            turn_ids = {row.scope.turn_id for row in reads}
+            assert len(read_ids) == count
+            assert len(turn_ids) == count and "" not in turn_ids
+            sample = min(20, max(1, count // 4))
+            for label, times in (
+                ("early", review_durations[:sample]),
+                ("late", review_durations[-sample:]),
+            ):
+                print(
+                    f"Active Pulse {label} {sample} pinned-source follow-ups: "
+                    f"median={statistics.median(times):.3f}s; "
+                    f"max={max(times):.3f}s",
+                    flush=True,
+                )
+            delivery_started = time.perf_counter()
             sent = client.post(f"/api/pages/{destination}/messages",
                                json={"content": "ACTIVE_TARGET_DELIVER"})
             assert sent.status_code == 202, sent.text
@@ -239,6 +298,8 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
             assert runtime.causal_ledger.get_event(admitted[0].id).status.value == "running"
             assert len(runtime.storage.list_engrams()) == 1
             assert runtime.world.get_task_front(destination).focal_engram_id == subject
+            print(f"Active Pulse sourced delivery after {count} pinned-source follow-ups: "
+                  f"{time.perf_counter() - delivery_started:.3f}s", flush=True)
             print(f"Active Pulse: {count} foreground follow-ups and sourced file delivered "
                   f"in {time.perf_counter() - started:.3f}s before background release.", flush=True)
             pause(client, True)
@@ -266,6 +327,10 @@ def test_long_foreground_delivery_during_an_active_background_pulse(tmp_path, mo
         assert client.get(f"/api/pages/{destination}/artifacts/{output['id']}/download").content == (
             b"# Delivered\nVerified evidence from the approved version.\n")
         assert client.get(f"/api/pages/{source}/artifacts/{approved['id']}/download").content == b"Approved evidence.\n"
+        restored_reads = pinned_reads(client, source)
+        assert {row.action_request_id for row in restored_reads} == read_ids
+        assert {row.scope.turn_id for row in restored_reads} == turn_ids
+        assert all(row.status.value == "succeeded" and row.result_delivered for row in restored_reads)
         send(client, destination, "Continue after cold restart while paused.")
         third = prepare_work(client, "Follow-on from prior delivery", destination, destination_message)
         assert background_requests == 2
