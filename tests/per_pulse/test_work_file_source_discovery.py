@@ -227,6 +227,20 @@ def test_prior_work_file_receipts_drive_a_real_follow_on_file_after_restart(tmp_
             if (index + 1) % 20 == 0:
                 print(f"Native Work through follow-up {index + 1}: "
                       f"last 20 median={statistics.median(durations[-20:]):.3f}s", flush=True)
+        if turn_count >= 200:
+            # This journey crosses the default observer retention boundary.
+            # Old file receipts must still drive the later sourced Work.
+            kernel = first.runtime.kernel_service.store
+            scope = first.execution._scope(source_id).session_scope()
+            retained = kernel.replay(scope, limit=kernel.max_events_per_session)
+            assert retained.gap
+            assert len(retained.events) == kernel.max_events_per_session
+            assert retained.events[0].seq == retained.retained_from
+            assert [event.seq for event in retained.events] == list(range(
+                retained.retained_from, retained.retained_from + len(retained.events),
+            ))
+            print(f"Native Work observer retention: {retained.retained_from=} "
+                  f"rows={len(retained.events)}", flush=True)
         # A cursor issued by an older version could point to a successful read.
         # Keep its real identity to check compatibility after reopening.
         recent_read, = first.runtime.kernel_service.store.actions_for_session(
