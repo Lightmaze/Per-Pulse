@@ -312,7 +312,7 @@ def test_retention_range_is_scoped_and_keeps_exact_newest_rows_after_limit_chang
         for index in range(24):
             for work in (scope, sibling):
                 store.append_transcript(work, role="user", content=f"Source {index}",
-                                        item_id=f"source-{index}")
+                                        item_id=f"{work.session_id}-source-{index}")
         other = store.replay(sibling, limit=32)
         assert len(other.events) == 24
 
