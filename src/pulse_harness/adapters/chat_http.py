@@ -90,6 +90,46 @@ def _google_tool_metadata(extra: Any) -> dict[str, Any]:
     return {"google": {"thought_signature": signature}}
 
 
+def _assistant_tool_wire(content: str, count: int, profile: str) -> tuple[
+    str | None, tuple[tuple[str, str, str, str | None], ...], str | None
+]:
+    """Translate a completed tool envelope into immutable wire values.
+
+    The caller checks current Kernel authority on every request. Neither
+    reasoning association nor mutable request objects live in this cache.
+    """
+    try:
+        payload = _decode(content)
+    except ValueError as exc:
+        raise ProviderProtocolError("invalid assistant tool transcript") from exc
+    if (not isinstance(payload, dict) or set(payload) != {"text", "tool_calls"}
+            or not isinstance(payload["text"], str) or not isinstance(payload["tool_calls"], list)
+            or len(payload["tool_calls"]) != count):
+        raise ProviderProtocolError("invalid assistant tool transcript")
+    calls = []
+    details = None
+    for call in payload["tool_calls"]:
+        if (not isinstance(call, dict) or not isinstance(call.get("tool_call_id"), str)
+                or not isinstance(call.get("name"), str) or not isinstance(call.get("arguments"), dict)):
+            raise ProviderProtocolError("invalid assistant tool transcript")
+        arguments = _json(call["arguments"])
+        signature = None
+        if profile == "gemini":
+            metadata = _google_tool_metadata(call.get("provider_metadata"))
+            if metadata:
+                signature = metadata["google"]["thought_signature"]
+        if profile == "openrouter":
+            metadata = call.get("provider_metadata", {}).get("openrouter", {})
+            if "reasoning_details" in metadata:
+                if not isinstance(metadata["reasoning_details"], list):
+                    raise ProviderProtocolError("retained reasoning_details must be an array")
+                # Keep the last supplied details, as before. Store only text;
+                # reconstruct the opaque nested objects for each request.
+                details = json.dumps(metadata["reasoning_details"], ensure_ascii=False, separators=(",", ":"))
+        calls.append((call["tool_call_id"], call["name"], arguments, signature))
+    return payload["text"] or None, tuple(calls), details
+
+
 def _append_reasoning_details(target: list[dict[str, Any]], fragments: Any) -> None:
     """Reassemble adjacent text/summary deltas; keep encrypted blobs opaque.
 
@@ -443,9 +483,11 @@ class ChatHTTPModelAdapter:
         self.images_refused: int | None = None
         self.config = config
         # Each Kernel session owns its adapter. Cache only pure translations of
-        # short tool results, keyed by exact text (not cursor or mutable record).
+        # short tool exchanges, keyed by exact text and validated envelope
+        # count/profile (not cursor or mutable record).
         # Large observations remain uncached; no pixels or authority are cached.
         self._short_tool_result_wire = lru_cache(maxsize=256)(_tool_result_wire)
+        self._short_assistant_tool_wire = lru_cache(maxsize=256)(_assistant_tool_wire)
         self._schemas = _decode(_json(dict(WORKSPACE_SCHEMAS if tool_schemas is None else tool_schemas)))
         self._client = httpx.Client(timeout=config.timeout_seconds, follow_redirects=False,
                                     trust_env=False, transport=transport)
@@ -533,32 +575,18 @@ class ChatHTTPModelAdapter:
                 if type(count) is not int or count < 0:
                     raise ProviderProtocolError("invalid assistant tool-call authority")
                 if count:
-                    try:
-                        payload = _decode(content)
-                    except ValueError as exc:
-                        raise ProviderProtocolError("invalid assistant tool transcript") from exc
-                    if (not isinstance(payload, dict) or set(payload) != {"text", "tool_calls"}
-                            or not isinstance(payload["text"], str) or not isinstance(payload["tool_calls"], list)
-                            or len(payload["tool_calls"]) != count):
-                        raise ProviderProtocolError("invalid assistant tool transcript")
-                    message["content"] = payload["text"] or None
+                    translate = self._short_assistant_tool_wire if len(content) <= 4096 else _assistant_tool_wire
+                    text, calls, details = translate(content, count, profile)
+                    message["content"] = text
                     message["tool_calls"] = []
-                    for call in payload["tool_calls"]:
-                        if (not isinstance(call, dict) or not isinstance(call.get("tool_call_id"), str)
-                                or not isinstance(call.get("name"), str) or not isinstance(call.get("arguments"), dict)):
-                            raise ProviderProtocolError("invalid assistant tool transcript")
-                        message["tool_calls"].append({"id": call["tool_call_id"], "type": "function",
-                            "function": {"name": call["name"], "arguments": _json(call["arguments"])}})
-                        if profile == "gemini":
-                            metadata = _google_tool_metadata(call.get("provider_metadata"))
-                            if metadata:
-                                message["tool_calls"][-1]["extra_content"] = metadata
-                        if profile == "openrouter":
-                            metadata = call.get("provider_metadata", {}).get("openrouter", {})
-                            if "reasoning_details" in metadata:
-                                if not isinstance(metadata["reasoning_details"], list):
-                                    raise ProviderProtocolError("retained reasoning_details must be an array")
-                                message["reasoning_details"] = metadata["reasoning_details"]
+                    for identity, name, arguments, signature in calls:
+                        wire = {"id": identity, "type": "function",
+                                "function": {"name": name, "arguments": arguments}}
+                        if signature is not None:
+                            wire["extra_content"] = {"google": {"thought_signature": signature}}
+                        message["tool_calls"].append(wire)
+                    if details is not None:
+                        message["reasoning_details"] = json.loads(details)
                 if reasoning_field and (reasoning or message.get("tool_calls")):
                     message[reasoning_field] = reasoning
                 reasoning = ""
@@ -648,6 +676,7 @@ class ChatHTTPModelAdapter:
         with self._lock:
             self._closed = True
             self._short_tool_result_wire.cache_clear()
+            self._short_assistant_tool_wire.cache_clear()
             streams = tuple(self._streams)
         for stream in streams:
             stream.close()

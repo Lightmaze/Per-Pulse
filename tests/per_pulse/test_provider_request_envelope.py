@@ -205,3 +205,110 @@ def test_short_tool_result_projection_reuses_exact_text_without_sharing_wire_obj
     finally:
         adapter.close()
     assert adapter._short_tool_result_wire.cache_info().currsize == 0
+
+
+@pytest.mark.parametrize("profile", ["compatible", "openai", "anthropic", "deepseek", "gemini", "openrouter"])
+def test_repeated_assistant_tool_envelope_preserves_exact_wire_and_current_reasoning(monkeypatch, profile):
+    from dataclasses import replace
+    from pulse_harness.adapters import chat_http
+    from pulse_harness.core.errors import ProviderProtocolError
+
+    adapter = ChatHTTPModelAdapter(ChatHTTPConfig(ENDPOINT, "fixture", provider_profile=profile))
+    details = [{"type": "reasoning.encrypted", "data": "opaque==", "index": 0}]
+    call = {"tool_call_id": "read-original", "name": "read_file",
+            "arguments": {"path": "来源.txt", "offset": 0},
+            "provider_metadata": {"google": {"thought_signature": "signature=="},
+                                  "openrouter": {"reasoning_details": details}}}
+    record = {"role": "assistant", "item_id": "same-durable-item", "tool_call_count": 1,
+              "content": json.dumps({"text": "", "tool_calls": [call]}, ensure_ascii=False)}
+    reasoning = {"role": "reasoning", "content": "first reasoning"}
+    request = replace(_request("Read the source."), messages=(reasoning, record))
+    decode = chat_http._decode
+    decoded = []
+
+    def observed(value):
+        decoded.append(value)
+        return decode(value)
+
+    monkeypatch.setattr(chat_http, "_decode", observed)
+    try:
+        first = adapter.request_body(request)
+        expected_call = {"id": "read-original", "type": "function",
+                         "function": {"name": "read_file", "arguments": '{"path":"来源.txt","offset":0}'}}
+        expected = {"role": "assistant", "content": None, "tool_calls": [expected_call]}
+        if profile == "gemini":
+            expected_call["extra_content"] = {"google": {"thought_signature": "signature=="}}
+        if profile == "openrouter":
+            expected["reasoning_details"] = details
+        field = adapter.config.reasoning_wire_field
+        if field:
+            expected[field] = "first reasoning"
+        assert first["messages"] == [expected]
+        wire = adapter._client.build_request("POST", ENDPOINT, json=first).content
+
+        # No request-local object, including provider-specific nested objects,
+        # may become a shared mutable part of a later request.
+        first["messages"][0]["tool_calls"][0]["function"]["arguments"] = "mutated"
+        if profile == "gemini":
+            first["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] = "mutated"
+        if profile == "openrouter":
+            first["messages"][0]["reasoning_details"][0]["data"] = "mutated"
+        warm = adapter.request_body(request)
+        assert adapter._client.build_request("POST", ENDPOINT, json=warm).content == wire
+        assert decoded == [record["content"]]
+
+        reasoning["content"] = "later reasoning"
+        later = adapter.request_body(request)["messages"][0]
+        if field:
+            assert later[field] == "later reasoning"
+        assert decoded == [record["content"]]
+
+        # A cached valid envelope cannot lend authority to plain JSON or to
+        # an incompatible current round count.
+        record["tool_call_count"] = 0
+        plain = adapter.request_body(request)["messages"][0]
+        assert plain["content"] == record["content"] and "tool_calls" not in plain
+        record["tool_call_count"] = 2
+        with pytest.raises(ProviderProtocolError, match="invalid assistant tool transcript"):
+            adapter.request_body(request)
+        record["tool_call_count"] = 1
+        record["content"] = record["content"].replace("来源.txt", "revision.txt")
+        assert "revision.txt" in adapter.request_body(request)["messages"][0]["tool_calls"][0]["function"]["arguments"]
+
+        record["content"] = '{"text":"","text":"duplicate","tool_calls":[]}'
+        with pytest.raises(ProviderProtocolError, match="invalid assistant tool transcript"):
+            adapter.request_body(request)
+        assert adapter._short_assistant_tool_wire.cache_info().currsize == 2
+    finally:
+        adapter.close()
+    assert adapter._short_assistant_tool_wire.cache_info().currsize == 0
+
+
+def test_assistant_tool_wire_cache_is_bounded_and_large_envelopes_are_not_retained():
+    from dataclasses import replace
+
+    adapter = ChatHTTPModelAdapter(ChatHTTPConfig(ENDPOINT, "fixture"))
+    record = {"role": "assistant", "tool_call_count": 1, "content": ""}
+    request = replace(_request("Read the source."), messages=(record,))
+
+    def envelope(path):
+        return json.dumps({"text": "", "tool_calls": [
+            {"tool_call_id": "read", "name": "read_file", "arguments": {"path": path}}]})
+
+    try:
+        for i in range(260):
+            record["content"] = envelope(str(i))
+            adapter.request_body(request)
+        cache = adapter._short_assistant_tool_wire
+        assert cache.cache_info().currsize == 256
+        record["content"] = envelope("0")
+        misses = cache.cache_info().misses
+        adapter.request_body(request)
+        assert cache.cache_info().misses == misses + 1
+        record["content"] = envelope("x" * 5000)
+        info = cache.cache_info()
+        first = adapter.request_body(request)
+        assert adapter.request_body(request) == first
+        assert cache.cache_info() == info
+    finally:
+        adapter.close()
