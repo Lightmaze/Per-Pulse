@@ -7,6 +7,9 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 from __future__ import annotations
 
 import json
+import os
+import statistics
+import time
 
 import httpx
 
@@ -28,6 +31,9 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     stage = {"value": "source"}
     fork_requests, main_requests = [], []
     work_context = None
+    review_artifact = None
+    long_requests = []
+    long_turns = int(os.environ.get("PER_PULSE_LONG_POSTURE_TURNS", "0"))
 
     def factory(scope):
         def respond(request):
@@ -39,9 +45,12 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             delta = {"content": private_reply if stage["value"] == "source"
                      else "Completed synthetic reply."}
             reason = "stop"
-            active = stage["value"] in {"current", "suppressed", "withdrawn"} and scope.context_id == work_context
-            if "WORK_MATERIAL_JSON" in view:
-                if active:
+            active = stage["value"] in {"current", "suppressed", "withdrawn", "long-review"} and scope.context_id == work_context
+            expert_request = "WORK_MATERIAL_JSON" in view
+            if active and stage["value"] == "long-review":
+                long_requests.append((expert_request, len(request.content)))
+            if expert_request:
+                if active and stage["value"] != "long-review":
                     fork_requests.append(view)
                     if (stage["value"] == "suppressed" and lesson in view
                             and '"candidate_response"' not in view
@@ -49,6 +58,19 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                         stage.pop("withdraw_before_admission")()
                 delta = {"content": contribution if active and lesson in view
                          and '"candidate_response"' not in view else "PASS"}
+            elif active and stage["value"] == "long-review":
+                assert review_artifact is not None
+                if not results:
+                    assert contribution in view, "The current lesson must reach the decision before the read"
+                    from material_fixture import MaterialFixture
+                    return MaterialFixture.response(tool="read_file", arguments={
+                        "path": review_artifact["path"],
+                        "expected_digest": review_artifact["sha256"],
+                    })
+                assert len(results) == 1 and results[0]["status"] == "succeeded", results
+                source_bytes = results[0]["output"]["content"]
+                assert source_bytes == "Playable amber preview.\n"
+                delta = {"content": "Reviewed the verified prototype: " + source_bytes}
             elif active:
                 if not results:
                     main_requests.append(view)
@@ -197,6 +219,44 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                            and {"id": record["id"], "revision": record["revision"]}
                                in item["receipt"]["offered_posture_revisions"]
                            for item in suppressed)
+            if state == "current" and long_turns:
+                # Each follow-up reads the actual previously reported artifact.
+                # Keep Posture enabled and measure without a timing threshold.
+                assert long_turns >= 2
+                review_artifact = artifact
+                stage["value"] = "long-review"
+                samples = []
+                for index in range(long_turns):
+                    offset = len(long_requests)
+                    began = time.perf_counter()
+                    sent = pages.send(work_id,
+                        f"Review the interactive onboarding prototype, revision {index + 1}.")
+                    reviewed = activate(pages, work_id, sent["messageId"])
+                    elapsed = time.perf_counter() - began
+                    event = runtime.causal_ledger.get_event(reviewed.result_event_id)
+                    assert event.content.strip() == "Reviewed the verified prototype: Playable amber preview."
+                    calls = long_requests[offset:]
+                    main = [size for expert_call, size in calls if not expert_call]
+                    expert = [size for expert_call, size in calls if expert_call]
+                    assert len(main) >= 2 and expert, calls
+                    samples.append({
+                        "seconds": elapsed, "main_requests": len(main),
+                        "expert_requests": len(expert), "main_bytes": sum(main),
+                        "expert_bytes": sum(expert),
+                    })
+                    if (index + 1) % 20 == 0 or index + 1 == long_turns:
+                        print("Long Posture follow-ups", index + 1,
+                              json.dumps(samples[-20:], sort_keys=True), flush=True)
+                count = min(20, max(1, long_turns // 4))
+                for label, batch in (("early", samples[:count]), ("late", samples[-count:])):
+                    print("Long Posture profile " + json.dumps({
+                        "period": label, "turns": len(batch),
+                        "median_seconds": statistics.median(row["seconds"] for row in batch),
+                        **{key: sum(row[key] for row in batch) for key in (
+                            "main_requests", "expert_requests", "main_bytes", "expert_bytes",
+                        )},
+                    }, sort_keys=True), flush=True)
+                # The original withdrawal and cold reopen assertions follow.
         assert len(main_requests) == 3
     finally:
         pages.runtime.close()
