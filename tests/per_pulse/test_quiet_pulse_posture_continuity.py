@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import datetime, timedelta
 import json
+import sys
 import time
 
 import httpx
@@ -26,9 +28,11 @@ from test_pulse_integration import client_for, eventually, page, view
     "quiet-pulse", "ordinary-followup", "oversized-current", "legacy-foreground",
     "changed-condition", "means-preview", "means-registration",
     "means-registration-bounded", "means-registration-sliced",
+    "means-registration-hourly-rollover",
 ])
 def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch, mode):
-    autonomous_slice = mode == "means-registration-sliced"
+    rolling_window = mode == "means-registration-hourly-rollover"
+    autonomous_slice = mode == "means-registration-sliced" or rolling_window
     bounded_registration = mode == "means-registration-bounded" or autonomous_slice
     means = mode in {"means-preview", "means-registration"} or bounded_registration
     changed_condition = mode in {"changed-condition", "means-registration"} or bounded_registration
@@ -61,6 +65,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
     means_calls = []
     recovery_calls = []
     fixture_errors = []
+    wire_calls = []
     inspection_pages = []
     inspection_message = None
     selected_source = None
@@ -233,6 +238,7 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             return MaterialFixture.response("Ready.")
 
         def checked_respond(request):
+            wire_calls.append(scope.context_id)
             try:
                 return respond(request)
             except Exception as error:
@@ -253,6 +259,68 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
         max_background_main_model_rounds_per_turn=8 if mode == "means-registration" else 4)
     options = dict(pulse=settings, model_factory=factory, posture=True,
                    allow_workspace_actions=True, auto_apply_edits=True)
+
+    # Shift native application wall time only after shutting down the World.
+    # All timestamps returned by the test clock remain genuine datetime values;
+    # the shutdown evidence contract intentionally checks their exact type.
+    # Physical elapsed-time waits and external libraries keep their real clocks.
+    clock_offset = timedelta(0)
+
+    class ClockType(type):
+        def __instancecheck__(cls, value):
+            return isinstance(value, datetime)
+
+        def __subclasscheck__(cls, value):
+            return issubclass(value, datetime)
+
+        def __call__(cls, *args, **kwargs):
+            return datetime(*args, **kwargs)
+
+        def __getattr__(cls, name):
+            # Parsing and constructors must not introduce a fake datetime type.
+            return getattr(datetime, name)
+
+    class WorldDateTime(metaclass=ClockType):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + clock_offset
+
+        @classmethod
+        def utcnow(cls):
+            return datetime.utcnow() + clock_offset
+
+    def advance_world_clock(offset):
+        from datetime import timezone
+
+        from pulse_system.core.runtime import shutdown
+
+        nonlocal clock_offset
+        assert offset > clock_offset
+        clock_offset = offset
+        for name, module in tuple(sys.modules.items()):
+            if (module is not None and module is not shutdown
+                    and name.split(".", 1)[0] in {"pulse_system", "pulse_harness", "per_pulse"}
+                    and vars(module).get("datetime") is datetime):
+                monkeypatch.setattr(module, "datetime", WorldDateTime)
+
+        # Unlike the other clock aliases, shutdown.datetime is also the exact
+        # type authority for persisted evidence. Use its existing injectable UTC
+        # clocks, including the defaults captured by imported callers, rather
+        # than replacing that authority or relaxing the validator.
+        def shifted_utc_now():
+            return WorldDateTime.now(timezone.utc)
+
+        monkeypatch.setattr(shutdown, "_utc_now", shifted_utc_now)
+        for function in (shutdown.component_report, shutdown.ShutdownReportBuilder.__init__):
+            defaults = function.__kwdefaults__
+            assert defaults is not None and "utc_clock" in defaults
+            monkeypatch.setattr(function, "__kwdefaults__",
+                                {**defaults, "utc_clock": shifted_utc_now})
+        observed = shifted_utc_now()
+        assert shutdown.datetime is datetime
+        assert type(observed) is datetime
+        assert type(WorldDateTime.fromisoformat(observed.isoformat())) is datetime
+        assert shutdown._aware_utc(observed, "fixture_clock") == observed
 
     def pause(client, paused):
         response = client.patch("/api/pulse", json={"paused": paused})
@@ -380,12 +448,37 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
             original_user_messages = [row["content"] for row in stopped["messages"] if row["role"] == "user"]
             stage = "recover-delivery"
             if autonomous_slice:
-                # Model rounds remain four. Reopen the same World with one
-                # extra hourly activation; fresh spontaneous reentry is off,
+                # Model rounds remain four. Disable fresh spontaneous reentry
                 # so only the retained causal child can finish this delivery.
+                # The rolling-window case keeps the original hourly limit.
+                calls_before_hold = len(wire_calls)
                 stack.close()
+                hourly_limit = 1 if rolling_window else 2
                 options = {**options, "pulse": replace(settings,
-                    max_background_pulses_per_hour=2, spontaneous_rate=0)}
+                    max_background_pulses_per_hour=hourly_limit, spontaneous_rate=0)}
+                if rolling_window:
+                    advance_world_clock(timedelta(minutes=30))
+                    client = stack.enter_context(TestClient(create_app(tmp_path, **options),
+                                                            base_url="http://localhost"))
+                    pages = client.app.state.pages
+                    runtime = pages.runtime
+                    assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
+                    assert client.get("/api/pulse").json()["paused"]
+                    eventually(lambda: pages.pulse_status()["pendingContinuationsByPage"],
+                               lambda rows: rows == [{"pageId": work, "count": 1}], timeout=20)
+                    time.sleep(0.15)
+                    only_root, = runtime.causal_ledger.list_events(kind="spontaneous", limit=20)
+                    assert only_root.id == root.id and only_root.created_at == root.created_at
+                    budget = client.get("/api/pulse").json()["budget"]
+                    assert (budget["limit"], budget["used"], budget["remaining"]) == (1, 1, 0)
+                    assert len(wire_calls) == calls_before_hold
+                    assert (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns == original_mtime
+                    assert not any((row.get("reportedArtifact") or {}).get("artifactId")
+                                   == original_artifact["id"] for row in view(client, "home")["messages"])
+                    stack.close()
+                    # Simulate an overnight/offline gap without rewriting a
+                    # single ledger row or relaxing the hourly admission cap.
+                    advance_world_clock(timedelta(hours=1, seconds=5))
                 client = stack.enter_context(TestClient(create_app(tmp_path, **options),
                                                         base_url="http://localhost"))
                 pages = client.app.state.pages
@@ -402,13 +495,17 @@ def test_quiet_pulse_recovers_compacted_current_work_task(tmp_path, monkeypatch,
                 assert retained.center_id == root.center_id
                 assert retained.status.value == "queued"
                 budget = client.get("/api/pulse").json()["budget"]
-                assert (budget["limit"], budget["used"], budget["remaining"]) == (2, 2, 0)
+                assert (budget["limit"], budget["used"], budget["remaining"]) == (
+                    hourly_limit, hourly_limit, 0)
+                if rolling_window:
+                    assert retained.created_at > root.created_at + timedelta(hours=1)
                 # Several scheduler checks while held must not dispatch the
                 # reserved child, repeat a write, or deliver an unsettled report.
                 time.sleep(0.15)
                 assert runtime.causal_ledger.get_event(retained.id).status.value == "queued"
                 assert len(runtime.causal_ledger.list_events(kind="spontaneous", limit=20)) == 2
                 assert not recovery_calls
+                assert len(wire_calls) == calls_before_hold
                 assert (tmp_path / "workspace" / "quiet-preview.txt").stat().st_mtime_ns == original_mtime
                 assert not any((row.get("reportedArtifact") or {}).get("artifactId")
                                == original_artifact["id"] for row in view(client, "home")["messages"])
