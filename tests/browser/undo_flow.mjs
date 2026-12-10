@@ -159,32 +159,50 @@ try {
     response.request().method() === 'POST', { timeout: 30000 }).then(async response => ({
       status: response.status(), receipt: await response.json(),
     }), error => ({ error })).catch(error => ({ error }));
+  // Hold the next page observation separately from the real Undo response.
+  // The completed effect must be visible and other Undo actions available
+  // without depending on a page-wide refresh.
+  const observationUrl = base + '/api/pages/' + encodeURIComponent(launchId);
+  let releaseObservation, observationStarted = false;
+  const observationGate = new Promise(done => { releaseObservation = done; });
+  const holdObservation = async route => {
+    observationStarted = true;
+    await observationGate;
+    await route.continue();
+  };
+  const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
   try {
     await notesRow.getByRole('button', { name: 'Undo', exact: true }).click();
     assert.equal(await heldUndo.observed(), 200);
     assert.equal((await json('/__undo/files'))['notes.md'], null, 'Undo already committed in the native World');
     await planButton.click();
     await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
+    await page.route(observationUrl, holdObservation);
   } finally { await heldUndo.release(); }
-  const delivery = await deliveredUndo;
-  if (delivery.error) throw delivery.error;
-  assert.equal(delivery.status, 200);
-  assert.equal(delivery.receipt.artifact.id, notes.id);
-  assert.equal(delivery.receipt.artifact.undone, true, 'the browser received the real Undo receipt');
-  await wait(async () => (await json('/api/pages/' + launchId)).artifacts.some(item =>
-    item.id === notes.id && item.undone), 'native page projection records Undo');
   try {
-    await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor({ timeout: 10000 });
-  } catch (error) {
-    console.error('Native Undo committed and delivered; current file panel:', await files.innerText());
-    if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-late-receipt-failure.png') });
-    throw error;
+    const delivery = await deliveredUndo;
+    if (delivery.error) throw delivery.error;
+    assert.equal(delivery.status, 200);
+    assert.equal(delivery.receipt.artifact.id, notes.id);
+    assert.equal(delivery.receipt.artifact.undone, true, 'the browser received the real Undo receipt');
+    await wait(async () => (await json('/api/pages/' + launchId)).artifacts.some(item =>
+      item.id === notes.id && item.undone), 'native page projection records Undo');
+    try {
+      await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor({ timeout: 10000 });
+    } catch (error) {
+      console.error('Native Undo committed and delivered; current file panel:', await files.innerText());
+      if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-late-receipt-failure.png') });
+      throw error;
+    }
+    await wait(() => observationStarted, 'page refresh is waiting independently of Undo');
+    await wait(() => planUndo.isEnabled(), 'late Undo finished while page refresh is held');
+    assert.equal(await planButton.getAttribute('aria-expanded'), 'true');
+    await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
+    checks.push('a delayed successful Undo closes only its own preview and leaves the next Work result open before page refresh');
+  } finally {
+    releaseObservation();
+    await page.unroute(observationUrl, holdObservation);
   }
-  const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
-  await wait(() => planUndo.isEnabled(), 'late Undo finished');
-  assert.equal(await planButton.getAttribute('aria-expanded'), 'true');
-  await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
-  checks.push('a delayed successful Undo closes only its own preview and leaves the next Work result open');
 
   // A successful Undo also closes its own preview. A real response already
   // obtained for its pending download must not start a late browser save.
