@@ -39,6 +39,7 @@ export default function App() {
   const [pulseOpen, setPulseOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [modal, setModal] = useState<Modal | null>(null);
+  const createRequests = useRef(new WeakMap<Modal, Map<string, string>>());
   const currentModal = useRef(modal);
   currentModal.current = modal;
   const [modalError, setModalError] = useState('');
@@ -88,7 +89,7 @@ export default function App() {
     workspace.navigate(id, origin, targetMessageId);
   }, [workspace.navigate, route.id, workspaceId]);
 
-  const openModal = (next: Modal) => { setModalError(''); setCreateNeedsReconnect(false); setModal(next.kind === 'create' ? { ...next, requestId: crypto.randomUUID() } : next); setPulseOpen(false); setSidebarOpen(false); };
+  const openModal = (next: Modal) => { setModalError(''); setCreateNeedsReconnect(false); setModal(next); setPulseOpen(false); setSidebarOpen(false); };
   const closeModal = () => { if (!busy) { setModal(null); setModalError(''); } };
   const composerDialogIsCurrent = () => Boolean(modal && workspaceId && bootstrap?.serviceInstanceId
     && currentModal.current === modal && currentPage.current === route.id
@@ -431,7 +432,11 @@ export default function App() {
       // Different unconfirmed Works from the same Home/source must not evict
       // each other's retry identity when their tabs complete out of order.
       const pendingKey = `per-pulse-create-pending:${sourceWorkspace}:${sourceId}:${fingerprint}`;
-      let requestId = sourceModal?.kind === 'create' ? sourceModal.requestId ?? crypto.randomUUID() : crypto.randomUUID();
+      // An edited payload is a new intent, not a retry of the first Work.
+      // Keep per-payload identities in the dialog even without localStorage.
+      const dialogRequests = sourceModal ? createRequests.current.get(sourceModal) ?? new Map<string, string>() : new Map<string, string>();
+      if (sourceModal) createRequests.current.set(sourceModal, dialogRequests);
+      let requestId = dialogRequests.get(fingerprint) ?? crypto.randomUUID();
       try {
         const stored = JSON.parse(localStorage.getItem(pendingKey) ?? 'null');
         if (stored?.fingerprint === fingerprint && typeof stored.requestId === 'string') requestId = stored.requestId;
@@ -439,7 +444,9 @@ export default function App() {
       } catch {
         // Storage-disabled browsers can still retry while this dialog remains open.
       }
+      dialogRequests.set(fingerprint, requestId);
       const response = await api.createPage({ ...payload, requestId }, bootstrap);
+      dialogRequests.delete(fingerprint);
       try {
         const stored = JSON.parse(localStorage.getItem(pendingKey) ?? 'null');
         if (stored?.fingerprint === fingerprint && stored.requestId === requestId) localStorage.removeItem(pendingKey);
