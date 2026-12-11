@@ -1,0 +1,38 @@
+name: Long Posture Work
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'harness/long-posture-*'
+    paths:
+      - 'tests/per_pulse/test_posture_followup_succession.py'
+      - '.github/workflows/long-posture.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  long-posture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and install the native service
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+          python -m pip install -e '.[dev]'
+      - name: Continue the sourced Work with Posture and then withdraw the lesson
+        env:
+          PER_PULSE_LONG_POSTURE_TURNS: '200'
+        run: |
+          python -m pytest -s -q tests/per_pulse/test_posture_followup_succession.py::test_ordinary_followup_recalls_older_shared_lesson_after_succession

@@ -38,6 +38,8 @@ _TASK_COMMON = frozenset({
     "making", "using", "should", "would", "could", "before", "after",
     "another", "current", "their", "there", "these", "those", "about",
 })
+# Leave room for at least two prior cues in the six-cue packet.
+_BRIEF_TASK_MAX_CUES = 4
 _HAN_SPAN = re.compile(r"[\u3400-\u9fff]{2,}")
 _HAN_FUNCTION_WORD = re.compile(r"[的了把将请给与和并从为]")
 
@@ -104,12 +106,16 @@ def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, .
         return tuple(dict.fromkeys(tail[:3] + head[:3] + tail[3:] + head[3:]))[:6]
 
     current = bounded_terms(latest)
-    if len(latest) <= 120 and len(current) < 3:
+    if len(latest) <= 120 and len(current) <= _BRIEF_TASK_MAX_CUES:
         previous = next(tasks, "")
         if isinstance(previous, str):
-            # The new request gets the first slots; previous task cues can
-            # recover its object without making historical text a directive.
-            current = tuple(dict.fromkeys(current + bounded_terms(previous)[:3]))[:6]
+            previous_terms = bounded_terms(previous)
+            # A short revision can name the same object without repeating its
+            # distinctive purpose ("finish the reviewed prototype delivery").
+            # With three or four current cues, borrow only when the previous
+            # task shares a literal cue; a different task keeps its own cues.
+            if len(current) < 3 or set(current).intersection(previous_terms):
+                current = tuple(dict.fromkeys(current + previous_terms[:3]))[:6]
         if len(current) < 3 and previous_task is not None:
             inherited = previous_task()
             if isinstance(inherited, str):
@@ -240,7 +246,7 @@ class ExpertRuntime:
                 # nearest durable user request in this same history center.
                 prompt = main_store.get_turn(request.scope).prompt
                 if (isinstance(prompt, str) and len(prompt) <= 120
-                        and len(_literal_task_terms(prompt)) < 3):
+                        and len(_literal_task_terms(prompt)) <= _BRIEF_TASK_MAX_CUES):
                     rows = main_store.search_transcript(
                         own_scopes()[0], "", role="user", limit=1,
                         newest_first=True, exclude_turn_id=turn_id,
@@ -266,7 +272,9 @@ class ExpertRuntime:
                        for row in request.messages)
         prompt = main_store.get_turn(request.scope).prompt
         continuing = internal or prompt == ""
-        brief = isinstance(prompt, str) and len(prompt) <= 120 and len(_literal_task_terms(prompt)) < 3
+        current_terms = _literal_task_terms(prompt) if isinstance(prompt, str) and len(prompt) <= 120 else ()
+        brief = (isinstance(prompt, str) and len(prompt) <= 120
+                 and len(current_terms) <= _BRIEF_TASK_MAX_CUES)
         if not continuing and not brief:
             return view, source
         scopes = self.history_scopes(request.scope)
@@ -278,6 +286,9 @@ class ExpertRuntime:
         if not rows or rows[0]["item_id"] in source["visible_items"]:
             return view, source
         row = rows[0]
+        if (not continuing and len(current_terms) >= 3
+                and not set(current_terms).intersection(_literal_task_terms(row["content"][:6000]))):
+            return view, source
         task = {
             "message_id": row["message_id"], "item_id": row["item_id"],
             "event_id": row["event_id"], "transcript_seq": row["transcript_seq"],
