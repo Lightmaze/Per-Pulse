@@ -51,6 +51,24 @@ def test_short_revision_keeps_shared_task_cues_without_importing_unrelated_cues(
             assert _task_terms(unrelated) == expected
 
 
+def test_repeated_revisions_keep_the_task_but_stop_at_a_new_purpose():
+    from types import SimpleNamespace
+
+    def terms(*tasks):
+        return _task_terms(SimpleNamespace(messages=tuple(
+            {"role": "user", "content": task} for task in tasks)))
+
+    original = _review_brief(200)
+    revision = "Finish the reviewed prototype delivery."
+    assert "interactive" in terms(original, revision, "Make it shorter.", "Send it again.")
+    assert "interactive" in terms(original, revision, "Make it shorter.")
+    changed = "Reconcile overdue payroll invoices."
+    actual = terms(original, revision, changed, "Make it shorter.", "Send it again.")
+    assert "payroll" in actual
+    assert "interactive" not in actual
+    assert len(actual) <= 6
+
+
 def test_bounded_expert_view_avoids_impossible_previews_without_changing_material(monkeypatch):
     from types import SimpleNamespace
 
@@ -133,7 +151,9 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     old_marker = "EARLY_REVIEW_BATCH_001"
     window_samples = []
     phase_samples = []
-    late_output = "Delivery review: Playable amber preview.\n"
+    late_path = "late-delivery.txt"
+    late_prefix = "Delivery review: "
+    late_deliveries = []
 
     def timed_phase(original, label):
         def measured(*args, **kwargs):
@@ -242,8 +262,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 assert source_bytes == "Playable amber preview.\n"
                 if late and len(results) == 1:
                     return MaterialFixture.response(tool="mutate_file", sequence=1, arguments={
-                        "path": "late-delivery.txt", "expected_digest": None,
-                        "content": "Delivery review: " + source_bytes,
+                        "path": late_path, "expected_digest": None,
+                        "content": late_prefix + source_bytes,
                     })
                 if late and len(results) == 2:
                     return MaterialFixture.response(tool="work", sequence=2, arguments={
@@ -585,22 +605,37 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 assert runtime.continuity_engram_id == successor
                 scope = pages.execution._scope(work_id)
                 stage["value"] = "late-delivery"
-                delivered = activate(pages, work_id, pages.send(
-                    work_id, "Finish the reviewed prototype delivery.")["messageId"])
-                runtime._native_work.drain()
-                output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
-                              if row["path"] == "late-delivery.txt")
-                assert pages.artifacts.read(work_id, output["id"])["content"] == late_output
-                report = next(row for row in runtime.storage.native_work_requests(limit=32)
-                              if row["arguments"].get("artifact_id") == output["id"])
-                assert report["status"] == "delivered"
-                returned = next(row for row in pages.view("home")["messages"] if row["id"] == report["event_id"])
-                assert returned["sourcePageId"] == work_id
-                assert returned["sourceMessageId"] == delivered.result_event_id
-                assert returned["reportedArtifact"]["artifactId"] == output["id"]
-                late_anchor = capture_result_anchor(runtime, successor, work_context,
-                                                    delivered.result_event_id, experience_id=record["id"])
-                assert late_anchor["result_offered_revisions"] == [record["revision"]]
+                for task, late_path, late_prefix in (
+                    ("Finish the reviewed prototype delivery.", "late-delivery.txt", "Delivery review: "),
+                    ("Make it shorter.", "short-delivery.txt", "Short: "),
+                    ("Send it again.", "copy-delivery.txt", "Copy: "),
+                ):
+                    # The fixture checks the fresh revision in the actual
+                    # pre-action packet on every ordinary user request.
+                    delivered = activate(pages, work_id, pages.send(
+                        work_id, task)["messageId"])
+                    runtime._native_work.drain()
+                    output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                                  if row["path"] == late_path)
+                    expected = late_prefix + "Playable amber preview.\n"
+                    assert pages.artifacts.read(work_id, output["id"])["content"] == expected
+                    report = next(row for row in runtime.storage.native_work_requests(limit=32)
+                                  if row["arguments"].get("artifact_id") == output["id"])
+                    assert report["status"] == "delivered"
+                    returned = next(row for row in pages.view("home")["messages"] if row["id"] == report["event_id"])
+                    assert returned["sourcePageId"] == work_id
+                    assert returned["sourceMessageId"] == delivered.result_event_id
+                    assert returned["reportedArtifact"]["artifactId"] == output["id"]
+                    late_anchor = capture_result_anchor(runtime, successor, work_context,
+                                                        delivered.result_event_id, experience_id=record["id"])
+                    assert late_anchor["result_offered_revisions"] == [record["revision"]]
+                    late_deliveries.append((late_path, expected))
+                    # The next terse request starts from a cold reopen too.
+                    pages.runtime.close()
+                    pages = open_pages()
+                    runtime = pages.runtime
+                    assert runtime.continuity_engram_id == successor
+                    scope = pages.execution._scope(work_id)
                 # The original withdrawal and cold reopen assertions follow.
         assert len(main_requests) == 3
     finally:
@@ -611,9 +646,11 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
         runtime = pages.runtime
         assert runtime.continuity_engram_id == successor
         if long_turns:
-            output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
-                          if row["path"] == "late-delivery.txt")
-            assert pages.artifacts.read(work_id, output["id"])["content"] == late_output
+            assert len(late_deliveries) == 3
+            for path, expected in late_deliveries:
+                output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                              if row["path"] == path)
+                assert pages.artifacts.read(work_id, output["id"])["content"] == expected
         for state, event_id in anchors.items():
             anchor = capture_result_anchor(runtime, successor, work_context, event_id,
                                            experience_id=record["id"])

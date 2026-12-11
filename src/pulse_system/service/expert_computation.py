@@ -40,6 +40,7 @@ _TASK_COMMON = frozenset({
 })
 # Leave room for at least two prior cues in the six-cue packet.
 _BRIEF_TASK_MAX_CUES = 4
+_MAX_PRIOR_TASKS = 8
 _HAN_SPAN = re.compile(r"[\u3400-\u9fff]{2,}")
 _HAN_FUNCTION_WORD = re.compile(r"[的了把将请给与和并从为]")
 
@@ -78,48 +79,58 @@ def _literal_task_terms(text: str) -> tuple[str, ...]:
     return tuple((first + latin + chinese[3:])[:6])
 
 
-def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, ...]:
-    """Offer cues for the current purpose, with limited continuity for revisions.
+def _bounded_task_terms(text: str) -> tuple[str, ...]:
+    if len(text) <= 6000:
+        return _literal_task_terms(text)
+    head = _literal_task_terms(text[:4000])
+    tail = _literal_task_terms(text[-2000:])
+    # Keep passages separate; do not create words at the omitted seam.
+    return tuple(dict.fromkeys(tail[:3] + head[:3] + tail[3:] + head[3:]))[:6]
 
-    A long user message can contain source material followed by the actual
-    request. Keep the closing passage in the existing 6,000-character budget
-    and reserve cue slots for it. A terse follow-up can refer to the previous
-    user task; borrow a few missing cues from that task only. These are
-    retrieval candidates, not a resolution of intent or authority.
+
+def _linked_prior_tasks(latest, previous_tasks):
+    """Yield a bounded, contiguous chain of plausible user revisions.
+
+    Stop at the first substantive task or a named, non-overlapping change
+    of purpose. Do not skip an unrelated task to reach an older match.
+    """
+    for _, previous in zip(range(_MAX_PRIOR_TASKS), previous_tasks):
+        if not isinstance(latest, str) or not isinstance(previous, str):
+            return
+        current = _bounded_task_terms(latest)
+        if len(latest) > 120 or len(current) > _BRIEF_TASK_MAX_CUES:
+            return
+        previous_terms = _bounded_task_terms(previous)
+        if len(current) >= 3 and not set(current).intersection(previous_terms):
+            return
+        yield previous
+        latest = previous
+
+
+def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, ...]:
+    """Offer bounded literal cues from the current task and its revision chain.
+
+    The original user text remains authoritative. These cues select eligible
+    experience candidates, not a resolution of intent or authority.
     """
     # Legacy quiet Pulse rows are empty user messages, not task revisions.
-    # Skip them even on an ordinary foreground follow-up whose full history
-    # still fits; otherwise the nearest real task is hidden by the empty row.
     tasks = (iter(user_tasks) if user_tasks is not None else
              (row.get("content", "") for row in reversed(request.messages)
               if row.get("role") == "user" and row.get("content", "") != ""))
     latest = next(tasks, "")
     if not isinstance(latest, str):
         return ()
-
-    def bounded_terms(text):
-        if len(text) <= 6000:
-            return _literal_task_terms(text)
-        head = _literal_task_terms(text[:4000])
-        tail = _literal_task_terms(text[-2000:])
-        # Keep passages separate; do not create words at the omitted seam.
-        return tuple(dict.fromkeys(tail[:3] + head[:3] + tail[3:] + head[3:]))[:6]
-
-    current = bounded_terms(latest)
+    current = _bounded_task_terms(latest)
     if len(latest) <= 120 and len(current) <= _BRIEF_TASK_MAX_CUES:
-        previous = next(tasks, "")
-        if isinstance(previous, str):
-            previous_terms = bounded_terms(previous)
-            # A short revision can name the same object without repeating its
-            # distinctive purpose ("finish the reviewed prototype delivery").
-            # With three or four current cues, borrow only when the previous
-            # task shares a literal cue; a different task keeps its own cues.
-            if len(current) < 3 or set(current).intersection(previous_terms):
-                current = tuple(dict.fromkeys(current + previous_terms[:3]))[:6]
+        linked = tuple(_linked_prior_tasks(latest, tasks))
+        # Preserve the original task's distinctive objects before filling
+        # remaining slots with intermediate revision vocabulary.
+        for previous in reversed(linked):
+            current = tuple(dict.fromkeys(current + _bounded_task_terms(previous)[:3]))[:6]
         if len(current) < 3 and previous_task is not None:
             inherited = previous_task()
             if isinstance(inherited, str):
-                current = tuple(dict.fromkeys(current + bounded_terms(inherited)[:3]))[:6]
+                current = tuple(dict.fromkeys(current + _bounded_task_terms(inherited)[:3]))[:6]
     return current
 
 
@@ -229,7 +240,7 @@ class ExpertRuntime:
                 blank_input = main_store.get_turn(request.scope).prompt == ""
             if (blank_input or internal) and own_scopes():
                 rows = main_store.search_transcript(
-                    own_scopes()[0], "", role="user", limit=2,
+                    own_scopes()[0], "", role="user", limit=_MAX_PRIOR_TASKS + 1,
                     newest_first=True, exclude_turn_id=turn_id,
                     nonempty_only=True)
                 user_tasks = tuple(row["content"] for row in rows)
@@ -248,11 +259,11 @@ class ExpertRuntime:
                 if (isinstance(prompt, str) and len(prompt) <= 120
                         and len(_literal_task_terms(prompt)) <= _BRIEF_TASK_MAX_CUES):
                     rows = main_store.search_transcript(
-                        own_scopes()[0], "", role="user", limit=1,
+                        own_scopes()[0], "", role="user", limit=_MAX_PRIOR_TASKS,
                         newest_first=True, exclude_turn_id=turn_id,
                         nonempty_only=True)
                     if rows:
-                        user_tasks = (prompt, rows[0]["content"])
+                        user_tasks = (prompt, *(row["content"] for row in rows))
         return _task_terms(request, previous_task=previous_task, user_tasks=user_tasks)
 
     def working_view(self, request, main_store, *, byte_budget):
@@ -281,13 +292,16 @@ class ExpertRuntime:
         if not scopes:
             return view, source
         rows = main_store.search_transcript(
-            scopes[0], "", role="user", limit=1, newest_first=True,
+            scopes[0], "", role="user", limit=_MAX_PRIOR_TASKS, newest_first=True,
             exclude_turn_id=turn_id, nonempty_only=True)
-        if not rows or rows[0]["item_id"] in source["visible_items"]:
-            return view, source
-        row = rows[0]
-        if (not continuing and len(current_terms) >= 3
-                and not set(current_terms).intersection(_literal_task_terms(row["content"][:6000]))):
+        linked = tuple(_linked_prior_tasks("" if continuing else prompt,
+                                         (row["content"] for row in rows)))
+        # Keep a missing immediate revision first (it may change a condition).
+        # When that revision is already visible, recover the missing task
+        # farther back instead of losing it behind repeated short requests.
+        row = next((row for row in rows[:len(linked)]
+                    if row["item_id"] not in source["visible_items"]), None)
+        if row is None:
             return view, source
         task = {
             "message_id": row["message_id"], "item_id": row["item_id"],
