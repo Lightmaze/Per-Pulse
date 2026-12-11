@@ -150,12 +150,53 @@ try {
   await lesson.getByText('In use · v3', { exact: true }).waitFor();
   const selectedCorrection = (await (await fetch(base + '/api/pages/' + originalId + '/posture')).json()).experiences[0];
   assert.equal(selectedCorrection.source.interpretation, 'model_proposed_lesson_from_user_followup');
-  await lesson.getByRole('button', { name: 'Start a Work from this saved experience', exact: true }).click();
-  await page.locator('#new-page-title').fill('Correction-guided follow-up');
-  await page.locator('#new-page-focus').fill('Review the initial interaction in a fresh Work.');
+  const workCount = async () => (await (await fetch(base + '/api/bootstrap')).json()).pages
+    .filter(item => item.kind === 'work').length;
+  const beforeSelectedCount = await workCount();
+  const createAttempts = [];
+  let admittedSelected = null;
+  const loseSelectedReceipt = async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const payload = route.request().postDataJSON();
+    if (payload.sourceExperienceId !== selectedCorrection.id) return route.continue();
+    createAttempts.push(payload.requestId);
+    if (createAttempts.length !== 1) return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 201, await response.text());
+    admittedSelected = await response.json();
+    await route.abort('failed');
+  };
+  await page.route('**/api/pages', loseSelectedReceipt);
+  const openSelectedCreate = async () => {
+    await lesson.getByRole('button', { name: 'Start a Work from this saved experience', exact: true }).click();
+    await page.locator('#new-page-title').fill('Correction-guided follow-up');
+    await page.locator('#new-page-focus').fill('Review the initial interaction in a fresh Work.');
+  };
+  await openSelectedCreate();
+  await page.getByRole('button', { name: 'Create page', exact: true }).click();
+  await page.getByRole('dialog').getByRole('alert').waitFor();
+  assert.ok(admittedSelected, 'The native Work exists before its HTTP receipt is lost');
+  assert.equal(await workCount(), beforeSelectedCount + 1);
+  // Edit the same dialog, then recover the original intent without replay.
+  await page.locator('#new-page-title').fill('A separate correction-guided Work');
+  await page.locator('#new-page-focus').fill('Review a different initial interaction.');
+  await page.getByRole('button', { name: 'Create page', exact: true }).click();
+  await page.getByRole('heading', { name: 'A separate correction-guided Work', exact: true }).waitFor();
+  const editedWorkId = new URL(page.url()).pathname.split('/').pop();
+  assert.notEqual(editedWorkId, admittedSelected.page.id);
+  assert.notEqual(createAttempts[1], createAttempts[0]);
+  assert.equal(await workCount(), beforeSelectedCount + 2);
+  await page.goto(base + '/page/' + originalId);
+  await openLessons();
+  await openSelectedCreate();
   await page.getByRole('button', { name: 'Create page', exact: true }).click();
   await page.getByRole('heading', { name: 'Correction-guided follow-up', exact: true }).waitFor();
   const selectedWorkId = new URL(page.url()).pathname.split('/').pop();
+  assert.equal(selectedWorkId, admittedSelected.page.id);
+  assert.deepEqual(createAttempts, [createAttempts[0], createAttempts[1], createAttempts[0]]);
+  assert.equal(await workCount(), beforeSelectedCount + 2, 'Retry opens the original Work, not a third Work');
+  await page.unroute('**/api/pages', loseSelectedReceipt);
+  checks.push('lost saved-experience Create receipt, edited same dialog and original retry retain two distinct native Works');
   const selectedView = await (await fetch(base + '/api/pages/' + selectedWorkId)).json();
   const selectedInput = selectedView.messages.find(message => message.content?.includes('LESSON_EXPERIENCE_JSON')).content;
   const selectedMaterial = JSON.parse(selectedInput.split('LESSON_EXPERIENCE_JSON\n')[1]
