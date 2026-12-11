@@ -18,8 +18,28 @@ from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapte
 from pulse_harness.core import TranscriptStore, turn_runner
 from pulse_harness.core.context_window import OMITTED_NOTE, estimate_tokens
 from pulse_harness.core.turn_advice import TURN_ADVICE_PREFIX, decode_advice
+from pulse_system.service.expert_computation import _task_terms
 from pulse_system.service.native_posture import capture_result_anchor
 from test_native_report_sources import activate
+
+
+def test_short_revision_keeps_shared_task_cues_without_importing_unrelated_cues():
+    from types import SimpleNamespace
+
+    previous = "Review interactive onboarding prototype and compare visible instructions."
+    request = SimpleNamespace(messages=(
+        {"role": "user", "content": previous},
+        {"role": "user", "content": "Finish the reviewed prototype delivery."},
+    ))
+    terms = _task_terms(request)
+    assert terms[:3] == ("prototype", "delivery", "reviewed")
+    assert "interactive" in terms
+
+    unrelated = SimpleNamespace(messages=(
+        {"role": "user", "content": previous},
+        {"role": "user", "content": "Reconcile payroll invoices."},
+    ))
+    assert _task_terms(unrelated) == ("reconcile", "invoices", "payroll")
 
 
 def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path, monkeypatch):
@@ -81,8 +101,23 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                             and '"candidate_response"' not in view
                             and stage.get("withdraw_before_admission")):
                         stage.pop("withdraw_before_admission")()
-                delta = {"content": contribution if active and lesson in view
-                         and '"candidate_response"' not in view else "PASS"}
+                if active and stage["value"] in {"long-review", "late-delivery"}:
+                    # Historical local computations can quote the lesson even
+                    # when this round did not receive the original revision.
+                    # Only the current structured packet earns a fresh offer.
+                    packet = json.loads(next(
+                        row["content"].split("WORK_MATERIAL_JSON\n", 1)[1]
+                        for row in messages if "WORK_MATERIAL_JSON\n" in row["content"]))
+                    offered = packet.get("posture_experiences", {}).get(
+                        "offered_posture_revisions", [])
+                    fresh = {"id": record["id"], "revision": record["revision"]} in offered
+                    if "candidate_response" not in packet and packet["native_model_round"] == 0:
+                        assert fresh, "The pre-action packet must offer the original lesson revision"
+                    delta = {"content": contribution if fresh
+                             and "candidate_response" not in packet else "PASS"}
+                else:
+                    delta = {"content": contribution if active and lesson in view
+                             and '"candidate_response"' not in view else "PASS"}
             elif active and stage["value"] in {"long-review", "late-delivery"}:
                 from material_fixture import MaterialFixture
 

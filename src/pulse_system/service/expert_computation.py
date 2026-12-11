@@ -104,12 +104,16 @@ def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, .
         return tuple(dict.fromkeys(tail[:3] + head[:3] + tail[3:] + head[3:]))[:6]
 
     current = bounded_terms(latest)
-    if len(latest) <= 120 and len(current) < 3:
+    if len(latest) <= 120 and len(current) <= 3:
         previous = next(tasks, "")
         if isinstance(previous, str):
-            # The new request gets the first slots; previous task cues can
-            # recover its object without making historical text a directive.
-            current = tuple(dict.fromkeys(current + bounded_terms(previous)[:3]))[:6]
+            previous_terms = bounded_terms(previous)
+            # A short revision can name the same object without repeating its
+            # distinctive purpose ("finish the reviewed prototype delivery").
+            # With three current cues, borrow only when the previous task
+            # shares a literal cue; a different short task keeps its own cues.
+            if len(current) < 3 or set(current).intersection(previous_terms):
+                current = tuple(dict.fromkeys(current + previous_terms[:3]))[:6]
         if len(current) < 3 and previous_task is not None:
             inherited = previous_task()
             if isinstance(inherited, str):
@@ -240,7 +244,7 @@ class ExpertRuntime:
                 # nearest durable user request in this same history center.
                 prompt = main_store.get_turn(request.scope).prompt
                 if (isinstance(prompt, str) and len(prompt) <= 120
-                        and len(_literal_task_terms(prompt)) < 3):
+                        and len(_literal_task_terms(prompt)) <= 3):
                     rows = main_store.search_transcript(
                         own_scopes()[0], "", role="user", limit=1,
                         newest_first=True, exclude_turn_id=turn_id,
