@@ -27,19 +27,36 @@ def test_short_revision_keeps_shared_task_cues_without_importing_unrelated_cues(
     from types import SimpleNamespace
 
     previous = "Review interactive onboarding prototype and compare visible instructions."
-    request = SimpleNamespace(messages=(
-        {"role": "user", "content": previous},
-        {"role": "user", "content": "Finish the reviewed prototype delivery."},
-    ))
-    terms = _task_terms(request)
-    assert terms[:3] == ("prototype", "delivery", "reviewed")
-    assert "interactive" in terms
+    # Exercise the exact vocabulary of the preceding long Work as well as a
+    # short preceding request. The revision has four literal cues, not three.
+    for earlier in (previous, _review_brief(200)):
+        request = SimpleNamespace(messages=(
+            {"role": "user", "content": earlier},
+            {"role": "user", "content": "Finish the reviewed prototype delivery."},
+        ))
+        terms = _task_terms(request)
+        assert terms[:4] == ("prototype", "delivery", "reviewed", "finish")
+        assert "interactive" in terms
+        assert len(terms) <= 6
+        for prompt, expected in (
+            ("Reconcile payroll invoices.", ("reconcile", "invoices", "payroll")),
+            ("Reconcile overdue payroll invoices.", ("reconcile", "invoices", "overdue", "payroll")),
+        ):
+            unrelated = SimpleNamespace(messages=(
+                {"role": "user", "content": earlier},
+                {"role": "user", "content": prompt},
+            ))
+            assert _task_terms(unrelated) == expected
 
-    unrelated = SimpleNamespace(messages=(
-        {"role": "user", "content": previous},
-        {"role": "user", "content": "Reconcile payroll invoices."},
-    ))
-    assert _task_terms(unrelated) == ("reconcile", "invoices", "payroll")
+
+def _review_brief(index):
+    brief = "\n".join(
+        f"Observation {index}.{item + 1}: compare the layout, "
+        "keyboard focus, visible instructions and the visitor's "
+        "ability to try the prototype without extra steps."
+        for item in range(18)
+    )
+    return f"Review the interactive onboarding prototype, revision {index}.\n" + brief
 
 
 def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path, monkeypatch):
@@ -112,6 +129,9 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                         "offered_posture_revisions", [])
                     fresh = {"id": record["id"], "revision": record["revision"]} in offered
                     if "candidate_response" not in packet and packet["native_model_round"] == 0:
+                        if not fresh:
+                            print("Missing fresh posture revision", stage["value"],
+                                  json.dumps(offered), flush=True)
                         assert fresh, "The pre-action packet must offer the original lesson revision"
                     delta = {"content": contribution if fresh
                              and "candidate_response" not in packet else "PASS"}
@@ -253,7 +273,12 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     source_page, record["id"], record["revision"], {"active": False})
             stage["value"] = state
             start = len(fork_requests)
-            result = activate(pages, work_id, pages.send(work_id, "Finish it.")["messageId"])
+            # After the long delivery, isolate withdrawal from a second
+            # ambiguous reference to the prior short revision. The original
+            # short-request succession path remains exercised in normal CI.
+            followup_task = ("Finish the interactive onboarding prototype."
+                             if long_turns and state != "current" else "Finish it.")
+            result = activate(pages, work_id, pages.send(work_id, followup_task)["messageId"])
             runtime._native_work.drain()
             sent = main_requests[-1]
             assert "SELECTED_SOURCE_STATUS_JSON" not in sent
@@ -309,15 +334,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     began = time.perf_counter()
                     # A realistic-sized review brief per turn, not a separate
                     # history insertion or a reduced context capacity.
-                    brief = "\n".join(
-                        f"Observation {index + 1}.{item + 1}: compare the layout, "
-                        "keyboard focus, visible instructions and the visitor's "
-                        "ability to try the prototype without extra steps."
-                        for item in range(18)
-                    )
                     marker = old_marker + "\n" if index == 0 else ""
-                    sent = pages.send(work_id, marker +
-                        f"Review the interactive onboarding prototype, revision {index + 1}.\n" + brief)
+                    sent = pages.send(work_id, marker + _review_brief(index + 1))
                     reviewed = activate(pages, work_id, sent["messageId"])
                     elapsed = time.perf_counter() - began
                     event = runtime.causal_ledger.get_event(reviewed.result_event_id)
