@@ -113,11 +113,39 @@ try {
   // must fail the journey with a useful message, not consume the CI job.
   const artifactUrl = (artifact, operation) => base + '/api/pages/' +
     encodeURIComponent(launchId) + '/artifacts/' + encodeURIComponent(artifact.id) + '/' + operation;
-  const holdResponse = async (url, { allowAbort = false } = {}) => {
+  // Keep interception patterns stable across the whole journey. Removing the
+  // last one-shot route and immediately installing another can race with
+  // Chromium's interception update while the workspace is polling.
+  const undoUrl = artifactUrl(notes, 'undo');
+  const downloadUrl = artifactUrl(plan, 'download');
+  const observationUrl = base + '/api/pages/' + encodeURIComponent(launchId);
+  const gates = new Map();
+  const routeFailures = [];
+  const canceled = request => request.failure()?.errorText === 'net::ERR_ABORTED';
+  const seenRequests = new Map();
+  page.on('request', request => {
+    const url = request.url();
+    if (url === undoUrl || url === downloadUrl || url === observationUrl)
+      seenRequests.set(url, (seenRequests.get(url) ?? 0) + 1);
+  });
+  for (const url of [undoUrl, downloadUrl, observationUrl]) {
+    await page.route(url, async route => {
+      const handler = gates.get(url);
+      try {
+        if (handler) await handler(route);
+        else await route.continue();
+      } catch (error) {
+        if (!canceled(route.request())) routeFailures.push(error);
+      }
+    });
+  }
+  const holdResponse = (url, { allowAbort = false } = {}) => {
     let release;
     const gate = new Promise(done => { release = done; });
     let started = false, finished = false, status, failure, deliveryFailure;
+    const previousRequests = seenRequests.get(url) ?? 0;
     const handler = async route => {
+      gates.delete(url);
       started = true;
       try {
         const response = await route.fetch({ timeout: 15000 });
@@ -132,11 +160,17 @@ try {
       } catch (error) { failure = error; }
       finally { finished = true; }
     };
-    await page.route(url, handler, { times: 1 });
+    assert.ok(!gates.has(url), 'response is already gated: ' + url);
+    gates.set(url, handler);
     let released = false;
     return {
       observed: async () => {
-        await wait(() => status !== undefined || failure, 'intercept native response: ' + url);
+        try {
+          await wait(() => status !== undefined || failure, 'intercept native response: ' + url);
+        } catch (error) {
+          console.error('Gate diagnostic:', { url, requested: (seenRequests.get(url) ?? 0) - previousRequests, started });
+          throw error;
+        }
         if (failure) throw failure;
         return status;
       },
@@ -145,7 +179,7 @@ try {
         released = true;
         release();
         if (started) await wait(() => finished, 'release native response: ' + url);
-        await page.unroute(url, handler);
+        if (gates.get(url) === handler) gates.delete(url);
         if (failure) throw failure;
         if (deliveryFailure && !allowAbort) throw deliveryFailure;
       },
@@ -153,43 +187,75 @@ try {
   };
   await notesButton.click();
   await notesRow.getByText('Review notes.', { exact: true }).waitFor();
-  const undoUrl = artifactUrl(notes, 'undo');
-  const heldUndo = await holdResponse(undoUrl);
+  const heldUndo = holdResponse(undoUrl);
   const deliveredUndo = page.waitForResponse(response => response.url() === undoUrl &&
     response.request().method() === 'POST', { timeout: 30000 }).then(async response => ({
       status: response.status(), receipt: await response.json(),
     }), error => ({ error })).catch(error => ({ error }));
+  // Hold the next page observation separately from the real Undo response.
+  // The completed effect must be visible and other Undo actions available
+  // without depending on a page-wide refresh.
+  let releaseObservation, observationStarted = false, activeObservations = 0;
+  const observationGate = new Promise(done => { releaseObservation = done; });
+  const holdObservation = async route => {
+    // Buffer native observations before holding their delivery. The workspace
+    // may abort a superseded poll while the gate is closed.
+    const request = route.request();
+    activeObservations++;
+    try {
+      const response = await route.fetch({ timeout: 15000 });
+      const body = await response.body();
+      observationStarted = true;
+      await observationGate;
+      await route.fulfill({ response, body });
+    } catch (error) {
+      // Only an actual canceled browser request may lose its response.
+      if (!canceled(request)) routeFailures.push(error);
+    } finally {
+      activeObservations--;
+    }
+  };
+  const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
   try {
     await notesRow.getByRole('button', { name: 'Undo', exact: true }).click();
     assert.equal(await heldUndo.observed(), 200);
     assert.equal((await json('/__undo/files'))['notes.md'], null, 'Undo already committed in the native World');
     await planButton.click();
     await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
+    gates.set(observationUrl, holdObservation);
   } finally { await heldUndo.release(); }
-  const delivery = await deliveredUndo;
-  if (delivery.error) throw delivery.error;
-  assert.equal(delivery.status, 200);
-  assert.equal(delivery.receipt.artifact.id, notes.id);
-  assert.equal(delivery.receipt.artifact.undone, true, 'the browser received the real Undo receipt');
-  await wait(async () => (await json('/api/pages/' + launchId)).artifacts.some(item =>
-    item.id === notes.id && item.undone), 'native page projection records Undo');
   try {
-    await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor({ timeout: 10000 });
-  } catch (error) {
-    console.error('Native Undo committed and delivered; current file panel:', await files.innerText());
-    if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-late-receipt-failure.png') });
-    throw error;
+    const delivery = await deliveredUndo;
+    if (delivery.error) throw delivery.error;
+    assert.equal(delivery.status, 200);
+    assert.equal(delivery.receipt.artifact.id, notes.id);
+    assert.equal(delivery.receipt.artifact.undone, true, 'the browser received the real Undo receipt');
+    await wait(async () => (await json('/api/pages/' + launchId)).artifacts.some(item =>
+      item.id === notes.id && item.undone), 'native page projection records Undo');
+    try {
+      await files.getByRole('button', { name: /^notes\.md Undone/ }).waitFor({ timeout: 10000 });
+    } catch (error) {
+      console.error('Native Undo committed and delivered; current file panel:', await files.innerText());
+      if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-late-receipt-failure.png') });
+      throw error;
+    }
+    await wait(() => observationStarted, 'page refresh is waiting independently of Undo');
+    await wait(() => planUndo.isEnabled(), 'late Undo finished while page refresh is held');
+    assert.equal(await planButton.getAttribute('aria-expanded'), 'true');
+    await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
+    checks.push('a delayed successful Undo closes only its own preview and leaves the next Work result open before page refresh');
+  } finally {
+    gates.delete(observationUrl);
+    releaseObservation();
+    // Drain held responses without changing the browser's interception
+    // patterns. New observations pass through the same permanent route.
+    await wait(() => activeObservations === 0, 'drain held native observations');
+    if (routeFailures.length) throw routeFailures[0];
   }
-  const planUndo = planRow.getByRole('button', { name: 'Undo', exact: true });
-  await wait(() => planUndo.isEnabled(), 'late Undo finished');
-  assert.equal(await planButton.getAttribute('aria-expanded'), 'true');
-  await planRow.getByText('Ship on Monday after the review.', { exact: true }).waitFor();
-  checks.push('a delayed successful Undo closes only its own preview and leaves the next Work result open');
 
   // A successful Undo also closes its own preview. A real response already
   // obtained for its pending download must not start a late browser save.
-  const downloadUrl = artifactUrl(plan, 'download');
-  const heldDownload = await holdResponse(downloadUrl, { allowAbort: true });
+  const heldDownload = holdResponse(downloadUrl, { allowAbort: true });
   let downloads = 0;
   const countDownload = () => downloads++;
   page.on('download', countDownload);
@@ -198,12 +264,12 @@ try {
     assert.equal(await heldDownload.observed(), 200);
     const aborted = page.waitForEvent('requestfailed', {
       predicate: request => request.url() === downloadUrl, timeout: 10000,
-    }).then(() => true, () => false);
+    }).then(request => request.failure()?.errorText, () => null);
     await planUndo.click();
     await files.getByRole('button', { name: /^plan\.md Undone/ }).waitFor();
     await wait(async () => await planButton.getAttribute('aria-expanded') === 'false', 'undone preview closed');
     await heldDownload.release();
-    assert.equal(await aborted, true, 'closing the undone preview aborts its pending transfer');
+    assert.equal(await aborted, 'net::ERR_ABORTED', 'closing the undone preview aborts its pending transfer');
   } finally {
     await heldDownload.release();
   }
@@ -244,6 +310,7 @@ try {
   if (screenshots) await page.screenshot({ path: join(screenshots, 'undo-mobile.png'), fullPage: true });
   checks.push('the file list with Undo fits a phone screen');
 
+  assert.deepEqual(routeFailures, []);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: checks.length, checks, provider: 'explicit synthetic HTTP fixture' }));
 } finally {

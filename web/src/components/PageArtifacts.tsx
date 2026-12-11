@@ -26,6 +26,9 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
   const [undoing, setUndoing] = useState<string | null>(null);
   const [undoError, setUndoError] = useState<{ id: string; problem: unknown } | null>(null);
   const undoRequest = useRef(false);
+  // A committed native Undo is final for this action ID. Keep its receipt
+  // visible even if a later page observation is delayed or older.
+  const [confirmedUndone, setConfirmedUndone] = useState<Set<string>>(() => new Set());
   const downloadRequest = useRef<AbortController | null>(null);
   const requestId = useRef(0);
   // The recent page stays cheap; older file results are loaded on demand from
@@ -55,7 +58,8 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
     if (seen.has(artifact.id)) return false;
     seen.add(artifact.id);
     return true;
-  });
+  }).map(artifact => confirmedUndone.has(artifact.id) && !artifact.undone
+    ? { ...artifact, undone: true } : artifact);
   const nextCursor = olderCursor === undefined ? (view.artifactsNextCursor ?? null) : olderCursor;
   const loadEarlier = async () => {
     if (!nextCursor || olderInFlight.current) return;
@@ -152,17 +156,22 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
     if (undoRequest.current) return;
     undoRequest.current = true; setUndoing(artifact.id); setUndoError(null);
     try {
-      await api.undoArtifact(view.page.id, artifact.id);
-      setOlder(current => current.map(item => item.id === artifact.id ? { ...item, undone: true } : item));
+      const receipt = await api.undoArtifact(view.page.id, artifact.id);
+      if (receipt.artifact.undone) {
+        setConfirmedUndone(current => new Set(current).add(receipt.artifact.id));
+      }
       // The person may have opened another result while Undo was pending.
       // Close and cancel only the preview of the effect that was undone.
       if (openedArtifact.current === artifact.id) closePreview();
-      await onChanged?.();
     } catch (problem) {
       setUndoError({ id: artifact.id, problem });
+      return;
     } finally {
       undoRequest.current = false; setUndoing(null);
     }
+    // Reconcile the rest of the page independently of the completed effect.
+    // The workspace observer also refreshes and surfaces observation errors.
+    void onChanged?.().catch(() => {});
   };
   const undoErrorText = (problem: unknown) =>
     problem instanceof ApiError && problem.code === 'artifact_version_changed' ? t('artifacts.undoChanged') : errorText(problem);

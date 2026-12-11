@@ -15,7 +15,8 @@ import httpx
 
 from per_pulse.service import PageService
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
-from pulse_harness.core import TranscriptStore
+from pulse_harness.core import TranscriptStore, turn_runner
+from pulse_harness.core.context_window import OMITTED_NOTE, estimate_tokens
 from pulse_harness.core.turn_advice import TURN_ADVICE_PREFIX, decode_advice
 from pulse_system.service.native_posture import capture_result_anchor
 from test_native_report_sources import activate
@@ -34,6 +35,30 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     review_artifact = None
     long_requests = []
     long_turns = int(os.environ.get("PER_PULSE_LONG_POSTURE_TURNS", "0"))
+    old_marker = "EARLY_REVIEW_BATCH_001"
+    window_samples = []
+    late_output = "Delivery review: Playable amber preview.\n"
+    if long_turns:
+        # Exercise the shipping context budget, not an artificially tiny one.
+        monkeypatch.delenv("P_PULSE_CONTEXT_TOKENS", raising=False)
+        original_fit = turn_runner.fit_context
+
+        def measured_fit(messages, max_tokens):
+            began = time.perf_counter()
+            retained = original_fit(messages, max_tokens)
+            elapsed = time.perf_counter() - began
+            if stage["value"] == "long-review":
+                window_samples.append({
+                    "fit_seconds": elapsed,
+                    "input_messages": len(messages),
+                    "retained_messages": len(retained),
+                    "retained_tokens": sum(map(estimate_tokens, retained)),
+                    "budget": max_tokens,
+                })
+            return retained
+
+        monkeypatch.setattr(turn_runner, "fit_context", measured_fit)
+    clipped_rounds = []
 
     def factory(scope):
         def respond(request):
@@ -45,12 +70,12 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             delta = {"content": private_reply if stage["value"] == "source"
                      else "Completed synthetic reply."}
             reason = "stop"
-            active = stage["value"] in {"current", "suppressed", "withdrawn", "long-review"} and scope.context_id == work_context
+            active = stage["value"] in {"current", "suppressed", "withdrawn", "long-review", "late-delivery"} and scope.context_id == work_context
             expert_request = "WORK_MATERIAL_JSON" in view
             if active and stage["value"] == "long-review":
                 long_requests.append((expert_request, len(request.content)))
             if expert_request:
-                if active and stage["value"] != "long-review":
+                if active and stage["value"] not in {"long-review", "late-delivery"}:
                     fork_requests.append(view)
                     if (stage["value"] == "suppressed" and lesson in view
                             and '"candidate_response"' not in view
@@ -58,18 +83,35 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                         stage.pop("withdraw_before_admission")()
                 delta = {"content": contribution if active and lesson in view
                          and '"candidate_response"' not in view else "PASS"}
-            elif active and stage["value"] == "long-review":
+            elif active and stage["value"] in {"long-review", "late-delivery"}:
+                from material_fixture import MaterialFixture
+
                 assert review_artifact is not None
+                late = stage["value"] == "late-delivery"
                 if not results:
                     assert contribution in view, "The current lesson must reach the decision before the read"
-                    from material_fixture import MaterialFixture
+                    clipped_rounds.append(OMITTED_NOTE in view)
+                    if late:
+                        assert OMITTED_NOTE in view
+                        assert old_marker not in view
                     return MaterialFixture.response(tool="read_file", arguments={
                         "path": review_artifact["path"],
                         "expected_digest": review_artifact["sha256"],
                     })
-                assert len(results) == 1 and results[0]["status"] == "succeeded", results
+                assert all(row["status"] == "succeeded" for row in results), results
                 source_bytes = results[0]["output"]["content"]
                 assert source_bytes == "Playable amber preview.\n"
+                if late and len(results) == 1:
+                    return MaterialFixture.response(tool="mutate_file", sequence=1, arguments={
+                        "path": "late-delivery.txt", "expected_digest": None,
+                        "content": "Delivery review: " + source_bytes,
+                    })
+                if late and len(results) == 2:
+                    return MaterialFixture.response(tool="work", sequence=2, arguments={
+                        "op": "report", "kind": "result", "note": "The reviewed delivery is ready.",
+                        "artifact_id": results[1]["output"]["action_request_id"],
+                    })
+                assert len(results) == (3 if late else 1), results
                 delta = {"content": "Reviewed the verified prototype: " + source_bytes}
             elif active:
                 if not results:
@@ -228,9 +270,19 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 samples = []
                 for index in range(long_turns):
                     offset = len(long_requests)
+                    window_offset = len(window_samples)
                     began = time.perf_counter()
-                    sent = pages.send(work_id,
-                        f"Review the interactive onboarding prototype, revision {index + 1}.")
+                    # A realistic-sized review brief per turn, not a separate
+                    # history insertion or a reduced context capacity.
+                    brief = "\n".join(
+                        f"Observation {index + 1}.{item + 1}: compare the layout, "
+                        "keyboard focus, visible instructions and the visitor's "
+                        "ability to try the prototype without extra steps."
+                        for item in range(18)
+                    )
+                    marker = old_marker + "\n" if index == 0 else ""
+                    sent = pages.send(work_id, marker +
+                        f"Review the interactive onboarding prototype, revision {index + 1}.\n" + brief)
                     reviewed = activate(pages, work_id, sent["messageId"])
                     elapsed = time.perf_counter() - began
                     event = runtime.causal_ledger.get_event(reviewed.result_event_id)
@@ -239,7 +291,14 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     main = [size for expert_call, size in calls if not expert_call]
                     expert = [size for expert_call, size in calls if expert_call]
                     assert len(main) >= 2 and expert, calls
+                    windows = window_samples[window_offset:]
+                    assert windows
                     samples.append({
+                        "fit_seconds": sum(row["fit_seconds"] for row in windows),
+                        "input_messages": max(row["input_messages"] for row in windows),
+                        "retained_messages": max(row["retained_messages"] for row in windows),
+                        "retained_tokens": max(row["retained_tokens"] for row in windows),
+                        "budget": max(row["budget"] for row in windows),
                         "seconds": elapsed, "main_requests": len(main),
                         "expert_requests": len(expert), "main_bytes": sum(main),
                         "expert_bytes": sum(expert),
@@ -256,6 +315,36 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                             "main_requests", "expert_requests", "main_bytes", "expert_bytes",
                         )},
                     }, sort_keys=True), flush=True)
+                assert clipped_rounds and not clipped_rounds[0]
+                assert any(clipped_rounds), "The long Work must actually cross the context boundary"
+                print("Long Posture window " + json.dumps({
+                    "first_clipped_decision": clipped_rounds.index(True) + 1,
+                    "early": samples[0], "late": samples[-1],
+                }, sort_keys=True), flush=True)
+                # Cold reopen after clipping, then deliver a distinct file
+                # using the old lesson and the original version-pinned read.
+                pages.runtime.close()
+                pages = open_pages()
+                runtime = pages.runtime
+                assert runtime.continuity_engram_id == successor
+                scope = pages.execution._scope(work_id)
+                stage["value"] = "late-delivery"
+                delivered = activate(pages, work_id, pages.send(
+                    work_id, "Finish the reviewed prototype delivery.")["messageId"])
+                runtime._native_work.drain()
+                output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                              if row["path"] == "late-delivery.txt")
+                assert pages.artifacts.read(work_id, output["id"])["content"] == late_output
+                report = next(row for row in runtime.storage.native_work_requests(limit=32)
+                              if row["arguments"].get("artifact_id") == output["id"])
+                assert report["status"] == "delivered"
+                returned = next(row for row in pages.view("home")["messages"] if row["id"] == report["event_id"])
+                assert returned["sourcePageId"] == work_id
+                assert returned["sourceMessageId"] == delivered.result_event_id
+                assert returned["reportedArtifact"]["artifactId"] == output["id"]
+                late_anchor = capture_result_anchor(runtime, successor, work_context,
+                                                    delivered.result_event_id, experience_id=record["id"])
+                assert late_anchor["result_offered_revisions"] == [record["revision"]]
                 # The original withdrawal and cold reopen assertions follow.
         assert len(main_requests) == 3
     finally:
@@ -265,6 +354,10 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     try:
         runtime = pages.runtime
         assert runtime.continuity_engram_id == successor
+        if long_turns:
+            output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                          if row["path"] == "late-delivery.txt")
+            assert pages.artifacts.read(work_id, output["id"])["content"] == late_output
         for state, event_id in anchors.items():
             anchor = capture_result_anchor(runtime, successor, work_context, event_id,
                                            experience_id=record["id"])
