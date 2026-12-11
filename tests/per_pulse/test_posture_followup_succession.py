@@ -74,7 +74,23 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     long_turns = int(os.environ.get("PER_PULSE_LONG_POSTURE_TURNS", "0"))
     old_marker = "EARLY_REVIEW_BATCH_001"
     window_samples = []
+    phase_samples = []
     late_output = "Delivery review: Playable amber preview.\n"
+
+    def timed_phase(original, label):
+        def measured(*args, **kwargs):
+            if stage["value"] != "long-review":
+                return original(*args, **kwargs)
+            began = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                phase_samples.append((label, time.perf_counter() - began))
+        return measured
+
+    def measure_phase(owner, name, label):
+        monkeypatch.setattr(owner, name, timed_phase(getattr(owner, name), label))
+
     if long_turns:
         # Exercise the shipping context budget, not an artificially tiny one.
         monkeypatch.delenv("P_PULSE_CONTEXT_TOKENS", raising=False)
@@ -95,6 +111,16 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             return retained
 
         monkeypatch.setattr(turn_runner, "fit_context", measured_fit)
+        # Inclusive timings: runner_request contains transcript, authority,
+        # stable_projection and fit; wire_body and HTTP build are later phases.
+        # The mock responder also parses/scans the request, unlike a real
+        # remote service. Measure that separately from host request creation.
+        measure_phase(turn_runner.TurnRunner, "_request", "runner_request")
+        measure_phase(turn_runner.TurnRunner, "_session_transcript", "transcript")
+        measure_phase(turn_runner.TurnRunner, "_validate_assistant_transcript_authority", "authority")
+        measure_phase(turn_runner._TranscriptCache, "stable_projection", "stable_projection")
+        measure_phase(ChatHTTPModelAdapter, "request_body", "wire_body")
+        measure_phase(httpx.Client, "build_request", "http_build")
     clipped_rounds = []
 
     def factory(scope):
@@ -194,7 +220,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
         return ChatHTTPModelAdapter(ChatHTTPConfig(
             "https://fixture.invalid/chat/completions", "inherited-task-fixture",
-            credential_env="INHERITED_TASK_FIXTURE_KEY"), transport=httpx.MockTransport(respond))
+            credential_env="INHERITED_TASK_FIXTURE_KEY"), transport=httpx.MockTransport(
+                timed_phase(respond, "fixture_response") if long_turns else respond))
 
     def open_pages():
         return PageService(tmp_path, model_factory=factory, posture=True,
@@ -331,6 +358,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 for index in range(long_turns):
                     offset = len(long_requests)
                     window_offset = len(window_samples)
+                    phase_offset = len(phase_samples)
                     began = time.perf_counter()
                     # A realistic-sized review brief per turn, not a separate
                     # history insertion or a reduced context capacity.
@@ -346,7 +374,15 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     assert len(main) >= 2 and expert, calls
                     windows = window_samples[window_offset:]
                     assert windows
+                    phases = phase_samples[phase_offset:]
+                    phase_names = sorted({name for name, _ in phases})
+                    assert {"runner_request", "stable_projection", "wire_body",
+                            "http_build", "fixture_response"} <= set(phase_names), phase_names
                     samples.append({
+                        "phase_seconds": {name: sum(seconds for key, seconds in phases if key == name)
+                                          for name in phase_names},
+                        "phase_calls": {name: sum(key == name for key, _ in phases)
+                                        for name in phase_names},
                         "fit_seconds": sum(row["fit_seconds"] for row in windows),
                         "input_messages": max(row["input_messages"] for row in windows),
                         "retained_messages": max(row["retained_messages"] for row in windows),
@@ -364,6 +400,15 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     print("Long Posture profile " + json.dumps({
                         "period": label, "turns": len(batch),
                         "median_seconds": statistics.median(row["seconds"] for row in batch),
+                        "median_phase_seconds": {
+                            name: statistics.median(row["phase_seconds"].get(name, 0.0)
+                                                    for row in batch)
+                            for name in sorted({name for row in batch for name in row["phase_seconds"]})
+                        },
+                        "phase_calls": {
+                            name: sum(row["phase_calls"].get(name, 0) for row in batch)
+                            for name in sorted({name for row in batch for name in row["phase_calls"]})
+                        },
                         **{key: sum(row[key] for row in batch) for key in (
                             "main_requests", "expert_requests", "main_bytes", "expert_bytes",
                         )},
