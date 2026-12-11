@@ -36,8 +36,15 @@ const start = () => {
 const stop = async child => {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise(done => child.once('exit', done));
-  child.kill('SIGTERM');
   const force = setTimeout(() => child.kill('SIGKILL'), 10000);
+  try {
+    const response = await fetch(base + '/__habitat/shutdown', {
+      method: 'POST', signal: AbortSignal.timeout(2000),
+    });
+    if (!response.ok) child.kill('SIGTERM');
+  } catch {
+    child.kill('SIGTERM');
+  }
   await exited;
   clearTimeout(force);
 };
