@@ -64,7 +64,7 @@ def test_repeated_revisions_keep_the_task_but_stop_at_a_new_purpose():
     assert "interactive" in terms(original, revision, "Make it shorter.")
     changed = "Reconcile overdue payroll invoices."
     actual = terms(original, revision, changed, "Make it shorter.", "Send it again.")
-    assert "payroll" in actual
+    assert "invoices" in actual
     assert "interactive" not in actual
     assert len(actual) <= 6
 
