@@ -6,8 +6,10 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 from __future__ import annotations
 
+import cProfile
 import json
 import os
+import pstats
 import statistics
 import time
 
@@ -49,6 +51,62 @@ def test_short_revision_keeps_shared_task_cues_without_importing_unrelated_cues(
             assert _task_terms(unrelated) == expected
 
 
+def test_bounded_expert_view_avoids_impossible_previews_without_changing_material(monkeypatch):
+    from types import SimpleNamespace
+
+    from pulse_harness.plugins import expert_work
+
+    # Old, long bilingual and escaped material, interspersed with short
+    # receipts, including current-task results competing for the same budget.
+    messages = [{"item_id": "origin", "role": "user", "content": "Original task",
+                 "transcript_seq": 1}]
+    for index in range(200):
+        messages.append({
+            "item_id": f"historical-{index}", "role": "assistant" if index % 3 else "tool",
+            "content": ("old short receipt" if index % 11 == 0 else
+                        (f'Original {index}: 中文 " \\ 😀 \n ' * 280)),
+            "transcript_seq": index + 2,
+        })
+    messages.extend([
+        {"item_id": "latest", "role": "user", "content": "Finish the sourced work.",
+         "transcript_seq": 202},
+        {"item_id": "first-receipt", "role": "tool", "content": "First evidence " * 400,
+         "transcript_seq": 203},
+        {"item_id": "second-receipt", "role": "tool", "content": "Second evidence " * 400,
+         "transcript_seq": 204},
+    ])
+    request = SimpleNamespace(
+        messages=messages, tools=(),
+        scope=SimpleNamespace(as_dict=lambda: {"context_id": "work"}),
+        as_dict=lambda: {"tool_results": []},
+    )
+    original_preview = expert_work.preview_work_message
+    count = 0
+
+    def counted_preview(text, limit=5000):
+        nonlocal count
+        count += 1
+        return original_preview(text, limit)
+
+    monkeypatch.setattr(expert_work, "preview_work_message", counted_preview)
+    for budget in (800, 1600, 5000, 12000, 24000):
+        count = 0
+        actual = expert_work.working_view(request, byte_budget=budget)
+        actual_calls = count
+        count = 0
+        with monkeypatch.context() as baseline:
+            # Disabling only the conservative lower bound recovers the
+            # original exhaustive admission path, with identical packing.
+            baseline.setattr(expert_work, "_minimum_work_record_bytes", lambda row: 0)
+            expected = expert_work.working_view(request, byte_budget=budget)
+        assert actual == expected
+        assert actual_calls < count
+        if budget == 24000:
+            view, source = actual
+            assert {"origin", "latest", "first-receipt", "second-receipt"} <= set(source["visible_items"])
+            assert view["omitted_messages"] > 0
+
+
 def _review_brief(index):
     brief = "\n".join(
         f"Observation {index}.{item + 1}: compare the layout, "
@@ -74,7 +132,23 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     long_turns = int(os.environ.get("PER_PULSE_LONG_POSTURE_TURNS", "0"))
     old_marker = "EARLY_REVIEW_BATCH_001"
     window_samples = []
+    phase_samples = []
     late_output = "Delivery review: Playable amber preview.\n"
+
+    def timed_phase(original, label):
+        def measured(*args, **kwargs):
+            if stage["value"] != "long-review":
+                return original(*args, **kwargs)
+            began = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                phase_samples.append((label, time.perf_counter() - began))
+        return measured
+
+    def measure_phase(owner, name, label):
+        monkeypatch.setattr(owner, name, timed_phase(getattr(owner, name), label))
+
     if long_turns:
         # Exercise the shipping context budget, not an artificially tiny one.
         monkeypatch.delenv("P_PULSE_CONTEXT_TOKENS", raising=False)
@@ -95,6 +169,16 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             return retained
 
         monkeypatch.setattr(turn_runner, "fit_context", measured_fit)
+        # Inclusive timings: runner_request contains transcript, authority,
+        # stable_projection and fit; wire_body and HTTP build are later phases.
+        # The mock responder also parses/scans the request, unlike a real
+        # remote service. Measure that separately from host request creation.
+        measure_phase(turn_runner.TurnRunner, "_request", "runner_request")
+        measure_phase(turn_runner.TurnRunner, "_session_transcript", "transcript")
+        measure_phase(turn_runner.TurnRunner, "_validate_assistant_transcript_authority", "authority")
+        measure_phase(turn_runner._TranscriptCache, "stable_projection", "stable_projection")
+        measure_phase(ChatHTTPModelAdapter, "request_body", "wire_body")
+        measure_phase(httpx.Client, "build_request", "http_build")
     clipped_rounds = []
 
     def factory(scope):
@@ -194,7 +278,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
         return ChatHTTPModelAdapter(ChatHTTPConfig(
             "https://fixture.invalid/chat/completions", "inherited-task-fixture",
-            credential_env="INHERITED_TASK_FIXTURE_KEY"), transport=httpx.MockTransport(respond))
+            credential_env="INHERITED_TASK_FIXTURE_KEY"), transport=httpx.MockTransport(
+                timed_phase(respond, "fixture_response") if long_turns else respond))
 
     def open_pages():
         return PageService(tmp_path, model_factory=factory, posture=True,
@@ -328,16 +413,32 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 review_artifact = artifact
                 stage["value"] = "long-review"
                 samples = []
+                count = min(20, max(1, long_turns // 4))
+                profiles = {label: cProfile.Profile() for label in ("early", "late")}
                 for index in range(long_turns):
                     offset = len(long_requests)
                     window_offset = len(window_samples)
+                    phase_offset = len(phase_samples)
                     began = time.perf_counter()
                     # A realistic-sized review brief per turn, not a separate
                     # history insertion or a reduced context capacity.
                     marker = old_marker + "\n" if index == 0 else ""
-                    sent = pages.send(work_id, marker + _review_brief(index + 1))
-                    reviewed = activate(pages, work_id, sent["messageId"])
-                    elapsed = time.perf_counter() - began
+                    # Profile only equal early and late samples in the caller
+                    # thread. Worker wait time remains visible as wait time;
+                    # it must not be attributed to a particular worker function.
+                    profile = (profiles["early"] if index < count else
+                               profiles["late"] if index >= long_turns - count else None)
+                    if profile is not None:
+                        profile.enable()
+                    try:
+                        sent = pages.send(work_id, marker + _review_brief(index + 1))
+                        after_send = time.perf_counter()
+                        reviewed = activate(pages, work_id, sent["messageId"])
+                        after_activate = time.perf_counter()
+                    finally:
+                        if profile is not None:
+                            profile.disable()
+                    elapsed = after_activate - began
                     event = runtime.causal_ledger.get_event(reviewed.result_event_id)
                     assert event.content.strip() == "Reviewed the verified prototype: Playable amber preview."
                     calls = long_requests[offset:]
@@ -346,24 +447,66 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     assert len(main) >= 2 and expert, calls
                     windows = window_samples[window_offset:]
                     assert windows
+                    phases = phase_samples[phase_offset:]
+                    phase_names = sorted({name for name, _ in phases})
+                    assert {"runner_request", "stable_projection", "wire_body",
+                            "http_build", "fixture_response"} <= set(phase_names), phase_names
                     samples.append({
+                        "phase_seconds": {name: sum(seconds for key, seconds in phases if key == name)
+                                          for name in phase_names},
+                        "phase_calls": {name: sum(key == name for key, _ in phases)
+                                        for name in phase_names},
                         "fit_seconds": sum(row["fit_seconds"] for row in windows),
                         "input_messages": max(row["input_messages"] for row in windows),
                         "retained_messages": max(row["retained_messages"] for row in windows),
                         "retained_tokens": max(row["retained_tokens"] for row in windows),
                         "budget": max(row["budget"] for row in windows),
-                        "seconds": elapsed, "main_requests": len(main),
+                        "seconds": elapsed, "send_seconds": after_send - began,
+                        "activate_seconds": after_activate - after_send,
+                        "main_requests": len(main),
                         "expert_requests": len(expert), "main_bytes": sum(main),
                         "expert_bytes": sum(expert),
                     })
                     if (index + 1) % 20 == 0 or index + 1 == long_turns:
                         print("Long Posture follow-ups", index + 1,
                               json.dumps(samples[-20:], sort_keys=True), flush=True)
-                count = min(20, max(1, long_turns // 4))
+                # Compare equal call-stack samples using exclusive times (no
+                # nested double counting). Cumulative times identify callers,
+                # but are not additive. Report growth in calls as well as time.
+                stats = {label: pstats.Stats(profile).stats for label, profile in profiles.items()}
+                rows = []
+                for key in stats["early"].keys() | stats["late"].keys():
+                    early = stats["early"].get(key, (0, 0, 0., 0., {}))
+                    late = stats["late"].get(key, (0, 0, 0., 0., {}))
+                    filename, lineno, name = key
+                    rows.append({"function": f"{filename}:{lineno}:{name}",
+                                 "early_calls": early[1], "late_calls": late[1],
+                                 "early_self_ms": 1000 * early[2] / count,
+                                 "late_self_ms": 1000 * late[2] / count,
+                                 "delta_self_ms": 1000 * (late[2] - early[2]) / count,
+                                 "early_total_ms": 1000 * early[3] / count,
+                                 "late_total_ms": 1000 * late[3] / count})
+                for field in ("delta_self_ms", "late_self_ms", "late_total_ms"):
+                    print("Long Posture call profile " + json.dumps({
+                        "ranked_by": field, "turns_per_sample": count,
+                        "thread": "calling thread only",
+                        "rows": sorted(rows, key=lambda row: row[field], reverse=True)[:25],
+                    }, sort_keys=True), flush=True)
                 for label, batch in (("early", samples[:count]), ("late", samples[-count:])):
                     print("Long Posture profile " + json.dumps({
                         "period": label, "turns": len(batch),
                         "median_seconds": statistics.median(row["seconds"] for row in batch),
+                        "median_send_seconds": statistics.median(row["send_seconds"] for row in batch),
+                        "median_activate_seconds": statistics.median(row["activate_seconds"] for row in batch),
+                        "median_phase_seconds": {
+                            name: statistics.median(row["phase_seconds"].get(name, 0.0)
+                                                    for row in batch)
+                            for name in sorted({name for row in batch for name in row["phase_seconds"]})
+                        },
+                        "phase_calls": {
+                            name: sum(row["phase_calls"].get(name, 0) for row in batch)
+                            for name in sorted({name for row in batch for name in row["phase_calls"]})
+                        },
                         **{key: sum(row[key] for row in batch) for key in (
                             "main_requests", "expert_requests", "main_bytes", "expert_bytes",
                         )},

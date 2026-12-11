@@ -139,6 +139,19 @@ def executor_tool_inventory(request, *, byte_budget: int) -> dict:
     return inventory
 
 
+# The smallest attempted preview is at least 256 bytes. UTF-8 clipping can
+# discard at most three bytes at each of its two boundaries. JSON escaping
+# can increase, but cannot decrease, the byte count of the resulting text.
+_WORK_RECORD_OVERHEAD = len(canonical({"item_id": "", "role": "", "content": ""}))
+_MIN_WORK_PREVIEW_BYTES = 256 - 6
+
+
+def _minimum_work_record_bytes(message):
+    """A cheap lower bound, not a substitute for the exact serialized size."""
+    return (_WORK_RECORD_OVERHEAD + len(message["item_id"]) + len(message["role"])
+            + min(len(message["content"]), _MIN_WORK_PREVIEW_BYTES))
+
+
 def working_view(request, *, byte_budget: int = 24000) -> tuple[dict, dict]:
     messages = [m for m in request.messages
                 if not m["item_id"].startswith((TURN_ADVICE_PREFIX, RESPONSE_REVIEW_PREFIX))]
@@ -157,12 +170,18 @@ def working_view(request, *, byte_budget: int = 24000) -> tuple[dict, dict]:
         if index in included_indices:
             return
         message = messages[index]
+        capacity = min(allowance, byte_budget - used)
+        # Once the packet is nearly full, most historical messages cannot fit
+        # at any permitted preview size. Avoid hashing and serializing them;
+        # still visit shorter receipts that might fit the remaining space.
+        if capacity < _minimum_work_record_bytes(message):
+            return
         limit = 5000
         while limit >= 256:
             record = {"item_id": message["item_id"], "role": message["role"],
                       "content": preview_work_message(message["content"], limit)}
             size = len(canonical(record).encode())
-            if size <= min(allowance, byte_budget - used):
+            if size <= capacity:
                 # Preserve actual request order, not invented transcript sequences.
                 selected.append((index, record))
                 included_indices.add(index)
