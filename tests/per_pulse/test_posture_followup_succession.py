@@ -69,6 +69,28 @@ def test_repeated_revisions_keep_the_task_but_stop_at_a_new_purpose():
     assert len(actual) <= 6
 
 
+def test_short_named_tasks_and_explicit_resets_do_not_cross_old_purpose():
+    from types import SimpleNamespace
+
+    original = "Prepare the interactive onboarding prototype for delivery."
+
+    def terms(*tasks):
+        request = SimpleNamespace(messages=tuple(
+            {"role": "user", "content": task} for task in tasks))
+        return _task_terms(request, previous_task=lambda: original)
+
+    for task in ("Reconcile invoices.", "Audit payroll.", "New task: prototype inventory.",
+                 "新任务：核对账单。"):
+        changed = terms(original, task, "Make it shorter.", "Send it again.")
+        assert "interactive" not in changed
+        assert "onboarding" not in changed
+    assert "invoices" in terms(original, "Reconcile invoices.", "Make it shorter.")
+    assert "interactive" in terms(original, "Finish it.", "Send it again.")
+    assert "interactive" in terms(original, "Use the alternative.")
+    assert "interactive" in terms(original, "继续。")
+    assert "interactive" not in terms("Reconcile invoices.")
+
+
 def test_bounded_expert_view_avoids_impossible_previews_without_changing_material(monkeypatch):
     from types import SimpleNamespace
 
@@ -154,6 +176,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     late_path = "late-delivery.txt"
     late_prefix = "Delivery review: "
     late_deliveries = []
+    changed_deliveries = []
 
     def timed_phase(original, label):
         def measured(*args, **kwargs):
@@ -211,7 +234,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             delta = {"content": private_reply if stage["value"] == "source"
                      else "Completed synthetic reply."}
             reason = "stop"
-            active = stage["value"] in {"current", "suppressed", "withdrawn", "long-review", "late-delivery"} and scope.context_id == work_context
+            active = stage["value"] in {"current", "suppressed", "withdrawn", "long-review", "late-delivery", "changed-purpose"} and scope.context_id == work_context
             expert_request = "WORK_MATERIAL_JSON" in view
             if active and stage["value"] == "long-review":
                 long_requests.append((expert_request, len(request.content)))
@@ -222,7 +245,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                             and '"candidate_response"' not in view
                             and stage.get("withdraw_before_admission")):
                         stage.pop("withdraw_before_admission")()
-                if active and stage["value"] in {"long-review", "late-delivery"}:
+                if active and stage["value"] in {"long-review", "late-delivery", "changed-purpose"}:
                     # Historical local computations can quote the lesson even
                     # when this round did not receive the original revision.
                     # Only the current structured packet earns a fresh offer.
@@ -233,15 +256,34 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                         "offered_posture_revisions", [])
                     fresh = {"id": record["id"], "revision": record["revision"]} in offered
                     if "candidate_response" not in packet and packet["native_model_round"] == 0:
-                        if not fresh:
-                            print("Missing fresh posture revision", stage["value"],
-                                  json.dumps(offered), flush=True)
-                        assert fresh, "The pre-action packet must offer the original lesson revision"
+                        if stage["value"] == "changed-purpose":
+                            assert not fresh, "A new named task must not rescue the old lesson"
+                        else:
+                            if not fresh:
+                                print("Missing fresh posture revision", stage["value"],
+                                      json.dumps(offered), flush=True)
+                            assert fresh, "The pre-action packet must offer the original lesson revision"
                     delta = {"content": contribution if fresh
                              and "candidate_response" not in packet else "PASS"}
                 else:
                     delta = {"content": contribution if active and lesson in view
                              and '"candidate_response"' not in view else "PASS"}
+            elif active and stage["value"] == "changed-purpose":
+                from material_fixture import MaterialFixture
+
+                if not results:
+                    return MaterialFixture.response(tool="mutate_file", arguments={
+                        "path": late_path, "expected_digest": None,
+                        "content": late_prefix,
+                    })
+                assert all(row["status"] == "succeeded" for row in results)
+                if len(results) == 1:
+                    return MaterialFixture.response(tool="work", sequence=1, arguments={
+                        "op": "report", "kind": "result", "note": "Invoice reconciliation is ready.",
+                        "artifact_id": results[0]["output"]["action_request_id"],
+                    })
+                assert len(results) == 2
+                delta = {"content": "Completed the invoice reconciliation."}
             elif active and stage["value"] in {"long-review", "late-delivery"}:
                 from material_fixture import MaterialFixture
 
@@ -636,6 +678,36 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     runtime = pages.runtime
                     assert runtime.continuity_engram_id == successor
                     scope = pages.execution._scope(work_id)
+                # Change purpose while the original experience is still active.
+                # Its historical contributions can remain visible, but it must
+                # no longer be freshly rescued by the unrelated short request.
+                stage["value"] = "changed-purpose"
+                for task, late_path, late_prefix in (
+                    ("Reconcile invoices.", "invoice-reconciliation.txt", "Invoices reconciled.\n"),
+                    ("Make it shorter.", "invoice-summary.txt", "Invoices checked.\n"),
+                ):
+                    delivered = activate(pages, work_id, pages.send(
+                        work_id, task)["messageId"])
+                    runtime._native_work.drain()
+                    output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
+                                  if row["path"] == late_path)
+                    assert pages.artifacts.read(work_id, output["id"])["content"] == late_prefix
+                    report = next(row for row in runtime.storage.native_work_requests(limit=32)
+                                  if row["arguments"].get("artifact_id") == output["id"])
+                    assert report["status"] == "delivered"
+                    returned = next(row for row in pages.view("home")["messages"] if row["id"] == report["event_id"])
+                    assert returned["sourcePageId"] == work_id
+                    assert returned["sourceMessageId"] == delivered.result_event_id
+                    assert returned["reportedArtifact"]["artifactId"] == output["id"]
+                    anchor = capture_result_anchor(runtime, successor, work_context,
+                                                   delivered.result_event_id, experience_id=record["id"])
+                    assert anchor["result_offered_revisions"] == []
+                    changed_deliveries.append((late_path, late_prefix))
+                    pages.runtime.close()
+                    pages = open_pages()
+                    runtime = pages.runtime
+                    assert runtime.continuity_engram_id == successor
+                    scope = pages.execution._scope(work_id)
                 # The original withdrawal and cold reopen assertions follow.
         assert len(main_requests) == 3
     finally:
@@ -647,7 +719,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
         assert runtime.continuity_engram_id == successor
         if long_turns:
             assert len(late_deliveries) == 3
-            for path, expected in late_deliveries:
+            assert len(changed_deliveries) == 2
+            for path, expected in late_deliveries + changed_deliveries:
                 output = next(row for row in pages.artifacts.snapshot(work_id)["artifacts"]
                               if row["path"] == path)
                 assert pages.artifacts.read(work_id, output["id"])["content"] == expected
