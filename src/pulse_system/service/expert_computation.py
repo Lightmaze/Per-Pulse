@@ -88,6 +88,32 @@ def _bounded_task_terms(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(tail[:3] + head[:3] + tail[3:] + head[3:]))[:6]
 
 
+# A short self-contained instruction is not necessarily a continuation.
+# These markers describe explicit reference, not inferred task relevance.
+_TASK_REFERENCE = re.compile(
+    r"\b(?:it|them|this|that|these|those|again|continue|resume|same|alternative|"
+    r"shorter|longer|earlier|previous)\b|继续|接着|刚才|上次|上一|再发|再做|再改|这个|那个|它",
+    re.IGNORECASE,
+)
+_TASK_RESET = re.compile(
+    r"^\s*(?:new task|different task|unrelated task|switch topics|新任务|换个任务|换个话题)"
+    r"(?:\s*[:：,.，。!！]|\s+|$)", re.IGNORECASE,
+)
+
+
+def _links_prior_task(latest, previous):
+    if not isinstance(latest, str) or not isinstance(previous, str):
+        return False
+    current = _bounded_task_terms(latest)
+    if len(latest) > 120 or len(current) > _BRIEF_TASK_MAX_CUES or _TASK_RESET.match(latest):
+        return False
+    if not latest.strip():  # quiet/internal activity has no new user purpose
+        return True
+    if set(current).intersection(_bounded_task_terms(previous)):
+        return True
+    return len(current) < 3 and _TASK_REFERENCE.search(latest) is not None
+
+
 def _linked_prior_tasks(latest, previous_tasks):
     """Yield a bounded, contiguous chain of plausible user revisions.
 
@@ -95,13 +121,7 @@ def _linked_prior_tasks(latest, previous_tasks):
     of purpose. Do not skip an unrelated task to reach an older match.
     """
     for _, previous in zip(range(_MAX_PRIOR_TASKS), previous_tasks):
-        if not isinstance(latest, str) or not isinstance(previous, str):
-            return
-        current = _bounded_task_terms(latest)
-        if len(latest) > 120 or len(current) > _BRIEF_TASK_MAX_CUES:
-            return
-        previous_terms = _bounded_task_terms(previous)
-        if len(current) >= 3 and not set(current).intersection(previous_terms):
+        if not _links_prior_task(latest, previous):
             return
         yield previous
         latest = previous
@@ -122,14 +142,18 @@ def _task_terms(request, *, previous_task=None, user_tasks=None) -> tuple[str, .
         return ()
     current = _bounded_task_terms(latest)
     if len(latest) <= 120 and len(current) <= _BRIEF_TASK_MAX_CUES:
-        linked = tuple(_linked_prior_tasks(latest, tasks))
+        prior = tuple(previous for _, previous in zip(range(_MAX_PRIOR_TASKS), tasks))
+        linked = tuple(_linked_prior_tasks(latest, prior))
         # Preserve the original task's distinctive objects before filling
         # remaining slots with intermediate revision vocabulary.
         for previous in reversed(linked):
             current = tuple(dict.fromkeys(current + _bounded_task_terms(previous)[:3]))[:6]
-        if len(current) < 3 and previous_task is not None:
+        # Never bypass an encountered purpose boundary through succession.
+        if (len(current) < 3 and previous_task is not None
+                and len(linked) == len(prior) and len(prior) < _MAX_PRIOR_TASKS):
             inherited = previous_task()
-            if isinstance(inherited, str):
+            boundary = linked[-1] if linked else latest
+            if _links_prior_task(boundary, inherited):
                 current = tuple(dict.fromkeys(current + _bounded_task_terms(inherited)[:3]))[:6]
     return current
 
