@@ -638,11 +638,14 @@ def test_scoped_cue_rescue_preserves_original_sql_rank_and_records(tmp_path):
         memory = PostureMemory(storage, "world")
         for identity in (
             "interactive-prototype-instructions", "prototype-delivery",
-            "interactive-prototype-delivery", "prototype-交付", "unrelated",
+            "interactive-prototype-delivery", "prototype-han", "unrelated",
             "private-interactive-prototype-instructions",
             "inactive-interactive-prototype-instructions",
         ):
             _experience(memory, identity)
+        # IDs are ASCII authority keys; multilingual cues belong in the lesson.
+        memory.revise_experience("prototype-han", expected_revision=1,
+                                 changes={"lesson": "Review the prototype delivery (\u4ea4\u4ed8)."})
         memory.revise_experience("private-interactive-prototype-instructions",
                                  expected_revision=1, changes={"scope": "context"})
         memory.revise_experience("inactive-interactive-prototype-instructions",
@@ -690,6 +693,10 @@ def test_scoped_cue_rescue_preserves_original_sql_rank_and_records(tmp_path):
                 assert [row["id"] for row, _ in rows] == recent + [row[0] for row in expected]
                 assert omitted == []
                 assert count == 17 - len(rows)
+                if terms == ("交付",):
+                    assert [record["id"] for record, _ in rows[3:]] == ["prototype-han"]
+                if terms == ("nonexistent",):
+                    assert len(rows) == 3
                 for (record, content_time), (identity, raw, expected_time) in zip(rows[3:], expected):
                     assert record["id"] == identity and content_time == expected_time
                     assert {key: value for key, value in record.items()
