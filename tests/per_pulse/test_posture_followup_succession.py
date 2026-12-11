@@ -6,8 +6,10 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
 from __future__ import annotations
 
+import cProfile
 import json
 import os
+import pstats
 import statistics
 import time
 
@@ -355,6 +357,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 review_artifact = artifact
                 stage["value"] = "long-review"
                 samples = []
+                count = min(20, max(1, long_turns // 4))
+                profiles = {label: cProfile.Profile() for label in ("early", "late")}
                 for index in range(long_turns):
                     offset = len(long_requests)
                     window_offset = len(window_samples)
@@ -363,9 +367,22 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     # A realistic-sized review brief per turn, not a separate
                     # history insertion or a reduced context capacity.
                     marker = old_marker + "\n" if index == 0 else ""
-                    sent = pages.send(work_id, marker + _review_brief(index + 1))
-                    reviewed = activate(pages, work_id, sent["messageId"])
-                    elapsed = time.perf_counter() - began
+                    # Profile only equal early and late samples in the caller
+                    # thread. Worker wait time remains visible as wait time;
+                    # it must not be attributed to a particular worker function.
+                    profile = (profiles["early"] if index < count else
+                               profiles["late"] if index >= long_turns - count else None)
+                    if profile is not None:
+                        profile.enable()
+                    try:
+                        sent = pages.send(work_id, marker + _review_brief(index + 1))
+                        after_send = time.perf_counter()
+                        reviewed = activate(pages, work_id, sent["messageId"])
+                        after_activate = time.perf_counter()
+                    finally:
+                        if profile is not None:
+                            profile.disable()
+                    elapsed = after_activate - began
                     event = runtime.causal_ledger.get_event(reviewed.result_event_id)
                     assert event.content.strip() == "Reviewed the verified prototype: Playable amber preview."
                     calls = long_requests[offset:]
@@ -388,18 +405,43 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                         "retained_messages": max(row["retained_messages"] for row in windows),
                         "retained_tokens": max(row["retained_tokens"] for row in windows),
                         "budget": max(row["budget"] for row in windows),
-                        "seconds": elapsed, "main_requests": len(main),
+                        "seconds": elapsed, "send_seconds": after_send - began,
+                        "activate_seconds": after_activate - after_send,
+                        "main_requests": len(main),
                         "expert_requests": len(expert), "main_bytes": sum(main),
                         "expert_bytes": sum(expert),
                     })
                     if (index + 1) % 20 == 0 or index + 1 == long_turns:
                         print("Long Posture follow-ups", index + 1,
                               json.dumps(samples[-20:], sort_keys=True), flush=True)
-                count = min(20, max(1, long_turns // 4))
+                # Compare equal call-stack samples using exclusive times (no
+                # nested double counting). Cumulative times identify callers,
+                # but are not additive. Report growth in calls as well as time.
+                stats = {label: pstats.Stats(profile).stats for label, profile in profiles.items()}
+                rows = []
+                for key in stats["early"].keys() | stats["late"].keys():
+                    early = stats["early"].get(key, (0, 0, 0., 0., {}))
+                    late = stats["late"].get(key, (0, 0, 0., 0., {}))
+                    filename, lineno, name = key
+                    rows.append({"function": f"{filename}:{lineno}:{name}",
+                                 "early_calls": early[1], "late_calls": late[1],
+                                 "early_self_ms": 1000 * early[2] / count,
+                                 "late_self_ms": 1000 * late[2] / count,
+                                 "delta_self_ms": 1000 * (late[2] - early[2]) / count,
+                                 "early_total_ms": 1000 * early[3] / count,
+                                 "late_total_ms": 1000 * late[3] / count})
+                for field in ("delta_self_ms", "late_self_ms", "late_total_ms"):
+                    print("Long Posture call profile " + json.dumps({
+                        "ranked_by": field, "turns_per_sample": count,
+                        "thread": "calling thread only",
+                        "rows": sorted(rows, key=lambda row: row[field], reverse=True)[:25],
+                    }, sort_keys=True), flush=True)
                 for label, batch in (("early", samples[:count]), ("late", samples[-count:])):
                     print("Long Posture profile " + json.dumps({
                         "period": label, "turns": len(batch),
                         "median_seconds": statistics.median(row["seconds"] for row in batch),
+                        "median_send_seconds": statistics.median(row["send_seconds"] for row in batch),
+                        "median_activate_seconds": statistics.median(row["activate_seconds"] for row in batch),
                         "median_phase_seconds": {
                             name: statistics.median(row["phase_seconds"].get(name, 0.0)
                                                     for row in batch)
