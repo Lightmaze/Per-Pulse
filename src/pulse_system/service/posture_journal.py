@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import sqlite3
 
 
 def _json(value):
@@ -200,22 +201,32 @@ class PostureJournal:
                     searchable = "lower(" + " || ' ' || ".join(
                         f"coalesce(CAST(json_extract(e.record, '$.{field}') AS TEXT), '')"
                         for field in fields) + ")"
-                    matches = " OR ".join(f"instr({searchable}, ?) > 0" for _ in task_terms)
                     score = " + ".join(
-                        f"CASE WHEN instr({searchable}, ?) > 0 THEN {len(term.encode('utf-8'))} ELSE 0 END"
+                        f"CASE WHEN instr(search_text, ?) > 0 THEN {len(term.encode('utf-8'))} ELSE 0 END"
                         for term in task_terms)
                     excluded = ",".join("?" for _ in entries)
+                    # Compute the transferable text once per eligible row, rather
+                    # than repeatedly extracting the same six JSON fields for
+                    # every cue in both filtering and ranking. Keep only search
+                    # text and ranking keys in the temporary query; fetch the
+                    # original records for the two winners from this same World.
+                    # Older system SQLite builds can use the same CTE without
+                    # the materialization hint (available since SQLite 3.35).
+                    materialized = " MATERIALIZED" if sqlite3.sqlite_version_info >= (3, 35) else ""
                     for identity, raw, content_time in conn.execute(
-                        "SELECT e.experience_id, e.record, e.content_updated_at "
+                        f"WITH searchable AS{materialized} ("
+                        f"SELECT e.experience_id, {order} AS ranked_at, {searchable} AS search_text "
                         "FROM posture_experiences AS e" + where
                         + f" AND e.experience_id NOT IN ({excluded})"
-                        + " AND length(CAST(e.record AS BLOB)) <= 8192"
-                        + f" AND ({matches})"
-                        # Favor multiple distinctive task words over a single
-                        # generic word in many newer experiences. Recency
-                        # breaks ties, while native visibility still gates rows.
-                        + f" ORDER BY ({score}) DESC, {order} DESC, e.experience_id DESC LIMIT 2",
-                        [*args, *entries, *task_terms, *task_terms],
+                        + " AND length(CAST(e.record AS BLOB)) <= 8192), "
+                        + f"ranked AS (SELECT experience_id, ranked_at, ({score}) AS cue_score "
+                        + "FROM searchable WHERE cue_score > 0 "
+                        + "ORDER BY cue_score DESC, ranked_at DESC, experience_id DESC LIMIT 2) "
+                        + "SELECT e.experience_id, e.record, e.content_updated_at FROM ranked "
+                        + "JOIN posture_experiences AS e ON e.world_id=? "
+                        + "AND e.experience_id=ranked.experience_id "
+                        + "ORDER BY ranked.cue_score DESC, ranked.ranked_at DESC, ranked.experience_id DESC",
+                        [*args, *entries, *task_terms, self.world_id],
                     ):
                         entries[identity] = [json.loads(raw), content_time]
                 # Keep at most 16 compact older candidates under the same

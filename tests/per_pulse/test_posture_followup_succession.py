@@ -415,6 +415,35 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 samples = []
                 count = min(20, max(1, long_turns // 4))
                 profiles = {label: cProfile.Profile() for label in ("early", "late")}
+                # Attribute the measured guarded SQLite growth to source
+                # callers and statement shapes, without logging bound values.
+                import sys
+                import threading
+                from pulse_system.substrate.storage.store import _RuntimeGuardedConnection
+
+                sql_samples = {"early": {}, "late": {}}
+                sql_period = None
+                calling_thread = threading.get_ident()
+                original_execute = _RuntimeGuardedConnection.execute
+
+                def measured_execute(connection, sql, parameters=(), /):
+                    period = sql_period
+                    if period is None or threading.get_ident() != calling_thread:
+                        return original_execute(connection, sql, parameters)
+                    caller = sys._getframe(1)
+                    key = (os.path.basename(caller.f_code.co_filename),
+                           caller.f_lineno, caller.f_code.co_name,
+                           " ".join(sql.split()))
+                    started = time.perf_counter()
+                    try:
+                        return original_execute(connection, sql, parameters)
+                    finally:
+                        elapsed = time.perf_counter() - started
+                        row = sql_samples[period].setdefault(key, [0, 0.0])
+                        row[0] += 1
+                        row[1] += elapsed
+
+                monkeypatch.setattr(_RuntimeGuardedConnection, "execute", measured_execute)
                 for index in range(long_turns):
                     offset = len(long_requests)
                     window_offset = len(window_samples)
@@ -428,6 +457,8 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     # it must not be attributed to a particular worker function.
                     profile = (profiles["early"] if index < count else
                                profiles["late"] if index >= long_turns - count else None)
+                    sql_period = ("early" if index < count else
+                                  "late" if index >= long_turns - count else None)
                     if profile is not None:
                         profile.enable()
                     try:
@@ -438,6 +469,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     finally:
                         if profile is not None:
                             profile.disable()
+                        sql_period = None
                     elapsed = after_activate - began
                     event = runtime.causal_ledger.get_event(reviewed.result_event_id)
                     assert event.content.strip() == "Reviewed the verified prototype: Playable amber preview."
@@ -470,6 +502,34 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     if (index + 1) % 20 == 0 or index + 1 == long_turns:
                         print("Long Posture follow-ups", index + 1,
                               json.dumps(samples[-20:], sort_keys=True), flush=True)
+                # The timings cover execute itself, including its native guard,
+                # but not later cursor iteration, fetches or commit.
+                assert all(sql_samples.values()), "Guarded SQLite calls must be observed"
+                sql_rows = []
+                for key in sql_samples["early"].keys() | sql_samples["late"].keys():
+                    early = sql_samples["early"].get(key, (0, 0.0))
+                    late = sql_samples["late"].get(key, (0, 0.0))
+                    filename, lineno, function, statement = key
+                    sql_rows.append({
+                        "caller": f"{filename}:{lineno}:{function}",
+                        "statement": statement,
+                        "early_calls": early[0], "late_calls": late[0],
+                        "early_ms_per_turn": 1000 * early[1] / count,
+                        "late_ms_per_turn": 1000 * late[1] / count,
+                        "delta_ms_per_turn": 1000 * (late[1] - early[1]) / count,
+                    })
+                print("Long Posture guarded SQL " + json.dumps({
+                    "turns_per_sample": count, "thread": "calling thread only",
+                    "distinct_caller_statements": len(sql_rows),
+                    "totals": {period: {
+                        "calls": sum(row[0] for row in batch.values()),
+                        "ms_per_turn": 1000 * sum(row[1] for row in batch.values()) / count,
+                    } for period, batch in sql_samples.items()},
+                    "rows": sorted(sql_rows, key=lambda row: row["delta_ms_per_turn"],
+                                   reverse=True)[:25],
+                    "slowest_late": sorted(sql_rows, key=lambda row: row["late_ms_per_turn"],
+                                          reverse=True)[:15],
+                }, sort_keys=True), flush=True)
                 # Compare equal call-stack samples using exclusive times (no
                 # nested double counting). Cumulative times identify callers,
                 # but are not additive. Report growth in calls as well as time.
@@ -564,3 +624,82 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
             assert pages.artifacts.read(work_id, artifact["id"])["content"] == expected
     finally:
         pages.runtime.close()
+
+
+def test_scoped_cue_rescue_preserves_original_sql_rank_and_records(tmp_path):
+    """Check the optimized query against the original scoped literal ranking."""
+    from pulse_system.service.posture import PostureMemory
+    from pulse_system.substrate.storage import Storage
+    from test_posture_material_priority import SUBJECT, TARGET, _experience
+
+    path = tmp_path / "cue-ranking.db"
+    storage = Storage(path)
+    try:
+        memory = PostureMemory(storage, "world")
+        for identity in (
+            "interactive-prototype-instructions", "prototype-delivery",
+            "interactive-prototype-delivery", "prototype-han", "unrelated",
+            "private-interactive-prototype-instructions",
+            "inactive-interactive-prototype-instructions",
+        ):
+            _experience(memory, identity)
+        # IDs are ASCII authority keys; multilingual cues belong in the lesson.
+        memory.revise_experience("prototype-han", expected_revision=1,
+                                 changes={"lesson": "Review the prototype delivery (\u4ea4\u4ed8)."})
+        memory.revise_experience("private-interactive-prototype-instructions",
+                                 expected_revision=1, changes={"scope": "context"})
+        memory.revise_experience("inactive-interactive-prototype-instructions",
+                                 expected_revision=1, changes={"active": False})
+        _experience(PostureMemory(storage, "foreign"), "interactive-prototype-instructions")
+        for index in range(12):
+            _experience(memory, f"new-routine-{index:02d}")
+        memory.record_feedback("prototype-delivery", expected_revision=1,
+                               verdict="useful", evidence="A later separate observation.")
+        storage.close()
+        storage = Storage(path)
+        memory = PostureMemory(storage, "world")
+        fields = ("title", "lesson", "excerpt", "note", "conditions", "shift")
+        searchable = "lower(" + " || ' ' || ".join(
+            f"coalesce(CAST(json_extract(e.record, '$.{field}') AS TEXT), '')"
+            for field in fields) + ")"
+        where = (" WHERE e.world_id=? AND e.subject_id IN (?) AND e.active=1"
+                 " AND (e.context_id=? OR e.scope='subject')")
+        args = ["world", SUBJECT, TARGET]
+        for prioritize_content in (True, False):
+            order = "e.content_updated_at" if prioritize_content else "e.updated_at"
+            recent = [row[0] for row in storage._conn.execute(
+                "SELECT e.experience_id FROM posture_experiences AS e" + where
+                + f" ORDER BY {order} DESC, e.experience_id DESC LIMIT 3", args)]
+            excluded = ",".join("?" for _ in recent)
+            for terms in (("prototype",), ("交付",), ("nonexistent",),
+                          ("interactive", "prototype", "instructions",
+                           "delivery", "nonexistent", "交付")):
+                matches = " OR ".join(f"instr({searchable}, ?) > 0" for _ in terms)
+                score = " + ".join(
+                    f"CASE WHEN instr({searchable}, ?) > 0 THEN {len(term.encode('utf-8'))} ELSE 0 END"
+                    for term in terms)
+                expected = list(storage._conn.execute(
+                    "SELECT e.experience_id, e.record, e.content_updated_at "
+                    "FROM posture_experiences AS e" + where
+                    + f" AND e.experience_id NOT IN ({excluded})"
+                    + " AND length(CAST(e.record AS BLOB)) <= 8192"
+                    + f" AND ({matches}) ORDER BY ({score}) DESC, {order} DESC,"
+                    + " e.experience_id DESC LIMIT 2",
+                    [*args, *recent, *terms, *terms]))
+                rows, omitted, count = memory._journal.list(
+                    subjects={SUBJECT}, context_id=TARGET, include_inactive=False,
+                    history=False, limit=3, prioritize_content=prioritize_content,
+                    with_remaining=True, task_terms=terms, summary_only=True)
+                assert [row["id"] for row, _ in rows] == recent + [row[0] for row in expected]
+                assert omitted == []
+                assert count == 17 - len(rows)
+                if terms == ("交付",):
+                    assert [record["id"] for record, _ in rows[3:]] == ["prototype-han"]
+                if terms == ("nonexistent",):
+                    assert len(rows) == 3
+                for (record, content_time), (identity, raw, expected_time) in zip(rows[3:], expected):
+                    assert record["id"] == identity and content_time == expected_time
+                    assert {key: value for key, value in record.items()
+                            if key not in {"feedback", "history"}} == json.loads(raw)
+    finally:
+        storage.close()
