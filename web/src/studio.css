@@ -176,3 +176,7 @@
 .practice-controls { border-top: 1px solid var(--border); }
 .practice-controls p { font-size: 14px; line-height: 1.55; }
 .practice-controls button { min-height: 44px; width: 100%; }
+
+.direction-conflict { margin: 16px 0; padding: 16px; border-radius: 10px; background: #f7eedb; overflow-wrap: anywhere; }
+.direction-conflict p { white-space: pre-wrap; }
+.direction-conflict button { margin: 10px 8px 0 0; min-height: 42px; }

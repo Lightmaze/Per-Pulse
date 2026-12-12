@@ -113,6 +113,11 @@ def test_result_shelf_is_bounded_read_only_and_checks_the_service(tmp_path):
         assert len(view(c, a)["messages"]) == 1
     with client_for(tmp_path, model_factory=None) as c:
         assert c.get(url, params={"pages": [a]}, headers=h).status_code == 409
+        files = f"/api/pages/{a}/artifacts"
+        for path in (files, files + "/earlier", files + "/earlier/download"):
+            assert c.get(path, headers=h).status_code == 409
+        assert c.get(files, headers=identity(c)).status_code == 200
+        assert c.get(files).status_code == 200
 
 
 def test_direction_changed_during_a_request_reaches_next_tool_round(tmp_path, monkeypatch):

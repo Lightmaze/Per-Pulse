@@ -43,7 +43,10 @@ export default function App() {
     [bootstrap?.workspaceId, bootstrap?.serviceInstanceId]);
   const [surface, setSurface] = useState(readSurface);
   useEffect(() => {
-    const back = () => setSurface(readSurface());
+    const back = () => {
+      pendingResult.current = null;
+      setSurface(readSurface());
+    };
     window.addEventListener('popstate', back);
     return () => window.removeEventListener('popstate', back);
   }, []);
@@ -105,6 +108,11 @@ export default function App() {
     setModal(null);
     pendingResult.current = null;
     setDeskOpen(false);
+    // The source may already be the hidden chat. Same-page anchors normally
+    // replace their history entry, so keep the shelf as a Back destination.
+    if (id === route.id && readSurface() !== 'chat') {
+      history.pushState(history.state, '', location.href);
+    }
     setSurface('chat');
     workspace.navigate(id, origin, targetMessageId);
   }, [workspace.navigate, route.id, workspaceId]);
@@ -282,13 +290,30 @@ export default function App() {
 
   useEffect(() => () => window.clearTimeout(scrollTimer.current), [route.id]);
 
+  // Arrival belongs to the committed destination. Focus restoration can be
+  // cancelled by typing, or finish before a later poll brings in the answer.
+  useLayoutEffect(() => {
+    if (!view || loading || surface !== 'chat' || !bootstrap
+        || view.page.id !== route.id || view.workspaceId !== bootstrap.workspaceId
+        || view.serviceInstanceId !== bootstrap.serviceInstanceId) return;
+    const id = route.restoreFocus ? undefined : route.targetMessageId;
+    const target = id && document.getElementById(`message-${id}`);
+    const arrived = !!target && target.dataset.messageId === id && main.current?.contains(target);
+    setSourceNotice(id && !arrived ? t('app.sourceOutside') : '');
+    const pending = pendingResult.current;
+    if (arrived && pending && pending.messageId === id && pending.id === route.id
+        && pending.world === view.workspaceId && pending.service === view.serviceInstanceId) {
+      markVisitedLocalEvent(pending.world, pending.eventId);
+      pendingResult.current = null;
+    }
+  }, [view, bootstrap, loading, surface, route, t]);
+
   useLayoutEffect(() => {
     if (!view || loading || !workspaceId || surface !== 'chat') return;
     const key = `${workspaceId}-${route.id}-${route.serial}`;
     if (restored.current === key) return;
     const frame = requestAnimationFrame(() => {
       const target = route.targetMessageId ? document.getElementById(`message-${route.targetMessageId}`) : null;
-      setSourceNotice(route.targetMessageId && !target && !route.restoreFocus ? t('app.sourceOutside') : '');
       // A cached page can be edited while its fresh view is loading. Once the
       // user starts writing or opens a dialog, delayed route restoration must
       // not move their focus or scroll back to the earlier reading position.
@@ -298,13 +323,6 @@ export default function App() {
       }
       if (target && !route.restoreFocus) {
         target.scrollIntoView({ block: 'center' });
-        const pending = pendingResult.current;
-        if (pending && pending.world === view.workspaceId && pending.service === view.serviceInstanceId
-          && pending.id === view.page.id && pending.messageId === route.targetMessageId
-          && target.dataset.messageId === pending.messageId && main.current?.contains(target)) {
-          markVisitedLocalEvent(pending.world, pending.eventId);
-          pendingResult.current = null;
-        }
       }
       else if (main.current) main.current.scrollTop = route.restorePosition?.workspaceId === workspaceId
         ? route.restorePosition.value : readPosition(workspaceId, route.id);
@@ -621,9 +639,13 @@ export default function App() {
     } finally { setBusy(false); }
   };
 
-  const prepareArtifactHome = async (artifact: Artifact) => {
-    if (!bootstrap || !workspaceId || !view
-        || (route.id !== 'home' && artifact.pageId !== route.id)) {
+  const prepareArtifactHome = async (artifact: Artifact, reader?: AbortSignal) => {
+    // A Results reader owns a particular file independently of the chat
+    // underneath. Changing the result or leaving that reader cancels its handoff.
+    const allowed = reader ? surface === 'results' && !syncError && !reader.aborted
+      && bootstrap?.pages.some(p => p.id === artifact.pageId && p.kind === 'work')
+      : view && (route.id === 'home' || artifact.pageId === route.id);
+    if (!bootstrap || !workspaceId || !allowed) {
       throw new Error(t('library.referenceUnconfirmed'));
     }
     const sourceId = artifact.pageId;
@@ -632,10 +654,12 @@ export default function App() {
     const sourceTitle = bootstrap.pages.find(page => page.id === sourceId)?.title ?? sourceId;
     const homeKey = `${workspaceId}/home`;
     const before = readCurrentDraft(workspaceId, 'home', draftsRef.current[homeKey] ?? EMPTY_DRAFT);
-    if ((before.materials?.length ?? 0) >= 5) throw new Error(t('materials.selectionFull'));
+    if (before.pendingSend || pendingSends.current.has(homeKey)) throw new Error(t('room.wait'));
     // Existing native file version/reference contract: same World, no copy,
     // no model call, and no implicit message or action permission.
-    const response = await api.referenceMaterial('home', artifact, bootstrap);
+    const response = await api.referenceMaterial('home', artifact, bootstrap, reader);
+    if (reader && (reader.aborted || readSurface() !== 'results'
+      || currentRouteSerial.current !== sourceSerial || currentPage.current !== originPage)) return;
     if (response.workspaceId !== workspaceId || response.serviceInstanceId !== bootstrap.serviceInstanceId
       || response.material.pageId !== 'home' || response.material.sha256 !== artifact.sha256
       || response.material.path !== artifact.path || response.material.originArtifactPageId !== sourceId
@@ -647,6 +671,7 @@ export default function App() {
     // Read again after the native call: Home may have been edited in another
     // local route while the file version was being verified.
     const current = readCurrentDraft(workspaceId, 'home', draftsRef.current[homeKey] ?? EMPTY_DRAFT);
+    if (current.pendingSend || pendingSends.current.has(homeKey)) throw new Error(t('room.wait'));
     if ((current.materials?.length ?? 0) >= 5 && !current.materials?.some(item => item.id === response.material.id)) {
       throw new Error(t('materials.selectionFull'));
     }
@@ -665,13 +690,17 @@ export default function App() {
           : [...current.references, { targetPageId: sourceId, label: sourceTitle }],
         materials: [...(current.materials ?? []), { id: response.material.id, name: response.material.name }],
       };
-      const updated = { ...draftsRef.current, [homeKey]: next };
-      draftsRef.current = updated;
-      setDrafts(updated);
+      if (next.text.length > 32000 || next.references.length > 20) throw new Error(t('room.roomFull'));
       persistDraft('home', next);
+      draftsRef.current = { ...draftsRef.current, [homeKey]: next };
+    } else if (reader) {
+      draftsRef.current = { ...draftsRef.current, [homeKey]: current };
     }
+    setDrafts(draftsRef.current);
     // Never steal the user's focus if they navigated elsewhere during I/O.
-    if (originPage !== 'home' && currentPage.current === originPage && currentRouteSerial.current === sourceSerial) {
+    if (reader) {
+      showHomeDraft();
+    } else if (originPage !== 'home' && currentPage.current === originPage && currentRouteSerial.current === sourceSerial) {
       navigate('home', { pageId: sourceId });
     }
     setToast(t('library.artifactToHomeAdded'));
@@ -762,6 +791,7 @@ export default function App() {
   const openSurface = (to: Surface) => {
     setSidebarOpen(false);
     if (to === surface) return;
+    pendingResult.current = null;
     const url = new URL(location.href);
     if (to === 'chat') url.searchParams.delete('view');
     else url.searchParams.set('view', to);
@@ -776,6 +806,11 @@ export default function App() {
     input.current?.focus();
     input.current?.scrollIntoView({block: 'center'});
   }, [surface, workspaceId, route.id, loading, view?.page.id]);
+  const showHomeDraft = () => {
+    preparedHome.current = workspaceId;
+    if (route.id !== 'home') navigate('home');
+    else openSurface('chat');
+  };
   const gather = (picks: Selection[]) => {
     if (!workspaceId || !bootstrap || syncError) return t('dir.stale');
     const key = workspaceId + '/home';
@@ -806,9 +841,7 @@ export default function App() {
     draftsRef.current = { ...draftsRef.current, [key]: next };
     setDrafts(draftsRef.current);
     persistDraft('home', next);
-    preparedHome.current = workspaceId;
-    if (route.id !== 'home') navigate('home', {pageId: route.id});
-    else openSurface('chat');
+    showHomeDraft();
     setToast(t('room.copied'));
     return '';
   };
@@ -914,7 +947,7 @@ export default function App() {
     {surface !== 'chat' && bootstrap && <Workroom workspace={bootstrap} shelf={shelf}
       key={bootstrap.workspaceId + bootstrap.serviceInstanceId + surface} surface={surface}
       navigate={navigate} edit={editDirection} stale={Boolean(syncError)}
-      create={() => openModal({kind:'create'})} gather={gather}/>}
+      create={() => openModal({kind:'create'})} gather={gather} attach={prepareArtifactHome}/>}
     {deskOpen && <Dialog className="desk-sheet" title={t('dir.title')} onClose={() => setDeskOpen(false)}>{desk}</Dialog>}
     {editing && bootstrap && <DirectionEditor workspace={bootstrap} draft={editing} close={() => setEditing(null)}
       refresh={() => workspace.refreshBootstrap()} saved={() => { setEditing(null); setToast(t('dir.saved')); }} />}

@@ -38,10 +38,14 @@ const stop = async () => {
 try {
   await start();
   browser = await chromium.launch({headless:true, executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, args:['--no-sandbox']});
-  const page = await browser.newPage({viewport:{width:1440,height:940},locale:'en-US'});
+  const context = await browser.newContext({viewport:{width:1440,height:940},locale:'en-US'});
+  const page = await context.newPage();
   page.setDefaultTimeout(10000);
   page.on('pageerror', e => errors.push(e.message));
   const shot = async name => {
+    assert.equal(new URL(page.url()).origin, base);
+    assert.match(await page.title(), /Per Pulse/i);
+    assert.equal(await page.locator('vite-error-overlay').count(), 0);
     if (screenshots) await page.screenshot({path:join(screenshots, name + '.png')});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   };
@@ -135,13 +139,25 @@ try {
   const download = page.waitForEvent('download');
   await page.locator('.brief-download').click();
   assert.match(await readFile(await (await download).path(), 'utf8'), /#message-/);
+  // The current chat is also the source of the Home entry. Opening its
+  // anchor must not consume Results' own browser history entry.
+  await button('Results').click();
+  await page.locator('.result-open').filter({hasText:'Home'}).first().click();
+  await page.locator('.reading-source').click();
+  await page.locator('.message-assistant[data-target]:focus').waitFor();
+  await page.goBack();
+  await page.locator('.result-open:focus').waitFor();
+  await button('Chat').click();
   await page.setViewportSize({width:390,height:844});
   await button('Results').click();
   await page.locator('.result-sheet').nth(2).waitFor();
   const sound = page.locator('.result-sheet').filter({hasText:'Three soft footsteps'});
   assert.equal(await page.locator('.gather').count(), 0);
   await sound.getByLabel('Use excerpt').check();
-  await sound.getByText(/Open reply/).click();
+  await sound.locator('.result-open').click();
+  await page.locator('.result-dialog .reading-text').waitFor();
+  await shot('phone-reader');
+  await page.locator('.result-dialog .reading-source').click();
   await page.locator('.message-assistant[data-target]:focus').waitFor();
   await page.goBack();
   await page.locator('.result-sheet').nth(2).waitFor();
@@ -168,6 +184,14 @@ try {
   await button('成果').click();
   await page.locator('.result-sheet').nth(2).waitFor();
   await shot('phone-results');
+  await page.setViewportSize({width:320,height:640});
+  await shot('small-results');
+  await page.setViewportSize({width:390,height:844});
+  await page.locator('.result-open').first().click();
+  await page.locator('.result-dialog .reading-text').waitFor();
+  await shot('phone-preview');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.result-open:focus').count(), 1);
   await button('对话').click();
   await page.locator('.composer textarea').press('Enter');
   const sources = page.locator('.message-user').nth(2).locator('a[href*="#message-"]');
@@ -176,8 +200,46 @@ try {
   await sources.filter({hasText:'Sound sketches'}).click();
   await page.locator('.message-assistant[data-target]:focus').waitFor();
   assert.match(await page.locator('.message-assistant[data-target]:focus').innerText(), /Three soft footsteps/);
+  // Concurrent edits require a deliberate choice of membership. Neither
+  // reading the new version nor choosing its pages may auto-save the draft.
+  await page.setViewportSize({width:1280, height:856});
+  await page.evaluate(() => localStorage.setItem('per-pulse.ui.language.v1','en'));
+  await page.goto(base);
+  const peer = await page.context().newPage();
+  await peer.goto(base);
+  await button('Change direction').click();
+  await button('Change direction', peer).click();
+  const mine = 'Keep the first sentence short.';
+  await page.locator('#direction-text').fill(mine);
+  await peer.locator('#direction-text').fill('Start with a question.');
+  await peer.getByLabel('Sound sketches', {exact:true}).uncheck();
+  await button('Save direction', peer).click();
+  await peer.locator('.desk-heading').getByText('v4').waitFor();
+  await button('Save direction').click();
+  const conflict = page.locator('.direction-conflict');
+  await conflict.getByText('Start with a question.').waitFor();
+  assert.equal(await page.locator('#direction-text').inputValue(), mine);
+  assert.equal(await button('Save direction').isDisabled(), true);
+  await shot('concurrent');
+  await button('Use latest pages').click();
+  assert.equal(await page.getByLabel('Sound sketches', {exact:true}).isChecked(), false);
+  assert.equal(await page.locator('#direction-text').inputValue(), mine);
+  await button('Change direction', peer).click();
+  await peer.locator('#direction-text').fill('Use a verb first.');
+  await peer.getByLabel('Sound sketches', {exact:true}).check();
+  await button('Save direction', peer).click();
+  await peer.locator('.desk-heading').getByText('v5').waitFor();
+  await button('Save direction').click();
+  await conflict.getByText('Use a verb first.').waitFor();
+  await button('Keep my pages').click();
+  await button('Save direction').click();
+  await page.locator('.desk-heading').getByText('v6').waitFor();
+  await peer.close();
+  await page.reload();
+  await page.locator('.desk .direction-statement').getByText(mine).waitFor();
+  assert.equal(await page.locator('.linked-pages').getByText('Sound sketches').count(), 0);
   assert.deepEqual(errors, []);
-  console.log('PASS · 2 Works · restart · compare · gather · read and return · download · restore v3 · 390px zh-CN · post and reopen exact sources');
+  console.log('PASS · 2 Works · restart · compare · gather · read and return · download · restore v3 · 390px zh-CN · post and reopen exact sources · two concurrent edits and explicit review through v6');
 } finally {
   await browser?.close();
   await stop();

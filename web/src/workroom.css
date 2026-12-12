@@ -24,7 +24,7 @@
 .room-date { font-size: 13px; font-weight: 550; letter-spacing: .05em; color: var(--accent); }
 .room-heading h1 { font: 48px/1.1 var(--book); letter-spacing: -.035em; margin: 14px 0; outline: none; }
 .room-heading p { margin: 0; max-width: 52%; font-size: 15px; line-height: 1.6; color: #445950; }
-.room-tools, .shelf-tools, .room-filters, .sheet-actions, .gather { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.room-tools, .room-filters, .gather { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .room-tools { justify-content: space-between; margin: 24px 0; }
 .room-tools label { flex: 1; display: flex; align-items: center; gap: 9px; min-width: 0; max-width: 380px; padding: 0 13px; height: 42px;
   border: 1px solid #c8cfc6; border-radius: 10px; color: var(--muted); background: #fffefa; }
@@ -39,43 +39,23 @@
 .room-row { width: 100%; display: grid; grid-template-columns: 20px minmax(0,1fr) auto 16px; align-items: center; gap: 14px;
   text-align: left; padding: 23px 0; border-bottom: 1px solid var(--border); color: var(--accent); }
 .room-row strong { display: block; font-size: 16px; font-weight: 550; color: var(--text); }
-.room-row:hover strong, .room-decisions button:hover, .sheet-actions button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.room-row:hover strong, .room-decisions button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .room-row small { display: block; margin-top: 6px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.workroom small, .result-sheet time, .shelf-tools { font-size: 13px; line-height: 1.5; color: var(--muted); }
+.workroom small { font-size: 13px; line-height: 1.5; color: var(--muted); }
 .room-state { font-size: 13px; }
 .state-needs_attention, .state-error { color: #98472a; font-weight: 600; }
 .room-decisions { padding: 24px 26px; background: #e7efe8; border-radius: 15px; align-self: start; }
-.room-decisions h2, .result-sheet h2 { font: 25px/1.24 var(--book); margin: 0; letter-spacing: -.015em; }
+.room-decisions h2 { font: 25px/1.24 var(--book); margin: 0; letter-spacing: -.015em; }
 .room-decisions section { border-top: 1px solid #c7d2ca; padding-top: 18px; margin-top: 18px; }
 .room-decisions p { font: 21px/1.45 var(--book); margin: 12px 0; white-space: pre-wrap; }
-.room-decisions button, .shelf-tools button, .sheet-actions button { color: var(--accent); padding: 0; min-height: 38px; font-weight: 550; font-size: 14px; }
+.room-decisions button { color: var(--accent); padding: 0; min-height: 38px; font-weight: 550; font-size: 14px; }
 .room-decisions section button { margin-right: 16px; }
-.shelf-tools { margin: -6px 0 13px; }
-.shelf-tools span:first-child { margin-right: auto; }
-.shelf-tools button:disabled { opacity: .5; }
-.result-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 18px; }
-.result-sheet { display: flex; flex-direction: column; padding: 24px 25px 16px; border: 1px solid var(--border); border-radius: 14px;
-  background: #fffefa; box-shadow: 0 3px 6px #17342d04; }
-.result-sheet:has(.sheet-actions input:checked) { border-color: #549c86; background: #f0f7f0; }
-.result-sheet h2 button { display: flex; width: 100%; justify-content: space-between; align-items: center; padding: 0; text-align: left; }
-.result-sheet time { margin-top: 6px; }
-.result-excerpt { flex: 1; font-size: 15px; line-height: 1.65; white-space: pre-wrap; margin: 20px 0; }
-.sheet-actions { justify-content: space-between; border-top: 1px solid var(--border); padding-top: 9px; }
-.sheet-actions label { display: flex; gap: 8px; min-height: 42px; align-items: center; font-size: 14px; cursor: pointer; }
-.sheet-actions input { width: 17px; height: 17px; accent-color: var(--accent); }
-.gather { position: sticky; bottom: 12px; margin: 26px 0 0; background: #163f38; color: white; padding: 16px 22px; border-radius: 14px;
-  justify-content: space-between; box-shadow: 0 4px 18px #162d2a22; max-height: 40dvh; overflow: auto; }
-.gather small { display: block; color: #deeee8; margin: 4px 0; }
-.gather div { flex: 1; min-width: 180px; }
-.gather div button { font-size: 13px; margin-right: 12px; padding: 5px 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.gather .primary-button { background: #e6f3e9; color: #123930; }
-.gather p { width: 100%; margin: 0; }
 @media (min-width:761px) and (max-width:965px) {
   .app-shell .sidebar { width: 194px; flex-basis: 194px; }
   .page-column { width: calc(100% - 48px); }
 }
 @media (max-width:920px) {
-  .room-grid, .result-grid { grid-template-columns: minmax(0,1fr); }
+  .room-grid { grid-template-columns: minmax(0,1fr); }
   .room-page { padding: 0 26px 25px; }
 }
 @media (max-width:760px) {
@@ -96,10 +76,7 @@
   .room-tools input { font-size: 16px; }
   .room-filters { gap: 16px; }
   .room-row { gap: 9px; padding: 20px 0; }
-  .room-decisions, .result-sheet { padding: 18px; }
-  .shelf-tools { margin: 8px 0 13px; }
-  .gather { bottom: 8px; padding: 12px 15px; gap: 4px; }
-  .gather .primary-button { width: 100%; }
+  .room-decisions { padding: 18px; }
 }
 @media (max-width:380px) {
   .global-nav button { font-size: 12px; gap: 2px; }

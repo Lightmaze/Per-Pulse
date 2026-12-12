@@ -27,16 +27,34 @@ export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<{ body: DirectionEdit; signature: string } | null>(null);
-  const { base, source } = draft;
+  const [base, setBase] = useState(draft.base);
+  const [conflict, setConflict] = useState(false);
+  const { source } = draft;
+  const latest = base && workspace.directions?.find(d => d.id === base.id);
+  const review = conflict && latest && latest.version !== base?.version ? latest : undefined;
+  const choosePages = (head: Direction, ids: string[]) => {
+    setBase(head);
+    select(ids);
+    setConflict(false);
+    setError('');
+  };
+  const taken = (id: string) => {
+    const owner = active(workspace, id);
+    return !!owner && owner.id !== base?.id;
+  };
   const valid = text.trim() && text.trim().length <= 360 &&
     new TextEncoder().encode(JSON.stringify(text.trim())).length <= 1100;
+  const data = { id: base?.id ?? null, version: base?.version ?? 0, text: text.trim(), source, pageIds: selected };
+  const signature = JSON.stringify(data);
+  // Only an identical retry can recover a lost receipt even after ownership
+  // changed. Let the transaction distinguish that case from a new edit.
+  const retry = request.current?.signature === signature;
+  const blocked = busy || !valid || !!review || (!base && !selected.length)
+    || (!retry && selected.some(taken));
   const save = async () => {
-    if (!valid || busy || (!base && !selected.length)) return;
+    if (blocked) return;
     setBusy(true);
     setError('');
-    const data = { id: base?.id ?? null, version: base?.version ?? 0, text: text.trim(), source, pageIds: selected };
-    // Reuse the receipt on a lost response, never after editing the draft.
-    const signature = JSON.stringify(data);
     if (signature !== request.current?.signature) {
       request.current = { signature, body: { ...data, requestId: crypto.randomUUID() } };
     }
@@ -45,7 +63,11 @@ export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
       await refresh();
       saved();
     } catch (problem) {
-      if (problem instanceof ApiError && problem.status === 409) await refresh().catch(() => {});
+      if (problem instanceof ApiError && problem.status === 409) {
+        request.current = null;
+        setConflict(true);
+        await refresh().catch(() => {});
+      }
       setError(errorText(problem));
     } finally { setBusy(false); }
   };
@@ -54,21 +76,29 @@ export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
       <label htmlFor="direction-text">{t('dir.note')}</label>
       <textarea id="direction-text" value={text} rows={4} disabled={busy} onChange={e => change(e.target.value)} />
       <small>{text.trim() && !valid ? t('dir.tooLong') : source ? t('dir.sourceNote') : t('dir.private')}</small>
-      <fieldset disabled={busy}>
+      {review && <section className="direction-conflict" role="alert">
+        <strong>{t('dir.latest')} · v{review.version}</strong>
+        <p>{review.text}</p>
+        <small>{review.pageIds.map(id => workspace.pages.find(p => p.id === id))
+          .map(p => p && pageTitle(p)).join(' · ') || t('dir.archived')}</small>
+        <p>{t('dir.review')}</p>
+        <button type="button" className="secondary-button" onClick={() => choosePages(review, review.pageIds)}>{t('dir.latestPages')}</button>
+        <button type="button" className="secondary-button" onClick={() => choosePages(review, selected)}>{t('dir.myPages')}</button>
+      </section>}
+      <fieldset disabled={busy || !!review}>
         <legend>{t('dir.pick')}</legend>
         <div>{workspace.pages.map(p => {
-          const owner = active(workspace, p.id);
-          const taken = owner && owner.id !== base?.id;
+          const claimed = taken(p.id);
           return <label key={p.id}><input type="checkbox" checked={selected.includes(p.id)}
-            disabled={taken || (!selected.includes(p.id) && selected.length >= 64)}
+            disabled={!selected.includes(p.id) && (claimed || selected.length >= 64)}
             onChange={e => select(e.target.checked ? [...selected, p.id] : selected.filter(id => id !== p.id))} />
-            <span>{pageTitle(p)}</span>{taken && <small>{t('dir.busy')}</small>}</label>;
+            <span>{pageTitle(p)}</span>{claimed && <small>{t('dir.busy')}</small>}</label>;
         })}</div>
       </fieldset>
       <p>{t(!selected.length && base ? 'dir.none' : 'dir.hint')}</p>
       {selected.length > 0 && <small>{t('dir.running')}</small>}
-      {error && <p role="alert" className="error-notice">{error}</p>}
-      <button className="primary-button" type="submit" disabled={busy || !valid || (!base && !selected.length)}>
+      {error && !review && <p role="alert" className="error-notice">{error}</p>}
+      <button className="primary-button" type="submit" disabled={blocked}>
         {t(busy ? 'dir.saving' : selected.length ? 'dir.save' : 'dir.retire')}
       </button>
     </form>

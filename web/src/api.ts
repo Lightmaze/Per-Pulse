@@ -207,10 +207,13 @@ export const api = {
     }),
   stop: (id: string, turnId: string) => request<{ accepted: boolean; repeated: boolean; view: PageView }>(`${pagePath(id)}/execution/stop`, { method: 'POST', body: JSON.stringify({ turnId }) }),
   decide: (id: string, actionId: string, decision: 'allow_once' | 'deny' | 'cancel') => request<ActionReceipt>(`${pagePath(id)}/execution/actions/${encodeURIComponent(actionId)}`, { method: 'POST', body: JSON.stringify({ decision }) }),
-  artifacts: (id: string, cursor: string) =>
+  artifacts: (id: string, cursor: string, identity?: WorkspaceFileIdentity, signal?: AbortSignal) =>
     request<{ pageId: string; artifacts: Artifact[]; truncated: boolean; nextCursor: string | null }>(
-      `${pagePath(id)}/artifacts?cursor=${encodeURIComponent(cursor)}`),
-  artifact: (id: string, artifactId: string) => request<ArtifactRead>(`${pagePath(id)}/artifacts/${encodeURIComponent(artifactId)}`),
+      `${pagePath(id)}/artifacts?cursor=${encodeURIComponent(cursor)}`,
+      { headers: identity && pulseWriteHeaders(identity), signal }),
+  artifact: (id: string, artifactId: string, identity?: WorkspaceFileIdentity) =>
+    request<ArtifactRead>(`${pagePath(id)}/artifacts/${encodeURIComponent(artifactId)}`,
+      { headers: identity && pulseWriteHeaders(identity) }),
   commandOutput: (id: string, actionId: string, stream: CommandOutputStream, offset: number, signal: AbortSignal) =>
     request<CommandOutputRead>(`${pagePath(id)}/execution/commands/${encodeURIComponent(actionId)}/${stream}?offset=${offset}&limit=4000`, { signal }),
   downloadCommandOutput: async (id: string, output: CommandOutput, stream: CommandOutputStream, signal: AbortSignal) => {
@@ -218,8 +221,9 @@ export const api = {
     return verifiedDownload(response, output.streams[stream]!.sha256, 'command_output_unverified');
   },
   undoArtifact: (id: string, artifactId: string) => request<{ pageId: string; artifact: Artifact }>(`${pagePath(id)}/artifacts/${encodeURIComponent(artifactId)}/undo`, { method: 'POST', body: JSON.stringify({}) }),
-  downloadArtifact: async (id: string, artifact: Artifact, signal: AbortSignal) => {
-    const response = await fetchResponse(`${pagePath(id)}/artifacts/${encodeURIComponent(artifact.id)}/download`, { signal });
+  downloadArtifact: async (id: string, artifact: Artifact, signal: AbortSignal, identity?: WorkspaceFileIdentity) => {
+    const response = await fetchResponse(`${pagePath(id)}/artifacts/${encodeURIComponent(artifact.id)}/download`,
+      { signal, headers: identity && pulseWriteHeaders(identity) });
     return verifiedDownload(response, artifact.sha256, 'artifact_download_unverified');
   },
   rename: (id: string, title: string) => request<PageView>(pagePath(id), { method: 'PATCH', body: JSON.stringify({ title }) }),

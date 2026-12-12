@@ -91,6 +91,36 @@ def factory(scope):
         current = max(i for i, row in enumerate(messages) if row["role"] == "user")
         task = messages[current]["content"]
         results = [json.loads(row["content"]) for row in messages[current + 1:] if row["role"] == "tool"]
+        # Exercise the attachment sent by Home, not a path remembered from the
+        # source Work or a synthetic copy of its contents.
+        if "Build a new brief from this selected report." in task:
+            assert not (scope.context_id or "").startswith("work:")
+            source, = json.loads(task.rsplit("[Attached workspace materials]\n", 1)[1].splitlines()[0])["files"]
+            assert source["path"] == "report-delivery.md"
+            assert all(row["status"] == "succeeded" for row in results), results
+            if not results:
+                name, arguments = "reading", {"op": "open", "path": source["path"],
+                    "expected_digest": source["sha256"], "max_chars": 2000}
+            elif len(results) == 1:
+                passage = results[0]["output"]
+                assert passage["kind"] == "pulse.reading-passage.v1"
+                assert passage["source"]["digest"] == source["sha256"]
+                assert passage["next"] is None
+                finding = passage["content"].strip().splitlines()[-1]
+                name, arguments = "mutate_file", {"path": "home-report-brief.md",
+                    "expected_digest": None, "content": "# Home brief\n\n" + finding + "\n"}
+            else:
+                assert len(results) == 2
+                payload = {"choices": [{"index": 0, "delta": {"content": "The new Home brief is ready."},
+                                       "finish_reason": "stop"}]}
+                return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                    content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
+            payload = {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0,
+                "id": f"home-report-reuse-{len(results)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)}}]},
+                "finish_reason": "tool_calls"}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
         if task == DERIVED_TASK and results and results[-1]["status"] != "succeeded":
             # Synthetic data only: expose the failed native outcome in CI
             # rather than allowing a swallowed fixture assertion to time out.

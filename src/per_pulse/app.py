@@ -761,18 +761,25 @@ def create_app(
         return StreamingResponse(_reply_events(read, request), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    def artifact_reader(request: Request):
+        # The results reader binds all three reads to the same workspace
+        # snapshot. Page clients that already own a view can omit the headers.
+        if "x-per-pulse-world" in request.headers or "x-per-pulse-service-instance" in request.headers:
+            return checked_workspace(request).artifacts
+        return pages(request).artifacts
+
     @app.get("/api/pages/{page_id}/artifacts")
     def artifacts(page_id: str, request: Request, cursor: str | None = Query(default=None, max_length=2048)):
-        return pages(request).artifacts.snapshot(page_id, cursor=cursor)
+        return artifact_reader(request).snapshot(page_id, cursor=cursor)
 
     @app.get("/api/pages/{page_id}/artifacts/{artifact_id}")
     def artifact(page_id: str, artifact_id: str, request: Request):
-        return pages(request).artifacts.read(page_id, artifact_id)
+        return artifact_reader(request).read(page_id, artifact_id)
 
     @app.get("/api/pages/{page_id}/artifacts/{artifact_id}/download", response_class=Response,
              responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
     def download_artifact(page_id: str, artifact_id: str, request: Request):
-        result = pages(request).artifacts.download(page_id, artifact_id)
+        result = artifact_reader(request).download(page_id, artifact_id)
         # RFC 6266: offer only a basename, with UTF-8 filename* and an ASCII
         # fallback. The browser controls the destination; no file is served by
         # reopening a path after the version/content checks above.

@@ -19,12 +19,19 @@ in separate conversations. If the destination changes, change it in one place.
    Saving alone starts no work. An already dispatched action can finish.
    Approvals stay with the originating Work. Background activity has its own
    on/off control and spending allowance.
-5. **Results** shows a snapshot of the latest completed reply on each page
-   plus its file history. Refresh for updates. Open a file to verify the saved
-   version against the workspace, or open the original page to manage it.
-   Pick up to four Work excerpts and add them to the Home draft. Edit the text
-   and send when ready. Each source opens at its original message, even after
-   the Work receives later replies.
+5. Open **Results** from any page. Search the loaded page names, latest
+   reply excerpts and file names. Filter by replies or files. On desktop,
+   read the selection alongside the list. On a phone, open the preview and
+   close it to return to the list. Refresh to pick up new arrivals.
+6. Pick up to four Work excerpts to bring back to the Home draft. Or open
+   a Work file, check the version and choose **Add full file to Home draft**.
+   Leave the preview while the file is being checked to cancel the handoff.
+   Home keeps your unsent writing. Edit the text and send when ready.
+   Each excerpt opens at its original message, even after later replies.
+7. If someone saved another version of the direction while you were editing,
+   review the latest wording and pages alongside your draft. Choose which set
+   of pages to start with, remove any now assigned elsewhere and save again.
+   Your draft text stays editable until you decide.
 
 ## What persists
 
@@ -43,6 +50,10 @@ to follow those links.
 
 Results are read in small batches, eight pages in the browser. Previews use
 up to 650 characters per reply. Files use the existing artifact reader and
-version check. Selections stay in this tab while you inspect a source. Add
+version check. Load more pages or earlier files to extend the search.
+An earlier version label compares entries in the loaded list. Opening the
+file checks the actual bytes in the workspace.
+
+Selections stay in this tab while you inspect a source. Add
 them to the draft to keep them across reloads. Drafts use local browser
 storage. Navigation references are bound to the accepted user message on send.

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, invalidatedFile } from '../api';
 import { useLanguage, type Translate } from '../i18n';
-import type { Artifact, ArtifactRead, PageView } from '../types';
+import type { Artifact, ArtifactRead, PageView, WorkspaceFileIdentity } from '../types';
 import { TextDocument } from './TextDocument';
 
 function unavailableReason(reason: string | null, t: Translate): string {
@@ -13,9 +13,9 @@ function unavailableReason(reason: string | null, t: Translate): string {
   return t('artifacts.missing');
 }
 
-export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: Pick<PageView, 'page' | 'artifacts' | 'artifactsTruncated'> & {
+export function PageArtifacts({ view, inspect, identity, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: Pick<PageView, 'page' | 'artifacts' | 'artifactsTruncated'> & {
     artifactsNextCursor?: string | null; provider?: PageView['provider'];
-  }; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {
+  }; inspect?: Artifact; identity?: WorkspaceFileIdentity; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {
   const { t, errorText } = useLanguage();
   const [opened, setOpened] = useState<string | null>(null);
   const openedArtifact = useRef<string | null>(null);
@@ -86,7 +86,6 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
       }
     }
   };
-  if (!view.artifacts?.length && !view.artifactsTruncated) return null;
 
   const closePreview = () => {
     requestId.current++;
@@ -104,7 +103,11 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
     openedArtifact.current = artifact.id;
     setOpened(artifact.id); setResult(null); setLoading(true); setError('');
     try {
-      const next = await api.artifact(view.page.id, artifact.id);
+      const next = await api.artifact(view.page.id, artifact.id, identity);
+      if (next.pageId !== artifact.pageId || next.artifact.id !== artifact.id
+          || next.artifact.sha256 !== artifact.sha256 || next.artifact.path !== artifact.path) {
+        throw new Error(t('library.referenceUnconfirmed'));
+      }
       if (current === requestId.current) setResult(next);
     } catch (problem) {
       if (current === requestId.current) setError(problem);
@@ -116,7 +119,7 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
     const controller = new AbortController();
     downloadRequest.current = controller; setDownloadState('loading'); setError(null);
     try {
-      const file = await api.downloadArtifact(view.page.id, artifact, controller.signal);
+      const file = await api.downloadArtifact(view.page.id, artifact, controller.signal, identity);
       // Leaving this page, closing the preview or opening another result
       // cancels a pending download before any browser-side file action.
       if (controller.signal.aborted) return;
@@ -179,6 +182,35 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
     problem instanceof ApiError && problem.code === 'artifact_version_changed' ? t('artifacts.undoChanged') : errorText(problem);
   const canUndo = Boolean(view.provider?.workspaceActions);
 
+  // The Results reader is keyed to an explicitly opened version. Reuse
+  // the same preview, transfer verification and recovery as the source page.
+  useEffect(() => {
+    if (inspect) void read(inspect, true);
+  }, [inspect?.pageId, inspect?.id, inspect?.sha256]);
+  const preview = (artifact: Artifact) => <div className="artifact-preview">
+        {loading ? <p role="status">{t('artifacts.reading')}</p> : null}
+        {error ? <p role="alert">{errorText(error)}</p> : null}
+        {result?.state === 'current' ? <>
+          <TextDocument key={artifact.id} path={artifact.path} content={result.content ?? ''} truncated={result.truncated} />
+          {result.truncated ? <p>{t('artifacts.limited')}</p> : null}
+          {result.redacted ? <p>{t('artifacts.redacted')}</p> : null}
+          <p className="artifact-provenance">{inspect ? t('room.checked', { digest: artifact.sha256.slice(0,8) })
+            : t('artifacts.provenance', { time: new Date(artifact.createdAt).toLocaleString() })}</p>
+          {result.downloadable ? <div className="artifact-actions">
+            <button type="button" className="secondary-button" disabled={downloadState === 'loading' || carrying} onClick={() => void download(artifact)}>{t(downloadState === 'loading' ? 'artifacts.downloading' : 'artifacts.download')}</button>
+            {onUseInHome && view.page.kind === 'work' ? <button type="button" className="secondary-button" disabled={carrying || downloadState === 'loading'} onClick={() => void useInHome(artifact)}>{t(carrying ? 'library.artifactToHomeBusy' : 'library.artifactToHome')}</button> : null}
+            {onUseInWork ? <button type="button" className="secondary-button" disabled={carrying || downloadState === 'loading'} onClick={() => onUseInWork(artifact)}>{t('library.artifactToWork')}</button> : null}
+            {onCreateWork ? <button type="button" className="secondary-button" disabled={carrying || downloadState === 'loading'} onClick={() => onCreateWork(artifact)}>{t('library.artifactToNewWork')}</button> : null}
+            {downloadState === 'started' ? <span role="status">{t('artifacts.downloadStarted')}</span> : null}
+          </div> : null}
+          {!result.downloadable && !result.redacted ? <p className="artifact-intro">{t('artifacts.originalUnavailable')}</p> : null}
+          {onUseInHome && view.page.kind === 'work' && result.downloadable ? <p className="artifact-intro">{t('library.artifactToHomeHint')}</p> : null}
+          {onUseInWork && result.downloadable ? <p className="artifact-intro">{t('library.artifactToWorkHint')}</p> : null}
+        </> : result?.state === 'changed' ? <p role="status">{t('artifacts.changed')}</p> : result ? <p role="status">{unavailableReason(result.reason, t)}</p> : null}
+        {!loading ? <button type="button" className="text-button" onClick={() => void read(artifact, true)}>{t('artifacts.refresh')}</button> : null}
+      </div>;
+  if (inspect) return preview(inspect);
+  if (!view.artifacts?.length && !view.artifactsTruncated) return null;
   return <section className="page-artifacts" aria-label={t('artifacts.title')}>
     <h2>{t('artifacts.title')}</h2>
     <p className="artifact-intro">{t('artifacts.intro')}</p>
@@ -192,27 +224,7 @@ export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, on
           onClick={() => void undo(artifact)}>{t(undoing === artifact.id ? 'artifacts.undoing' : 'artifacts.undo')}</button> : null}
       </div>
       {undoError?.id === artifact.id ? <p className="artifact-undo-error" role="alert">{undoErrorText(undoError.problem)}</p> : null}
-      {opened === artifact.id ? <div className="artifact-preview">
-        {loading ? <p role="status">{t('artifacts.reading')}</p> : null}
-        {error ? <p role="alert">{errorText(error)}</p> : null}
-        {result?.state === 'current' ? <>
-          <TextDocument key={artifact.id} path={artifact.path} content={result.content ?? ''} truncated={result.truncated} />
-          {result.truncated ? <p>{t('artifacts.limited')}</p> : null}
-          {result.redacted ? <p>{t('artifacts.redacted')}</p> : null}
-          <p className="artifact-provenance">{t('artifacts.provenance', { time: new Date(artifact.createdAt).toLocaleString() })}</p>
-          {result.downloadable ? <div className="artifact-actions">
-            <button type="button" className="secondary-button" disabled={downloadState === 'loading' || carrying} onClick={() => void download(artifact)}>{t(downloadState === 'loading' ? 'artifacts.downloading' : 'artifacts.download')}</button>
-            {onUseInHome && view.page.kind === 'work' ? <button type="button" className="secondary-button" disabled={carrying || downloadState === 'loading'} onClick={() => void useInHome(artifact)}>{t(carrying ? 'library.artifactToHomeBusy' : 'library.artifactToHome')}</button> : null}
-            {onUseInWork ? <button type="button" className="secondary-button" disabled={carrying || downloadState === 'loading'} onClick={() => onUseInWork(artifact)}>{t('library.artifactToWork')}</button> : null}
-            {onCreateWork ? <button type="button" className="secondary-button" disabled={carrying || downloadState === 'loading'} onClick={() => onCreateWork(artifact)}>{t('library.artifactToNewWork')}</button> : null}
-            {downloadState === 'started' ? <span role="status">{t('artifacts.downloadStarted')}</span> : null}
-          </div> : null}
-          {!result.downloadable && !result.redacted ? <p className="artifact-intro">{t('artifacts.originalUnavailable')}</p> : null}
-          {onUseInHome && view.page.kind === 'work' && result.downloadable ? <p className="artifact-intro">{t('library.artifactToHomeHint')}</p> : null}
-          {onUseInWork && result.downloadable ? <p className="artifact-intro">{t('library.artifactToWorkHint')}</p> : null}
-        </> : result?.state === 'changed' ? <p role="status">{t('artifacts.changed')}</p> : result ? <p role="status">{unavailableReason(result.reason, t)}</p> : null}
-        {!loading ? <button type="button" className="text-button" onClick={() => void read(artifact, true)}>{t('artifacts.refresh')}</button> : null}
-      </div> : null}
+      {opened === artifact.id && preview(artifact)}
     </li>)}</ul>
     {nextCursor ? <button type="button" className="text-button" disabled={olderLoading}
       onClick={() => void loadEarlier()}>{t(olderLoading ? 'artifacts.loadingEarlier' : 'artifacts.showEarlier')}</button> : null}
