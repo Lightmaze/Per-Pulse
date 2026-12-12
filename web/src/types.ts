@@ -213,6 +213,7 @@ export type ResponseLanguage = 'auto' | 'en' | 'zh-CN';
 export type WorkspaceSettings = { responseLanguage: ResponseLanguage };
 
 export type Bootstrap = {
+  directions?: Direction[];
   name: 'Per Pulse';
   version: string;
   workspaceId: string;
@@ -441,3 +442,9 @@ export type PulseObservation = {
   serviceInstanceId: string;
   pulse: PulseState;
 };
+
+export type Direction = {
+  id: string; version: number; createdAt: string; text: string; pageIds: string[];
+  source: { pageId: string; messageId: string } | null;
+};
+export type DirectionEdit = Omit<Direction, 'createdAt' | 'id'> & { id: string | null; requestId: string };

@@ -13,7 +13,8 @@ import { initialWorkHandoffExcerpt } from '../workHandoffExcerpt';
 import { readTransferPresentation } from '../transferPresentation';
 import { useLiveReply } from '../liveReply';
 
-export function Conversation({ view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, onUseReportedFile, stale = false }: {
+export function Conversation({ onDirection, view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, onUseReportedFile, stale = false }: {
+  onDirection: (text: string, messageId: string) => void;
   view: PageView; pages: PageSummary[]; navigate: Navigate; onCreate: (message?: Message, excerpt?: string, needsExactExcerpt?: boolean) => void; onReference: (message: Message) => void; onReturn: (message: Message, selection: string, needsExactExcerpt: boolean) => void; onTransfer?: (message: Message, excerpt: string) => void; onHistory: (beforeMessageId: string) => void; onFind: () => void; stale?: boolean;
   onSaveExample?: (message: Message, excerpt: string, needsExactExcerpt: boolean) => void;
   onMaterial?: (materialId: string, pageId: string) => void;
@@ -34,7 +35,7 @@ export function Conversation({ view, pages, navigate, onCreate, onReference, onR
       const transferPresentation = readTransferPresentation(message);
       const referenceKey = JSON.stringify(message.references.map(({ id, targetPageId, label }) => ({ id, targetPageId, label })));
       return <article className={`message message-${message.role}`} id={`message-${message.id}`} data-message-id={message.id} key={message.id} tabIndex={-1} aria-label={t(message.role === 'user' ? 'conversation.yourMessage' : message.role === 'assistant' ? 'conversation.assistantMessage' : 'conversation.workspaceMessage')}>
-      <div className="message-label">{message.pageSource ? t('source.heading') : message.role === 'user' ? t('conversation.you') : message.role === 'assistant' ? 'Per Pulse' : t('conversation.workspace')}</div>
+      <div className="message-label">{message.pageSource ? t('source.heading') : message.role === 'user' ? t('conversation.you') : message.role === 'assistant' ? <><Icon name="pulse" size={20} /> Per Pulse</> : t('conversation.workspace')}</div>
       {!message.pageSource && message.sourcePageId && message.sourcePageId !== view.page.id ? <div className="source-line">{t("conversation.from")} <SessionLink pageId={message.sourcePageId} label={pageMap.get(message.sourcePageId) ? pageTitle(pageMap.get(message.sourcePageId)!) : t('conversation.sourcePage')} targetMessageId={message.sourceMessageId ?? undefined} origin={{ pageId: view.page.id, messageId: message.id }} navigate={navigate} /></div> : null}
       <ReplayOrigin message={message} pageId={view.page.id} navigate={navigate} />
       {message.pageSource ? <PageSourceContent message={message} pageId={view.page.id} navigate={navigate} sourceTitle={message.sourcePageId && pageMap.get(message.sourcePageId) ? pageTitle(pageMap.get(message.sourcePageId)!) : undefined} /> : transferPresentation ? <div className="transfer-presentation">
@@ -53,6 +54,15 @@ export function Conversation({ view, pages, navigate, onCreate, onReference, onR
       <div className="message-footer">
         {activity ? <span className={`message-status tone-${activity.tone}`} title={t(activity.detailKey, activity.detailParams)}>{t(activity.labelKey)}</span> : null}
         <div className="message-actions">
+          {message.role !== 'system' && <button className="set-direction" disabled={stale}
+            onMouseDown={event => { if (!window.getSelection()?.isCollapsed) event.preventDefault(); }}
+            onClick={event => {
+              const selection = window.getSelection();
+              const root = event.currentTarget.closest('article');
+              const excerpt = selection && root?.contains(selection.anchorNode) && root.contains(selection.focusNode)
+                ? selection.toString().trim() : '';
+              onDirection(excerpt || messageBody(message), message.id);
+            }}><Icon name="edit" size={14} />{t('dir.new')}</button>}
           <CopyButton text={message.content} label={t('conversation.copyMessage')} />
           {onResultFeedback && view.page.kind === 'work' && message.role === 'assistant' && message.status === 'settled' ? <button type="button" onClick={() => onResultFeedback(view.page.id, message.id)}>{t('learning.feedbackOnResult')}</button> : null}
           {onResultFeedback && view.page.kind === 'home' && message.reportedArtifact && message.sourcePageId === message.reportedArtifact.pageId && message.sourceMessageId ? <button type="button" onClick={() => onResultFeedback(message.reportedArtifact!.pageId, message.sourceMessageId!, message.id)}>{t('learning.feedbackOnResult')}</button> : null}

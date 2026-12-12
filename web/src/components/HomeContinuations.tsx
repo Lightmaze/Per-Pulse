@@ -8,12 +8,13 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { homeContinuations, homeWorkNeedsAttention, verifiedHomePulse } from '../homeContinuations';
 import { useLanguage } from '../i18n';
-import { markVisitedLocalEvent, readVisitedLocalEvents } from '../storage';
+import { readVisitedLocalEvents } from '../storage';
 import { pulseActivityLabel } from '../pulseActivityLabels';
 import type { Bootstrap, PageSummary, PulseHistoricalResult, PulseObservation, PulseResultHistory } from '../types';
 import type { Navigate } from './SessionLink';
 
-export function HomeContinuations({ pages, navigate, workspaceId, serviceInstanceId, readWorkspace }: {
+export function HomeContinuations({ pages, navigate, openLocalResult, workspaceId, serviceInstanceId, readWorkspace }: {
+  openLocalResult: (eventId: string, pageId: string, messageId: string) => void;
   pages: PageSummary[];
   navigate: Navigate;
   workspaceId: string;
@@ -32,7 +33,7 @@ export function HomeContinuations({ pages, navigate, workspaceId, serviceInstanc
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState(false);
   const historyReading = useRef(false);
-  const [visited, setVisited] = useState<{ workspaceId: string; eventIds: string[] }>(() => ({
+  const [visited] = useState<{ workspaceId: string; eventIds: string[] }>(() => ({
     workspaceId, eventIds: readVisitedLocalEvents(workspaceId),
   }));
   // Foreground Work and Pulse are read independently. Do not pair their
@@ -200,14 +201,6 @@ export function HomeContinuations({ pages, navigate, workspaceId, serviceInstanc
   const titleOf = (id: string) => id === 'home' ? t('app.home')
     : currentPages.find(page => page.id === id)?.title ?? '';
   const open = (id: string, messageId?: string) => navigate(id, { pageId: 'home' }, messageId);
-  const openLocalResult = (eventId: string, id: string, messageId: string) => {
-    // A read receipt is confined to this browser and World. Inspecting the
-    // causal source alone does not mark the receiving result as visited.
-    const eventIds = markVisitedLocalEvent(workspaceId, eventId);
-    setVisited({ workspaceId, eventIds });
-    open(id, messageId);
-  };
-
   return <>
     {unavailable ? <section className="home-continuations" aria-label={t('pulse.home.unavailableTitle')}>
       <h2>{t('pulse.home.unavailableTitle')}</h2>

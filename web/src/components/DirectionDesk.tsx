@@ -1,0 +1,171 @@
+// Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
+import { useEffect, useRef, useState } from 'react';
+import { api, ApiError } from '../api';
+import { useLanguage } from '../i18n';
+import { pageHref } from '../storage';
+import type { Bootstrap, Direction, DirectionEdit } from '../types';
+import { Dialog } from './Dialog';
+import { Icon } from './Icon';
+import type { Navigate } from './SessionLink';
+
+export type Edit = { base?: Direction; text: string; source: Direction['source']; pageIds: string[] };
+type Props = { workspace: Bootstrap; page: string; navigate: Navigate; close: () => void;
+  edit: (draft: Edit) => void; stale: boolean };
+const active = (workspace: Bootstrap, page: string) => workspace.directions?.find(d => d.pageIds.includes(page));
+export function draftFor(workspace: Bootstrap, page: string, text?: string, messageId?: string): Edit {
+  const base = active(workspace, page);
+  return { base, text: text ?? base?.text ?? '', pageIds: base?.pageIds ?? [page],
+    source: messageId ? { pageId: page, messageId } : null };
+}
+
+export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
+  workspace: Bootstrap; draft: Edit; close: () => void; saved: () => void; refresh: () => Promise<unknown>;
+}) {
+  const { t, pageTitle, errorText } = useLanguage();
+  const [text, change] = useState(draft.text);
+  const [selected, select] = useState(draft.pageIds);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const request = useRef<DirectionEdit | null>(null);
+  const { base, source } = draft;
+  const valid = text.trim() && text.trim().length <= 360 &&
+    new TextEncoder().encode(JSON.stringify(text.trim())).length <= 1100;
+  const save = async () => {
+    if (!valid || busy || (!base && !selected.length)) return;
+    setBusy(true);
+    setError('');
+    const data = { id: base?.id ?? null, version: base?.version ?? 0, text: text.trim(), source, pageIds: selected };
+    // Reuse the receipt on a lost response, never after editing the draft.
+    if (!request.current || JSON.stringify(data) !== JSON.stringify({ ...request.current, requestId: undefined })) {
+      request.current = { ...data, requestId: crypto.randomUUID() };
+    }
+    try {
+      await api.revise(request.current, workspace);
+      await refresh();
+      saved();
+    } catch (problem) {
+      if (problem instanceof ApiError && problem.status === 409) await refresh().catch(() => {});
+      setError(errorText(problem));
+    } finally { setBusy(false); }
+  };
+  return <Dialog className="direction-editor" title={t(base ? 'dir.edit' : 'dir.new')} initialFocus="textarea" onClose={() => { if (!busy) close(); }}>
+    <form onSubmit={event => { event.preventDefault(); void save(); }}>
+      <label htmlFor="direction-text">{t('dir.note')}</label>
+      <textarea id="direction-text" value={text} rows={4} disabled={busy} onChange={e => change(e.target.value)} />
+      <small>{text.trim() && !valid ? t('dir.tooLong') : source ? t('dir.sourceNote') : t('dir.private')}</small>
+      <fieldset disabled={busy}>
+        <legend>{t('dir.pick')}</legend>
+        <div>{workspace.pages.map(p => {
+          const owner = active(workspace, p.id);
+          const taken = owner && owner.id !== base?.id;
+          return <label key={p.id}><input type="checkbox" checked={selected.includes(p.id)}
+            disabled={taken || (!selected.includes(p.id) && selected.length >= 64)}
+            onChange={e => select(e.target.checked ? [...selected, p.id] : selected.filter(id => id !== p.id))} />
+            <span>{pageTitle(p)}</span>{taken && <small>{t('dir.busy')}</small>}</label>;
+        })}</div>
+      </fieldset>
+      <p>{t(!selected.length && base ? 'dir.none' : 'dir.hint')}</p>
+      {selected.length > 0 && <small>{t('dir.running')}</small>}
+      {error && <p role="alert" className="error-notice">{error}</p>}
+      <button className="primary-button" type="submit" disabled={busy || !valid || (!base && !selected.length)}>
+        {t(busy ? 'dir.saving' : selected.length ? 'dir.save' : 'dir.retire')}
+      </button>
+    </form>
+  </Dialog>;
+}
+
+function Revisions({ head, workspace, edit, navigate, stale }: Props & {head: Direction}) {
+  const { t, locale, errorText, pageTitle } = useLanguage();
+  const [rows, setRows] = useState([head]);
+  const [problem, failed] = useState('');
+  const [loading, wait] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+  const more = async (before: number) => {
+    controller.current?.abort();
+    const abort = new AbortController();
+    controller.current = abort;
+    failed(''); wait(true);
+    try {
+      const next = await api.revisions(head.id, workspace, before, abort.signal);
+      if (!abort.signal.aborted) setRows(r => [...r, ...next]);
+    } catch (e) {
+      if (!abort.signal.aborted) failed(errorText(e));
+    } finally { if (!abort.signal.aborted) wait(false); }
+  };
+  useEffect(() => {
+    if (head.version > 1) void more(head.version);
+    return () => controller.current?.abort();
+  }, [head.id, head.version]);
+  const earliest = rows[rows.length - 1].version;
+  const title = (id: string) => {
+    const p = workspace.pages.find(p => p.id === id);
+    return p ? pageTitle(p) : id;
+  };
+  const download = () => {
+    const lines = rows.map(d => [
+      '## v' + d.version + ' · ' + d.createdAt,
+      d.text, d.pageIds.map(title).join(' · ') || t('dir.archived'),
+      d.source ? location.origin + pageHref(d.source.pageId, d.source.messageId) : '',
+    ].filter(Boolean).join('\n\n'));
+    const url = URL.createObjectURL(new Blob(['# Per Pulse\n\n', lines.join('\n\n')], { type: 'text/markdown;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.download = 'PerPulse-' + head.id.slice(0, 8) + '-v' + head.version + '.md';
+    a.href = url; a.click(); window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+  return <section className="revisions">
+    <h3>{t('dir.history')}</h3>
+    <ol>{rows.map(d => <li key={d.version}>
+      <div><b>v{d.version}</b> <time dateTime={d.createdAt}>{new Date(d.createdAt).toLocaleString(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time></div>
+      {d.version !== head.version && <p>{d.text}</p>}
+      <small>{d.pageIds.map(title).join(' · ') || t('dir.archived')}</small>
+      <div>{d.source && <button onClick={() => navigate(d.source!.pageId, undefined, d.source!.messageId)}>{t('dir.source')} ↗</button>}
+      {d.version !== head.version && <button disabled={stale} onClick={() => edit({
+        base: head, text: d.text, pageIds: head.pageIds, source: d.source,
+      })}>{t('dir.restore')}</button>}</div>
+    </li>)}</ol>
+    {problem && <p role="alert">{problem}</p>}
+    {earliest > 1 ? <button disabled={loading} onClick={() => void more(earliest)}>{t(problem ? 'dir.retry' : 'dir.more')}</button>
+      : <button className="brief-download" onClick={download}>↓ {t('dir.export')}</button>}
+  </section>;
+}
+
+export function DirectionDesk(props: Props) {
+  const { workspace, page, edit, navigate, stale } = props;
+  const { t, pageTitle } = useLanguage();
+  const [chosen, choose] = useState<string>();
+  const attached = active(workspace, page);
+  const head = workspace.directions?.find(d => d.id === chosen) ?? attached;
+  const others = workspace.directions?.filter(d => d.id !== head?.id);
+  return <div className="desk-content">
+    <div className="desk-heading"><h2>{t('dir.title')}</h2>
+      {head && <span>v{head.version}</span>}
+      <button className="icon-button" disabled={stale} aria-label={t(head ? 'dir.edit' : 'dir.new')}
+        onClick={() => edit(head ? { base: head, text: head.text, source: null, pageIds: head.pageIds } : draftFor(workspace, page))}>
+        <Icon name={head ? 'edit' : 'plus'} size={17} />
+      </button>
+    </div>
+    {stale && <p role="status">{t('dir.stale')}</p>}
+    {chosen && head && head !== attached && <button onClick={() => choose(undefined)}>← {t('app.back')}</button>}
+    {head ? <>
+      <p className="direction-statement">{head.text}</p>
+      {!attached && <button disabled={stale} onClick={() => edit({ base: head, text: head.text,
+        pageIds: [...head.pageIds, page], source: null })}>{t('dir.join')}</button>}
+      <section className="linked-pages">
+        <h3>{t(head.pageIds.length ? 'dir.linked' : 'dir.archived')}</h3>
+        {workspace.pages.filter(p => head.pageIds.includes(p.id)).map(p =>
+          <button key={p.id} onClick={() => navigate(p.id)} aria-current={p.id === page ? 'page' : undefined}>
+            <Icon name={p.kind === 'home' ? 'home' : 'page'} size={16}/><span>{pageTitle(p)}</span>
+            {p.status === 'working' || p.status === 'needs_attention' || p.status === 'error' ?
+              <small>{t(p.status === 'working' ? 'dir.working' : p.status === 'error' ? 'dir.error' : 'dir.needs')}</small> : null}
+          </button>)}
+      </section>
+      <Revisions {...props} head={head} key={head.id + head.version} />
+    </> : <div className="desk-empty"><p>{t('dir.empty')}</p>
+      <button disabled={stale} onClick={() => edit(draftFor(workspace, page))}><Icon name="plus" size={15} /> {t('dir.new')}</button></div>}
+    {others?.length ? <section className="other-directions">
+      <h3>{t('dir.other')}</h3>
+      {others.map(d => <button key={d.id} onClick={() => choose(d.id)}>
+        {d.pageIds.length ? '' : t('dir.archived') + ' · '}{d.text}</button>)}
+    </section> : null}
+  </div>;
+}

@@ -6,7 +6,8 @@ import { useLanguage } from '../i18n';
 import { interceptNavigation, type Navigate } from './SessionLink';
 import { SIDEBAR_PAGE_BATCH, sidebarPageWindow } from '../sidebarPages';
 
-export function Sidebar({ bootstrap, sendingPages, sendErrors, activePageId, stale = false, open, close, navigate, onSearch, onCreate, onSettings }: {
+export function Sidebar({ onFiles, onLearning, bootstrap, sendingPages, sendErrors, activePageId, stale = false, open, close, navigate, onSearch, onCreate, onSettings }: {
+  onFiles: () => void; onLearning: () => void;
   bootstrap: Bootstrap | null; sendingPages: Record<string, boolean>; sendErrors: Record<string, string>; activePageId: string; stale?: boolean; open: boolean; close: () => void; navigate: Navigate; onSearch: () => void; onCreate: () => void; onSettings: () => void;
 }) {
   const { t, pageTitle } = useLanguage();
@@ -28,9 +29,11 @@ export function Sidebar({ bootstrap, sendingPages, sendErrors, activePageId, sta
         <a href="/" className={`nav-row ${activePageId === 'home' ? 'is-active' : ''}`} aria-current={activePageId === 'home' ? 'page' : undefined} onClick={event => interceptNavigation(event, () => navigate('home'))}><Icon name="home" /><span>{t('sidebar.home')}</span>{homeNeedsCheck
           ? <span className="attention-mark" aria-label={t('sidebar.checkMessage')} title={t('sidebar.checkMessage')}>!</span>
           : homeSaving ? <span className="working-dot" aria-label={t('sidebar.savingMessage')} title={t('sidebar.savingMessage')} /> : null}</a>
+        <button className="nav-row" onClick={onFiles}><Icon name="books" /><span>{t('dir.files')}</span></button>
+        {bootstrap?.postureEnabled && <button className="nav-row" onClick={onLearning}><Icon name="star" /><span>{t('dir.examples')}</span></button>}
         <button className="nav-row" onClick={onSearch}><Icon name="search" /><span>{t('sidebar.search')}</span></button>
       </nav>
-      <div className="pages-label"><span>{t('sidebar.pages')}</span><button className="icon-button" aria-label={t('sidebar.createPage')} title={t('sidebar.createPage')} onClick={onCreate}><Icon name="plus" size={17} /></button></div>
+      <div className="pages-label"><span>{t('dir.work')}</span><button className="icon-button" aria-label={t('sidebar.createPage')} title={t('sidebar.createPage')} onClick={onCreate}><Icon name="plus" size={17} /></button></div>
       {pages.length > SIDEBAR_PAGE_BATCH ? <div className="sidebar-page-filter">
         <Icon name="search" size={16} />
         <input type="search" aria-label={t('sidebar.filterPages')} placeholder={t('sidebar.filterPages')}
