@@ -15,7 +15,7 @@ from typing import Any
 
 from .context_window import (
     OMITTED_NOTE, _boundary_at, _recent_omitted_user_note, _saved_user_source,
-    _project_saved_tool_result, estimate_tokens, fit_context,
+    _project_saved_tool_result, _project_saved_user_input, estimate_tokens, fit_context,
 )
 from .errors import ProviderProtocolError
 
@@ -134,6 +134,12 @@ def _committed_batch(rows: Sequence[Record], budget: int) -> tuple[Record, ...]:
     if (not tools or len(tools) != batch[end - 1]["tool_call_count"]
             or any(r["role"] != "tool" or not r.get("message_id") for r in tools)):
         return ()
+    # A large user input reached the first decision as an addressed view.
+    # Keep that same representation for the committed continuation. Restoring
+    # its raw bytes here can strand an effect after it has already happened.
+    opening = _project_saved_user_input(batch[0], budget)
+    if opening is not None:
+        batch = (opening, *batch[1:])
     if sum(map(estimate_tokens, batch)) <= budget + 2048:
         return tuple(batch)
     retained = (*batch[:end], *(_project_saved_tool_result(r) or r for r in tools))

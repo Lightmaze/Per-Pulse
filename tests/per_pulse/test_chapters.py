@@ -131,3 +131,62 @@ def test_recalled_answer_is_addressable_without_requoting_the_old_source(output)
     assert '"message_id":"original-4"' in marker
     assert "The next decision remains visible." in marker
     assert rows[3]["content"] == "Answer includes old raw material."
+
+
+@pytest.mark.parametrize("budget,size", [(1024, 3500), (2048, 7000)])
+def test_admitted_opening_survives_one_committed_write_and_restart(tmp_path, monkeypatch, budget, size):
+    """A real approved write must not strand its own follow-up request."""
+    from test_artifacts import _approve, _client, _factory
+    from test_pulse_integration import eventually, view
+
+    monkeypatch.setenv("P_PULSE_CONTEXT_TOKENS", str(budget))
+    opening = "WRITE_NOTE\n" + ("snow " * 5000) + "\nKeep the original ending."
+    content = "x" * size
+    requests = []
+    factory = _factory(monkeypatch, {"WRITE_NOTE": {
+        "path": "note.txt", "expected_digest": None, "content": content,
+    }}, requests)
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        created = client.post("/api/pages", json={"title": "Field notes", "instruction": opening})
+        assert created.status_code == 201
+        page = created.json()["page"]["id"]
+        service = client.app.state.pages
+        action = _approve(service.execution, page)
+        assert service.execution.snapshot(page)["status"] == "idle"
+        original = eventually(lambda: view(client, page), lambda v: v["messages"][-1]["role"] == "assistant")
+        assert [item["id"] for item in original["artifacts"]] == [action]
+        assert service.artifacts.read(page, action)["content"] == content
+        main = [q["messages"] for q in requests if "WORK_MATERIAL_JSON" not in str(q)]
+        assert len(main) == 2
+        def user(rows):
+            return next(m["content"] for m in rows if m["role"] == "user")
+        assert "Keep the original ending." in user(main[0])
+        assert "read_history" in user(main[0])
+        assert user(main[0]) == user(main[1])
+        call, = [m["tool_calls"][0] for m in main[1] if m.get("tool_calls")]
+        receipt, = [m for m in main[1] if m["role"] == "tool"]
+        assert receipt["tool_call_id"] == call["id"]
+        assert json.loads(call["function"]["arguments"])["content"] == content
+        assert json.loads(receipt["content"])["status"] == "succeeded"
+
+    with _client(tmp_path, allow_workspace_actions=True) as client:
+        reopened = client.get("/api/pages/" + page).json()
+        assert reopened["messages"] == original["messages"]
+        assert any(m["content"] == opening for m in reopened["messages"])
+        assert [item["id"] for item in reopened["artifacts"]] == [action]
+        assert client.app.state.pages.artifacts.read(page, action)["content"] == content
+
+
+def test_oversize_opening_cannot_bypass_the_receipt_or_batch_bounds():
+    opening, call, receipt, _ = _exchange(0)
+    opening["content"] = "w" * 18000
+    call["content"] = "a" * 3500
+    index = ChapterIndex()
+    for rows in [
+        [{**opening, "message_id": None}, call, receipt],
+        [opening, {**call, "tool_call_count": 2}, receipt],
+        [opening, call, {**receipt, "message_id": None}],
+        [opening, {**call, "content": "a" * 16000}, receipt],
+    ]:
+        with pytest.raises(ProviderProtocolError, match="input budget"):
+            index.compile(rows, 1024)
