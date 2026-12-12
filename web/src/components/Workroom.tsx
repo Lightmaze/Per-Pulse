@@ -36,16 +36,28 @@ export function Navigation({ surface, go, activity, ready, attention }: {
   </nav>;
 }
 
+// Volatile view state survives opening an original in this tab. It is
+// discarded on workspace/service changes and never enters the transcript.
+export type ShelfState = { picks: Selection[]; query: string; batch: number; returnTo?: string };
 type RoomProps = {
+  shelf: ShelfState;
   workspace: Bootstrap; surface: 'overview' | 'results'; navigate: Navigate;
   edit: (draft: Edit) => void; create: () => void; stale: boolean;
   gather: (picks: Selection[]) => string;
 };
 
-function Results({ workspace, pages, navigate, gather, stale }: RoomProps & { pages: PageSummary[] }) {
+function Results({ workspace, shelf, pages, navigate, gather, stale }: RoomProps & { pages: PageSummary[] }) {
   const { t, locale, errorText, pageTitle } = useLanguage();
-  const [batch, changeBatch] = useState(0);
-  const [selected, select] = useState<Selection[]>([]);
+  const [batch, changeBatch] = useState(shelf.batch);
+  const [selected, setSelected] = useState(shelf.picks);
+  const select = (next: Selection[]) => {
+    shelf.picks = next;
+    setSelected(next);
+  };
+  const showBatch = (next: number) => {
+    shelf.batch = next;
+    changeBatch(next);
+  };
   const [problem, fail] = useState('');
   const [refresh, retry] = useState(0);
   const [data, setData] = useState<{ key: string; rows?: WorkResult[]; error?: string }>();
@@ -64,31 +76,43 @@ function Results({ workspace, pages, navigate, gather, stale }: RoomProps & { pa
   }, [key, workspace.workspaceId, workspace.serviceInstanceId]);
   const current = data?.key === key ? data : undefined;
   const total = pages.length;
+  const grid = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!current?.rows || !shelf.returnTo) return;
+    const link = grid.current?.querySelector<HTMLButtonElement>(`[data-work="${CSS.escape(shelf.returnTo)}"]`);
+    link?.focus({preventScroll:true});
+    link?.scrollIntoView({block:'nearest'});
+    shelf.returnTo = undefined;
+  }, [current, shelf]);
+  const open = (pageId: string, messageId?: string) => {
+    shelf.returnTo = pageId;
+    navigate(pageId, undefined, messageId);
+  };
   // The user picks a specific excerpt. Refreshing or moving to another batch
   // must never silently swap in newer text under a checked box.
   return <>
     <div className="shelf-tools">
       <span>{t('room.latest')}</span>
       <button onClick={() => retry(n => n + 1)}>{t('room.refresh')}</button>
-      {total > 8 && <><button disabled={!index} onClick={() => changeBatch(index - 1)}>← {t('room.prev')}</button>
+      {total > 8 && <><button disabled={!index} onClick={() => showBatch(index - 1)}>← {t('room.prev')}</button>
         <span>{index + 1} / {Math.ceil(total / 8)}</span>
-        <button disabled={(index + 1) * 8 >= total} onClick={() => changeBatch(index + 1)}>{t('room.next')} →</button></>}
+        <button disabled={(index + 1) * 8 >= total} onClick={() => showBatch(index + 1)}>{t('room.next')} →</button></>}
     </div>
     {total === 0 ? <p>{t('room.noMatch')}</p>
       : current?.error ? <p role="alert">{current.error}</p>
       : !current?.rows ? <p role="status">{t('app.checkingUpdates')}</p>
-      : <div className="result-grid">{current.rows.map(row => {
+      : <div className="result-grid" ref={grid}>{current.rows.map(row => {
         const page = subset.find(p => p.id === row.pageId);
         if (!page) return null;
         const reply = row.reply;
         const chosen = selected.some(p => p.pageId === page.id && p.reply.messageId === reply?.messageId);
         return <section className="result-sheet" key={page.id}>
-          <h2><button onClick={() => navigate(page.id)}>{pageTitle(page)}<Icon name="chevron" size={18}/></button></h2>
+          <h2><button data-work={page.id} onClick={() => open(page.id)}>{pageTitle(page)}<Icon name="chevron" size={18}/></button></h2>
           {reply ? <>
             <time>{new Date(reply.createdAt).toLocaleString(locale)}</time>
             <p className="result-excerpt">{reply.text}{reply.longer && '…'}</p>
             <div className="sheet-actions">
-              <button onClick={() => navigate(page.id, undefined, reply.messageId)}>{t('dir.read')} ↗</button>
+              <button onClick={() => open(page.id, reply.messageId)}>{t('dir.read')} ↗</button>
               {page.kind === 'work' && <label>
                 <input type="checkbox" disabled={stale || (!chosen && selected.length >= 4)}
                   checked={chosen} onChange={() => {
@@ -108,7 +132,11 @@ function Results({ workspace, pages, navigate, gather, stale }: RoomProps & { pa
         {selected.map(s => <button key={s.pageId} onClick={() => { select(selected.filter(item => item !== s)); fail(''); }}>
           {workspace.pages.find(p => p.id === s.pageId)?.title} ×</button>)}
       </div>
-      <button className="primary-button" disabled={stale} onClick={() => fail(gather(selected))}>{t('room.gather')}</button>
+      <button className="primary-button" disabled={stale} onClick={() => {
+        const problem = gather(selected);
+        if (problem) fail(problem);
+        else shelf.picks = [];
+      }}>{t('room.gather')}</button>
       {problem && <p role="alert">{problem}</p>}
     </div>}
   </>;
@@ -117,7 +145,7 @@ function Results({ workspace, pages, navigate, gather, stale }: RoomProps & { pa
 export function Workroom(props: RoomProps) {
   const { workspace, surface, edit, navigate, stale, create } = props;
   const { t, locale, pageTitle } = useLanguage();
-  const [query, search] = useState('');
+  const [query, search] = useState(surface === 'results' ? props.shelf.query : '');
   const [compare, comparing] = useState<Direction>();
   const [filter, setFilter] = useState<'all' | 'needs' | 'working'>('all');
   const title = useRef<HTMLHeadingElement>(null);
@@ -137,7 +165,10 @@ export function Workroom(props: RoomProps) {
       {stale && <p role="alert">{t('dir.stale')}</p>}
       <div className="room-tools">
         <label><Icon name="search" size={17}/><input type="search" value={query}
-          onChange={e => search(e.target.value)} placeholder={t('room.find')} aria-label={t('room.find')}/></label>
+          onChange={e => {
+            if (surface === 'results') props.shelf.query = e.target.value;
+            search(e.target.value);
+          }} placeholder={t('room.find')} aria-label={t('room.find')}/></label>
         {surface === 'overview' && <button onClick={create} className="primary-button"><Icon name="plus" size={17}/>{t('room.new')}</button>}
       </div>
       {surface === 'results' ? <Results {...props} pages={pages}/> : <div className="room-grid">

@@ -113,7 +113,7 @@
   .pulse-activity-trigger { min-height: 40px; font-size: 13px; gap: 5px; padding: 0 4px; }
   .page-heading { padding: 25px 0 20px; min-height: 120px; }
   .page-heading h1 { font-size: 33px; }
-  .page-heading::before { background-position: right 75%; inset: 12px -4% 0 12%; mask-image: linear-gradient(90deg,transparent,#0001 38%,#000b 74%); }
+  .page-heading::before { background-position: right 75%; inset: 0 0 auto 12%; height: 132px; mask-image: linear-gradient(90deg,transparent,#0001 38%,#000b 74%); }
   .page-heading .page-subtitle { font-size: 13px; max-width: 65%; }
   .conversation { margin-top: 5px; }
   .conversation-history { margin-bottom: 13px; }
@@ -155,7 +155,7 @@
 /* Keep a place to write within reach without covering an anchored result. */
 @media (min-height: 680px) {
   .workspace-main { scroll-padding-bottom: 150px; }
-  .composer-wrap:not(:focus-within):not(:has(.composer-materials, .composer-draft-notice)) {
+  .composer-wrap:not([data-long]):not(:focus-within):not(:has(.composer-materials, .composer-draft-notice)) {
     position: sticky; bottom: 0; z-index: 3; background: linear-gradient(transparent, var(--paper) 18px);
     padding-bottom: 10px;
   }

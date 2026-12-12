@@ -61,6 +61,10 @@ class ReferenceInput(Input):
     label: Title | None = None
 
 
+class MessageReference(ReferenceInput):
+    targetMessageId: Identifier | None = None
+
+
 class SourceArtifact(Input):
     id: Identifier
     pageId: Identifier
@@ -81,7 +85,7 @@ class NewPage(Input):
 
 class NewMessage(Input):
     content: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32_000)]
-    references: list[ReferenceInput] = Field(default_factory=list, max_length=20)
+    references: list[MessageReference] = Field(default_factory=list, max_length=20)
     materials: list[Identifier] = Field(default_factory=list, max_length=5)
     requestId: Identifier | None = None
 

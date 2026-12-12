@@ -19,7 +19,8 @@ export function retryMessageInput(message: Message): RetryInput | null {
     content,
     references: message.references
       .filter(ref => ref.kind === 'reference' && ref.sourceMessageId === message.id && content.includes(ref.label))
-      .map(ref => ({ targetPageId: ref.targetPageId, label: ref.label })),
+      .map(ref => ({ targetPageId: ref.targetPageId, label: ref.label,
+        ...(ref.targetMessageId ? {targetMessageId: ref.targetMessageId} : {}) })),
     materials,
   };
 }

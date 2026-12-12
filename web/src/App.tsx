@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { isSupportedUpload, uploadLimit } from './uploadLimits';
 import { messageBody } from './messageBody';
@@ -12,9 +12,9 @@ import { EMPTY_DRAFT, readCurrentDraft, readDraft, readPosition, saveDraft, save
 import type { Artifact, Draft, NavigationOrigin, PageSummary } from './types';
 import { Icon } from './components/Icon';
 import { Dialog } from './components/Dialog';
-import { Navigation, Workroom, readSurface, type Selection, type Surface } from './components/Workroom';
+import { Navigation, Workroom, readSurface, type Selection, type ShelfState, type Surface } from './components/Workroom';
 import { DirectionDesk, DirectionEditor, draftFor, type Edit } from './components/DirectionDesk';
-import { pageHref, markVisitedLocalEvent } from './storage';
+import { markVisitedLocalEvent } from './storage';
 import { Sidebar } from './components/Sidebar';
 import { SessionLink, type Navigate } from './components/SessionLink';
 import { Conversation } from './components/Conversation';
@@ -39,6 +39,8 @@ export default function App() {
   const { t, pageTitle, errorText } = useLanguage();
   const workspace = useWorkspace();
   const { bootstrap, route, view, loading, error, setError, applyView, refreshPage, syncError, isRefreshing, refreshWorkspace } = workspace;
+  const shelf = useMemo<ShelfState>(() => ({ picks: [], query: '', batch: 0 }),
+    [bootstrap?.workspaceId, bootstrap?.serviceInstanceId]);
   const [surface, setSurface] = useState(readSurface);
   useEffect(() => {
     const back = () => setSurface(readSurface());
@@ -578,7 +580,7 @@ export default function App() {
       const before = draft.text.slice(0, start);
       const after = draft.text.slice(end);
       const insertion = `${before && !/\s$/.test(before) ? ' ' : ''}${page.title}${after && !/^\s/.test(after) ? ' ' : ''}`;
-      changeDraft({ ...draft, text: before + insertion + after, references: [...draft.references.filter(reference => reference.targetPageId !== page.id), { targetPageId: page.id, label: page.title }] });
+      changeDraft({ ...draft, text: before + insertion + after, references: [...draft.references.filter(reference => reference.targetMessageId || reference.targetPageId !== page.id), { targetPageId: page.id, label: page.title }] });
       finishComposerDialog(before.length + insertion.length);
       return;
     }
@@ -766,6 +768,14 @@ export default function App() {
     history.pushState(history.state, '', url);
     setSurface(to);
   };
+  const preparedHome = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (preparedHome.current !== workspaceId || !workspaceId || route.id !== 'home'
+        || surface !== 'chat' || loading || view?.page.id !== 'home') return;
+    preparedHome.current = undefined;
+    input.current?.focus();
+    input.current?.scrollIntoView({block: 'center'});
+  }, [surface, workspaceId, route.id, loading, view?.page.id]);
   const gather = (picks: Selection[]) => {
     if (!workspaceId || !bootstrap || syncError) return t('dir.stale');
     const key = workspaceId + '/home';
@@ -776,9 +786,18 @@ export default function App() {
     for (const pick of picks) {
       const page = pages.find(p => p.id === pick.pageId && p.kind === 'work');
       if (!page) return t('dir.stale');
-      const existing = references.find(r => r.targetPageId === page.id);
-      if (!existing) references.push({targetPageId: page.id, label: page.title});
-      lines.push((existing?.label ?? page.title) + ' · ' + pageHref(page.id, pick.reply.messageId)
+      const existing = references.find(r => r.targetPageId === page.id && r.targetMessageId === pick.reply.messageId);
+      let label = existing?.label ?? page.title;
+      // Labels are matched against rendered message text. Keep two sources
+      // distinct even when projects share a title or the draft has old links.
+      if (!existing) {
+        let number = 1;
+        while (references.some(r => r.label === label) || current.text.includes(label)) {
+          label = Array.from(page.title).slice(0, 146).join('') + ' · ' + (++number);
+        }
+        references.push({targetPageId: page.id, targetMessageId: pick.reply.messageId, label});
+      }
+      lines.push(label
         + '\n' + pick.reply.text.split('\n').map(s => '> ' + s).join('\n') + (pick.reply.longer ? '…' : ''));
     }
     const text = [current.text, ...lines].filter(Boolean).join('\n\n');
@@ -787,6 +806,7 @@ export default function App() {
     draftsRef.current = { ...draftsRef.current, [key]: next };
     setDrafts(draftsRef.current);
     persistDraft('home', next);
+    preparedHome.current = workspaceId;
     if (route.id !== 'home') navigate('home', {pageId: route.id});
     else openSurface('chat');
     setToast(t('room.copied'));
@@ -891,7 +911,7 @@ export default function App() {
     </div>
     {!hideDesk && !deskOpen && <aside className="desk" aria-label={t('dir.title')}>{desk}</aside>}
     </div>
-    {surface !== 'chat' && bootstrap && <Workroom workspace={bootstrap}
+    {surface !== 'chat' && bootstrap && <Workroom workspace={bootstrap} shelf={shelf}
       key={bootstrap.workspaceId + bootstrap.serviceInstanceId + surface} surface={surface}
       navigate={navigate} edit={editDirection} stale={Boolean(syncError)}
       create={() => openModal({kind:'create'})} gather={gather}/>}

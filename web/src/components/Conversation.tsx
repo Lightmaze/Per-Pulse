@@ -34,7 +34,7 @@ export function Conversation({ targetMessageId, onDirection, view, pages, naviga
     </div> : null}
     {view.messages.map(message => { const activity = getMessageActivity(message.status, view.provider.configured, stale);
       const transferPresentation = readTransferPresentation(message);
-      const referenceKey = JSON.stringify(message.references.map(({ id, targetPageId, label }) => ({ id, targetPageId, label })));
+      const referenceKey = JSON.stringify(message.references.map(({ id, targetPageId, targetMessageId, label }) => ({ id, targetPageId, targetMessageId, label })));
       return <article className={`message message-${message.role}`} id={`message-${message.id}`} data-message-id={message.id} data-target={message.id === targetMessageId || undefined} key={message.id} tabIndex={-1} aria-label={t(message.role === 'user' ? 'conversation.yourMessage' : message.role === 'assistant' ? 'conversation.assistantMessage' : 'conversation.workspaceMessage')}>
       <div className="message-label">{message.pageSource ? t('source.heading') : message.role === 'user' ? t('conversation.you') : message.role === 'assistant' ? <><Icon name="pulse" size={20} /> Per Pulse</> : t('conversation.workspace')}</div>
       {!message.pageSource && message.sourcePageId && message.sourcePageId !== view.page.id ? <div className="source-line">{t("conversation.from")} <SessionLink pageId={message.sourcePageId} label={pageMap.get(message.sourcePageId) ? pageTitle(pageMap.get(message.sourcePageId)!) : t('conversation.sourcePage')} targetMessageId={message.sourceMessageId ?? undefined} origin={{ pageId: view.page.id, messageId: message.id }} navigate={navigate} /></div> : null}

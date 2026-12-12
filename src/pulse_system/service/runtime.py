@@ -11160,7 +11160,9 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                     or not isinstance(_host_message_references, list)
                     or any(
                         not isinstance(ref, dict)
-                        or set(ref) != {"targetPageId", "label", "displayLabel"}
+                        or set(ref) - {"targetMessageId"} != {"targetPageId", "label", "displayLabel"}
+                        or ("targetMessageId" in ref and
+                            (not isinstance(ref["targetMessageId"], str) or not ref["targetMessageId"]))
                         or not isinstance(ref["targetPageId"], str)
                         or not ref["targetPageId"]
                         or (ref["label"] is not None and not isinstance(ref["label"], str))

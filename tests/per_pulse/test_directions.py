@@ -149,3 +149,24 @@ def test_direction_changed_during_a_request_reaches_next_tool_round(tmp_path, mo
         assert any(r["role"] == "tool" for r in requests[1])
         result, = c.get("/api/work-results", params={"pages": ["home"]}, headers=h).json()
         assert result["reply"]["text"] == "A changed answer"
+
+
+def test_excerpt_sources_survive_restart_and_retries_cannot_redirect(tmp_path):
+    with client_for(tmp_path, model_factory=None) as c:
+        a, b = page(c, "Music", "One"), page(c, "Story", "Two")
+        def first(key):
+            return view(c, key)["messages"][0]["id"]
+        a_id, b_id = first(a), first(b)
+        body = {"requestId": uuid4().hex, "content": "Compare these",
+                "references": [{"targetPageId": a, "targetMessageId": b_id, "label": "Music"}]}
+        url = "/api/pages/home/messages"
+        assert c.post(url, json=body).status_code == 404
+        body["references"][0]["targetMessageId"] = a_id
+        assert c.post(url, json=body).status_code == 202
+    with client_for(tmp_path, model_factory=None) as c:
+        assert c.post(url, json=body).status_code == 202
+        del body["references"][0]["targetMessageId"]
+        assert c.post(url, json=body).status_code == 409
+        message, = view(c, "home")["messages"]
+        ref, = message["references"]
+        assert (ref["targetPageId"], ref["targetMessageId"]) == (a, a_id)

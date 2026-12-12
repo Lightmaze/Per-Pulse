@@ -29,6 +29,7 @@ export type PageReference = {
   sourcePageId: string;
   sourceMessageId: string | null;
   targetPageId: string;
+  targetMessageId?: string;
   label: string;
   kind: 'created' | 'reference' | 'return' | 'transfer';
   createdAt: string;
@@ -276,7 +277,7 @@ export type PostureExample = ExperienceBase & {
 export type PostureExperience = PostureLesson | PostureExample;
 export type PostureView = { enabled: boolean; experiences: PostureExperience[] };
 
-export type DraftReference = { targetPageId: string; label: string };
+export type DraftReference = { targetPageId: string; targetMessageId?: string; label: string };
 export type Draft = { text: string; references: DraftReference[]; materials?: Pick<Material, 'id' | 'name'>[]; pendingSend?: string };
 export type NavigationOrigin = { pageId: string; messageId?: string; referenceId?: string };
 

@@ -18,7 +18,7 @@
 .desk { height: 100%; }
 .workroom { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .room-page { max-width: 1130px; margin: 0 auto; padding: 0 44px 52px; overflow-wrap: anywhere; }
-.room-heading { position: relative; isolation: isolate; padding: 65px 0 38px; border-bottom: 1px solid #c6cec5; }
+.room-heading { background: var(--paper); position: relative; isolation: isolate; padding: 65px 0 38px; border-bottom: 1px solid #c6cec5; }
 .room-heading::before { content: ''; position: absolute; z-index:-1; inset: 3% 0 0 36%; opacity: .85; mix-blend-mode: multiply;
   background: url('./ridge.webp') no-repeat right center / cover; mask-image: linear-gradient(90deg,transparent,#000 65%); }
 .room-date { font-size: 13px; font-weight: 550; letter-spacing: .05em; color: var(--accent); }

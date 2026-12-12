@@ -1100,18 +1100,21 @@ class PageService:
             }
 
     def _reference(self, source: str, target: str, message_id: str | None,
-                   label: str | None, kind: str = "reference") -> dict:
+                   label: str | None, kind: str = "reference", *,
+                   target_message_id: str | None = None) -> dict:
         self._check_message(source, message_id)
         target_title = self._summary(target)["title"]
         label = label or target_title
         for ref in self._state["references"]:
-            if (ref["sourcePageId"], ref["sourceMessageId"], ref["targetPageId"], ref["kind"], ref["label"]) == (
-                source, message_id, target, kind, label
+            if (ref["sourcePageId"], ref["sourceMessageId"], ref["targetPageId"],
+                    ref["kind"], ref["label"], ref.get("targetMessageId")) == (
+                source, message_id, target, kind, label, target_message_id
             ):
                 return dict(ref)
         ref = {
             "id": "ref_" + uuid4().hex, "sourcePageId": source,
             "sourceMessageId": message_id, "targetPageId": target,
+            **({"targetMessageId": target_message_id} if target_message_id else {}),
             "label": label, "kind": kind, "createdAt": _now(),
         }
         self._state["references"].append(ref)
@@ -1333,8 +1336,10 @@ class PageService:
             front = self._front(page_id)
             requested_refs = []
             for ref in references or []:
-                self._front(ref["targetPageId"])
+                target_message = ref.get("targetMessageId")
+                self._check_message(ref["targetPageId"], target_message)
                 requested_refs.append({
+                    **({"targetMessageId": target_message} if target_message else {}),
                     "targetPageId": ref["targetPageId"],
                     "label": ref.get("label") or None,
                 })
@@ -1389,6 +1394,7 @@ class PageService:
                     if requested_refs and (
                         len(old) != len(requested_refs) or any(
                             saved["targetPageId"] != wanted["targetPageId"]
+                            or wanted.get("targetMessageId") is not None
                             or (wanted["label"] is not None
                                 and saved["label"] != wanted["label"])
                             for saved, wanted in zip(old, requested_refs)
@@ -1403,7 +1409,7 @@ class PageService:
                         "label": wanted["label"],
                         "displayLabel": saved["label"],
                     } for saved, wanted in zip(old, requested_refs)]
-                if ([{"targetPageId": ref["targetPageId"], "label": ref["label"]}
+                if ([{k: v for k, v in ref.items() if k != "displayLabel"}
                      for ref in anchored_refs] != requested_refs):
                     conflict()
             else:
@@ -1429,7 +1435,8 @@ class PageService:
             # the originally chosen targets and labels exactly once.
             for ref in anchored_refs:
                 self._reference(page_id, ref["targetPageId"],
-                                message_id, ref["displayLabel"])
+                                message_id, ref["displayLabel"],
+                                target_message_id=ref.get("targetMessageId"))
             if selected:
                 self._state.setdefault("messageMaterials", {})[message_id] = [
                     record["id"] for record in selected

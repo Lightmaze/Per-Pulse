@@ -4,7 +4,7 @@
 import type { Element, ElementContent, Root } from 'hast';
 import type { PageReference } from './types';
 
-export type MessageReference = Pick<PageReference, 'id' | 'targetPageId' | 'label'>;
+export type MessageReference = Pick<PageReference, 'id' | 'targetPageId' | 'targetMessageId' | 'label'>;
 
 export function safeMessageUrl(value: string): string | undefined {
   // Only explicit web/mail links and document fragments are clickable.

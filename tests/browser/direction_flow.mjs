@@ -118,7 +118,10 @@ try {
   assert.match(assembled, /^A note to revisit later/);
   assert.match(assembled, /Three soft footsteps/);
   assert.match(assembled, /hairline crack/);
-  assert.equal(assembled.match(/#message-/g).length, 2);
+  assert.doesNotMatch(assembled, /#message-/);
+  await page.reload();
+  await page.locator('.composer textarea').waitFor();
+  assert.equal(await page.locator('.composer textarea').inputValue(), assembled);
   assert.equal(await page.locator('.message-user').count(), 2);
   await button('Compare results').first().click();
   const comparison = page.locator('.direction-compare');
@@ -135,10 +138,14 @@ try {
   await page.setViewportSize({width:390,height:844});
   await button('Results').click();
   await page.locator('.result-sheet').nth(2).waitFor();
-  await page.locator('.result-sheet').filter({hasText:'Three soft footsteps'}).getByText(/Open reply/).click();
+  const sound = page.locator('.result-sheet').filter({hasText:'Three soft footsteps'});
+  assert.equal(await page.locator('.gather').count(), 0);
+  await sound.getByLabel('Use excerpt').check();
+  await sound.getByText(/Open reply/).click();
   await page.locator('.message-assistant[data-target]:focus').waitFor();
   await page.goBack();
   await page.locator('.result-sheet').nth(2).waitFor();
+  assert.equal(await sound.getByLabel('Use excerpt').isChecked(), true);
   await button('Chat').click();
   await page.locator('.compact-direction').click();
   await page.locator('.desk-sheet .revisions li').nth(1).waitFor();
@@ -161,8 +168,16 @@ try {
   await button('成果').click();
   await page.locator('.result-sheet').nth(2).waitFor();
   await shot('phone-results');
+  await button('对话').click();
+  await page.locator('.composer textarea').press('Enter');
+  const sources = page.locator('.message-user').nth(2).locator('a[href*="#message-"]');
+  await sources.nth(1).waitFor();
+  await page.reload();
+  await sources.filter({hasText:'Sound sketches'}).click();
+  await page.locator('.message-assistant[data-target]:focus').waitFor();
+  assert.match(await page.locator('.message-assistant[data-target]:focus').innerText(), /Three soft footsteps/);
   assert.deepEqual(errors, []);
-  console.log('PASS · 2 Works · restart · compare · exact source · download · restore v3 · 390px zh-CN');
+  console.log('PASS · 2 Works · restart · compare · gather · read and return · download · restore v3 · 390px zh-CN · post and reopen exact sources');
 } finally {
   await browser?.close();
   await stop();

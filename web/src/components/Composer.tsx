@@ -27,7 +27,7 @@ export function Composer({ draft, changeDraft, send, busy, onLink, onMaterials, 
     const input = inputRef.current;
     if (input) { input.style.height = 'auto'; input.style.height = `${Math.min(220, Math.max(38, input.scrollHeight))}px`; }
   }, [draft.text, inputRef]);
-  return <div className="composer-wrap">
+  return <div className="composer-wrap" data-long={draft.text.length > 100 || draft.text.split('\n').length > 3 || undefined}>
     <form className={`composer${draggingFile ? ' composer-drag-target' : ''}`}
       onDragOver={event => {
         if (!onPasteFiles || !event.dataTransfer.types.includes('Files')) return;
