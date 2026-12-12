@@ -749,6 +749,7 @@ export default function App() {
   };
 
   const editDirection = (draft: Edit) => { setDeskOpen(false); setEditing(draft); };
+  const guidance = bootstrap?.directions?.find(d => d.pageIds.includes(route.id));
   const desk = bootstrap && <DirectionDesk key={bootstrap.workspaceId + bootstrap.serviceInstanceId + route.id}
     workspace={bootstrap} page={route.id} navigate={navigate} stale={Boolean(syncError)}
     edit={editDirection} close={() => setDeskOpen(false)} />;
@@ -796,6 +797,9 @@ export default function App() {
             {bootstrap?.example ? <p className="mobile-workspace-status">{t('settings.exampleWorkspace')}</p> : null}
             {activity ? <div className="page-activity" role="status" aria-atomic="true"><span className={`activity-indicator tone-${activity.tone}`}><span className="activity-dot" aria-hidden="true" />{t(activity.labelKey)}</span>{['attention', 'error'].includes(activity.tone) ? <p className="page-activity-detail">{t(activity.detailKey, activity.detailParams)}</p> : null}{canSendAgain ? <button type="button" className="secondary-button send-again" onClick={() => void sendAgain()}>{t('status.sendAgain')}</button> : null}</div> : null}
             {sourceNotice ? <p className="conversation-note source-notice" role="status">{sourceNotice}</p> : null}
+            {guidance && <button className="compact-direction" onClick={() => setDeskOpen(true)}>
+              <span>{t('dir.title')} · v{guidance.version} · {guidance.pageIds.length} {t('sidebar.pages')}</span>
+              <strong>{guidance.text}</strong><Icon name="chevron" size={17} /></button>}
             <PageUsage usage={view?.execution?.usage} />
           </section>
           {route.id === 'home' && bootstrap ? <HomeContinuations openLocalResult={(eventId, id, messageId) => {
@@ -812,7 +816,7 @@ export default function App() {
             onContinueWork={experience => openModal({ kind: 'create', fromExperience: experience })} /> : null}
           {view ? <PageArtifacts key={`artifacts-${workspaceId}/${route.id}`} view={view} onUseInHome={view.page.kind === 'work' ? prepareArtifactHome : undefined} onUseInWork={pages.some(page => page.kind === 'work' && page.id !== view.page.id) ? artifact => openModal({ kind: 'picker', mode: 'artifact', artifact }) : undefined} onCreateWork={artifact => openModal({ kind: 'create', artifact })} onChanged={() => refreshPage(view.page.id)} /> : null}
           {view?.page.kind === 'work' ? <CollaboratorChoices key={`${workspaceId}/${route.id}`} pageId={route.id} pages={pages} navigate={navigate} /> : null}
-          {view ? <Conversation onDirection={(text, messageId) => {
+          {view ? <Conversation targetMessageId={route.targetMessageId} onDirection={(text, messageId) => {
             if (bootstrap) editDirection(draftFor(bootstrap, route.id, text, messageId));
           }} view={view} pages={pages} navigate={navigate} onUseReportedFile={prepareArtifactHome} stale={Boolean(syncError)} onCreate={(message, sourceExcerpt, needsExactExcerpt) => openModal({ kind: 'create', message, sourceExcerpt, needsExactExcerpt })} onReference={message => openModal({ kind: 'picker', mode: 'reference', message })} onReturn={(message, selection, needsExactExcerpt) => openModal({ kind: 'return', message, content: selection, needsExactExcerpt, requestId: crypto.randomUUID() })} onTransfer={(message, excerpt) => openModal({ kind: 'transfer', message, excerpt, requestId: crypto.randomUUID() })} onSaveExample={bootstrap?.postureEnabled ? (message, content, needsExactExcerpt) => openModal({ kind: 'save-example', message, content, needsExactExcerpt }) : undefined} onResultFeedback={bootstrap?.postureEnabled ? (pageId, messageId, originMessageId) => openModal({ kind: 'learning', result: { pageId, messageId, originMessageId } }) : undefined} onHistory={beforeMessageId => openModal({ kind: 'history', beforeMessageId })} onFind={() => openModal({ kind: 'message-search' })} onMaterial={(materialId, pageId) => openModal({ kind: 'materials', materialId, pageId })} /> : loading ? <div className="loading-state" role="status"><span className="loading-dot" />{t('app.openingConversation')}</div> : null}
           {view?.tick?.status === 'running' && view.provider.configured ? <div className="tick-status" role="status">
@@ -823,6 +827,18 @@ export default function App() {
                 .catch(problem => setSendErrors(previous => ({ ...previous, [draftKey]: errorText(problem) })));
             }}>{t('tick.stop')}</button>
           </div> : null}
+          {view?.page.kind === 'home' && !view.messages.length && pages.length === 1 && !draft.text && !draft.materials?.length && !draft.references.length && !loading ?
+            <section className="first-step">
+              <h2>{t('dir.start')}</h2>
+              {(['draft', 'plan'] as const).map(kind => <button type="button" key={kind}
+                onClick={() => {
+                  changeDraft({ ...draft, text: t(kind === 'draft' ? 'dir.draftText' : 'dir.planText') });
+                  input.current?.focus();
+                }}><Icon name={kind === 'draft' ? 'edit' : 'star'} size={18} />
+                <span>{t(kind === 'draft' ? 'dir.draft' : 'dir.plan')}</span><Icon name="chevron" size={15} /></button>)}
+              <button type="button" onClick={() => openModal({ kind: 'materials' })}>
+                <Icon name="books" size={18} /><span>{t('dir.reading')}</span><Icon name="chevron" size={15} /></button>
+            </section> : null}
           {view && workspaceId ? <Composer draft={draft} onPasteFiles={pasteFiles} pastingImage={pastingPages[draftKey] === true} draftSaveFailed={draftSaveFailures[draftKey] === true} retryDraftSave={() => persistDraft(route.id, draft)} changeDraft={changeDraft} send={sendMessage} busy={sending} inputRef={input} pageTitle={view.page.title} pageKind={view.page.kind} provider={view.provider} onSettings={() => openModal({ kind: 'settings' })} onMaterials={() => openModal({ kind: 'materials' })} onInspectMaterial={materialId => openModal({ kind: 'materials', materialId, pageId: route.id })} onLink={() => { composerSelection.current = { start: input.current?.selectionStart ?? draft.text.length, end: input.current?.selectionEnd ?? draft.text.length }; openModal({ kind: 'picker', mode: 'compose' }); }} /> : null}
         </div>
       </main>

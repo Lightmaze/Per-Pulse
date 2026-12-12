@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import { useLanguage } from '../i18n';
 import { pageHref } from '../storage';
-import type { Bootstrap, Direction, DirectionEdit } from '../types';
+import type { Bootstrap, Direction, DirectionEdit, DirectionResults } from '../types';
 import { Dialog } from './Dialog';
 import { Icon } from './Icon';
 import type { Navigate } from './SessionLink';
@@ -26,7 +26,7 @@ export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
   const [selected, select] = useState(draft.pageIds);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const request = useRef<DirectionEdit | null>(null);
+  const request = useRef<{ body: DirectionEdit; signature: string } | null>(null);
   const { base, source } = draft;
   const valid = text.trim() && text.trim().length <= 360 &&
     new TextEncoder().encode(JSON.stringify(text.trim())).length <= 1100;
@@ -36,11 +36,12 @@ export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
     setError('');
     const data = { id: base?.id ?? null, version: base?.version ?? 0, text: text.trim(), source, pageIds: selected };
     // Reuse the receipt on a lost response, never after editing the draft.
-    if (!request.current || JSON.stringify(data) !== JSON.stringify({ ...request.current, requestId: undefined })) {
-      request.current = { ...data, requestId: crypto.randomUUID() };
+    const signature = JSON.stringify(data);
+    if (signature !== request.current?.signature) {
+      request.current = { signature, body: { ...data, requestId: crypto.randomUUID() } };
     }
     try {
-      await api.revise(request.current, workspace);
+      await api.revise(request.current.body, workspace);
       await refresh();
       saved();
     } catch (problem) {
@@ -76,6 +77,7 @@ export function DirectionEditor({ workspace, draft, close, saved, refresh }: {
 
 function Revisions({ head, workspace, edit, navigate, stale }: Props & {head: Direction}) {
   const { t, locale, errorText, pageTitle } = useLanguage();
+  const [compare, comparing] = useState<Direction>();
   const [rows, setRows] = useState([head]);
   const [problem, failed] = useState('');
   const [loading, wait] = useState(false);
@@ -113,12 +115,15 @@ function Revisions({ head, workspace, edit, navigate, stale }: Props & {head: Di
     a.href = url; a.click(); window.setTimeout(() => URL.revokeObjectURL(url), 2000);
   };
   return <section className="revisions">
+    {compare && <Comparison head={compare} workspace={workspace} close={() => comparing(undefined)}
+      navigate={(id, origin, target) => { comparing(undefined); navigate(id, origin, target); }} />}
     <h3>{t('dir.history')}</h3>
     <ol>{rows.map(d => <li key={d.version}>
       <div><b>v{d.version}</b> <time dateTime={d.createdAt}>{new Date(d.createdAt).toLocaleString(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</time></div>
       {d.version !== head.version && <p>{d.text}</p>}
       <small>{d.pageIds.map(title).join(' · ') || t('dir.archived')}</small>
-      <div>{d.source && <button onClick={() => navigate(d.source!.pageId, undefined, d.source!.messageId)}>{t('dir.source')} ↗</button>}
+      <div>{d.pageIds.length > 0 && <button disabled={stale} onClick={() => comparing(d)}>{t('dir.compare')}</button>}
+      {d.source && <button onClick={() => navigate(d.source!.pageId, undefined, d.source!.messageId)}>{t('dir.source')} ↗</button>}
       {d.version !== head.version && <button disabled={stale} onClick={() => edit({
         base: head, text: d.text, pageIds: head.pageIds, source: d.source,
       })}>{t('dir.restore')}</button>}</div>
@@ -168,4 +173,42 @@ export function DirectionDesk(props: Props) {
         {d.pageIds.length ? '' : t('dir.archived') + ' · '}{d.text}</button>)}
     </section> : null}
   </div>;
+}
+
+function Comparison({ head, workspace, close, navigate }: {
+  head: Direction; workspace: Bootstrap; close: () => void; navigate: Navigate;
+}) {
+  const { t, pageTitle, errorText, locale } = useLanguage();
+  const [revision, retry] = useState(0);
+  const [results, show] = useState<DirectionResults[]>();
+  const [error, fail] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    fail('');
+    api.compare(head, workspace, signal).then(value => {
+      if (!signal.aborted) show(value);
+    }).catch(problem => { if (!signal.aborted) fail(errorText(problem)); });
+    return () => controller.abort();
+  }, [revision, head.id, head.version, workspace.workspaceId, workspace.serviceInstanceId]);
+  return <Dialog className="direction-compare" title={t('dir.compare') + ' · v' + head.version} onClose={close}>
+    <p className="compared-decision">{head.text}</p>
+    <p>{t('dir.time')}</p>
+    {error ? <p role="alert">{error} <button onClick={() => retry(n => n + 1)}>{t('dir.retry')}</button></p>
+      : !results ? <p role="status">{t('app.checkingUpdates')}</p>
+      : results.map(row => {
+        const page = workspace.pages.find(p => p.id === row.pageId);
+        return <section key={row.pageId}><h3>{page ? pageTitle(page) : row.pageId}</h3>
+          <div className="compare-pair">{(['before', 'after'] as const).map(side => {
+            const response = row[side];
+            return <div key={side}><h4>{t(side === 'before' ? 'dir.before' : 'dir.after')}</h4>
+              {response ? <>
+                <time>{new Date(response.createdAt).toLocaleString(locale)}</time>
+                <p>{response.text}{response.longer && '…'}</p>
+                <button onClick={() => navigate(row.pageId, undefined, response.messageId)}>{t('dir.read')} ↗</button>
+              </> : <small>{t('dir.missing')}</small>}
+            </div>;
+          })}</div></section>;
+      })}
+  </Dialog>;
 }

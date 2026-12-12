@@ -129,6 +129,24 @@ try {
     'native fresh Work list replaces the temporary review projection');
   checks.push('A Pulse-only outage keeps current Work review navigable without exposing unverified background results.');
 
+  // A click without a rendered destination is still unread. Suppress
+  // the one destination from the real page response, then allow a retry.
+  const missingTarget = '**/api/pages/' + work + '?*';
+  const hideResult = async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.messages = data.messages.filter(row => row.id !== activation.resultMessageId);
+    await route.fulfill({ response, json: data });
+  };
+  await page.route(missingTarget, hideResult);
+  await page.locator('.home-continuation-open').click();
+  await page.locator('.source-notice').waitFor();
+  assert.equal(await page.locator('[data-message-id="' + activation.resultMessageId + '"]').count(), 0);
+  await page.unroute(missingTarget, hideResult);
+  await page.locator('.return-to-thread').click();
+  await page.locator('.home-continuation-open').waitFor();
+  checks.push('A receiving message absent from a successful response stays unread until it is located.');
+
   // The archive and quiet preview must not duplicate the same visible card.
   await page.getByRole('button', { name: 'Browse saved results', exact: true }).click();
   await page.getByText('No more saved results to show.', { exact: true }).waitFor();

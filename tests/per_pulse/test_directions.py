@@ -86,3 +86,14 @@ def test_real_next_decision_reads_one_revision_after_restart_and_pressure(tmp_pa
             body = send(key, n)
             assert body.count("Use the ice.") == 1 and "Use a train." not in body and private not in body
             assert '"version":2' in body
+        route = "/api/directions/" + v1["id"] + "/results"
+        current = c.get(route, params={"version": 2}, headers=identity(c)).json()
+        previous = c.get(route, params={"version": 1}, headers=identity(c)).json()
+        for key in (a, b):
+            row = next(r for r in current if r["pageId"] == key)
+            answers = [m["id"] for m in view(c, key)["messages"] if m["role"] == "assistant"]
+            assert row["after"]["messageId"] == answers[-1]
+            assert row["before"]["messageId"] == answers[-2]
+            assert row["after"]["longer"]
+            earlier = next(r for r in previous if r["pageId"] == key)
+            assert earlier["after"] == (row["before"] if key == a else None)

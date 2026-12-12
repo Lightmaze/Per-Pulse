@@ -435,6 +435,10 @@ def create_app(
     def direction_history(key: str, request: Request, before: int | None = Query(None, ge=1)):
         return direction_service(request).history(key, before)
 
+    @app.get("/api/directions/{key}/results")
+    def direction_results(key: str, request: Request, version: int = Query(ge=1)):
+        return direction_service(request).compare(key, version)
+
     @app.post("/api/directions")
     def direction_edit(body: DirectionEdit, request: Request):
         return direction_service(request).revise(

@@ -315,15 +315,19 @@ export function PulseActivity({ pageId, pages, workspaceId, serviceInstanceId, n
         {weekly.states.uncertain > 0 ? <p className="pulse-activity-detail">{t('pulse.weeklyUncertain', {
           count: weekly.states.uncertain,
         })}</p> : null}
-        <div className="pulse-activity-heading">
+        <div className="allowance-controls">
           <label className="pulse-activity-detail">{t('pulse.weeklyLimit')}
             <input type="number" min={1} max={100000} step={1} value={weeklyLimit}
               disabled={busy || identityChanged}
               onChange={event => { weeklyLimitDirty.current = true; setWeeklyLimit(event.target.value); }} />
           </label>
-          <button type="button" disabled={busy || identityChanged}
+          <button className="secondary-button" type="button" disabled={busy || identityChanged}
             onClick={() => void saveWeekly(weekly.enabled)}>{t('pulse.weeklySave')}</button>
-          <button type="button" disabled={busy || identityChanged || (!weekly.enabled && (!pulse.providerConfigured || !pulse.enabled))}
+        </div>
+        <div className="practice-controls">
+          <p>{t(weekly.enabled ? 'dir.pauseHint' : 'dir.startHint')}</p>
+          <button type="button" className={weekly.enabled ? 'secondary-button' : 'primary-button'}
+            disabled={busy || identityChanged || (!weekly.enabled && (!pulse.providerConfigured || !pulse.enabled))}
             onClick={() => void saveWeekly(!weekly.enabled, !weekly.enabled, weekly.enabled)}>
             {weekly.enabled ? t('pulse.weeklyDisable') : t('pulse.weeklyEnable')}
           </button>

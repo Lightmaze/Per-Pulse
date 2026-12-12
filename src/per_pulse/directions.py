@@ -71,12 +71,54 @@ class Directions:
             if any(set(page_ids).intersection(head["pageIds"])
                    for other, head in heads.items() if other != key):
                 raise PageError("direction_taken", "A selected page already follows another direction.", 409)
+            # Use a causal boundary, never a comparison of client timestamps.
+            # This query shares the transaction that publishes the revision.
+            cursor = self.runtime.storage._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM causal_events WHERE world_id = ?",
+                (self.runtime.world_id,),
+            ).fetchone()[0]
+            state.save_component_state(self._revision(key, version + 1) + ":cut", {"seq": cursor})
             entry = dict(id=key, version=version + 1, createdAt=_now(), **payload)
             heads[key] = entry
             state.save_component_state(self._revision(key, version + 1), entry)
             state.save_component_state(self.key, heads)
             state.save_component_state(receipt_key, dict(intent=intent, id=key))
             return entry
+
+    def compare(self, key, version):
+        """Compare outputs at a decision boundary. Timing alone implies no causality."""
+        store = self.runtime.storage
+        def read_cut(v):
+            return store.load_component_state(self._revision(key, v) + ":cut")
+        def preview(rows):
+            if not rows:
+                return None
+            row = rows[0]
+            return {"messageId": row["event_id"], "text": row["content"][:650],
+                    "longer": len(row["content"]) > 650, "createdAt": row["timestamp"]}
+
+        if key not in self.heads():
+            raise PageError("direction_missing", "This direction is unavailable.", 404)
+        revision = store.load_component_state(self._revision(key, version))
+        if revision is None:
+            raise PageError("direction_missing", "This revision is unavailable.", 404)
+        # Include replies entered after the edit up to the next change. A
+        # result can finish after a change even if its request started earlier.
+        results = []
+        for page_id in revision["pageIds"]:
+            front = self.pages._front(page_id)
+            args = dict(center_id=front.center_id if front else None,
+                        engram_id=front.focal_engram_id if front else self.runtime.continuity_engram_id,
+                        unattributed=front is None, settled_answers_only=True, limit=1)
+            with store._lock:
+                cut = read_cut(version)["seq"]
+                following = read_cut(version + 1)
+                before = self.runtime._causal_message_projection(**args, before_seq=cut + 1)
+                after = self.runtime._causal_message_projection(
+                    **args, before_seq=following["seq"] + 1 if following else None)
+            results.append({"pageId": page_id, "before": preview(before),
+                            "after": preview(after) if after and after[0]["seq"] > cut else None})
+        return results
 
     def context(self, scope):
         """Read live guidance for this subject immediately before a decision.

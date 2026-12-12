@@ -448,3 +448,6 @@ export type Direction = {
   source: { pageId: string; messageId: string } | null;
 };
 export type DirectionEdit = Omit<Direction, 'createdAt' | 'id'> & { id: string | null; requestId: string };
+
+export type DirectionReply = { messageId: string; text: string; longer: boolean; createdAt: string };
+export type DirectionResults = { pageId: string; before: DirectionReply | null; after: DirectionReply | null };

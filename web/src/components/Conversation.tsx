@@ -13,7 +13,8 @@ import { initialWorkHandoffExcerpt } from '../workHandoffExcerpt';
 import { readTransferPresentation } from '../transferPresentation';
 import { useLiveReply } from '../liveReply';
 
-export function Conversation({ onDirection, view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, onUseReportedFile, stale = false }: {
+export function Conversation({ targetMessageId, onDirection, view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, onUseReportedFile, stale = false }: {
+  targetMessageId?: string;
   onDirection: (text: string, messageId: string) => void;
   view: PageView; pages: PageSummary[]; navigate: Navigate; onCreate: (message?: Message, excerpt?: string, needsExactExcerpt?: boolean) => void; onReference: (message: Message) => void; onReturn: (message: Message, selection: string, needsExactExcerpt: boolean) => void; onTransfer?: (message: Message, excerpt: string) => void; onHistory: (beforeMessageId: string) => void; onFind: () => void; stale?: boolean;
   onSaveExample?: (message: Message, excerpt: string, needsExactExcerpt: boolean) => void;
@@ -34,7 +35,7 @@ export function Conversation({ onDirection, view, pages, navigate, onCreate, onR
     {view.messages.map(message => { const activity = getMessageActivity(message.status, view.provider.configured, stale);
       const transferPresentation = readTransferPresentation(message);
       const referenceKey = JSON.stringify(message.references.map(({ id, targetPageId, label }) => ({ id, targetPageId, label })));
-      return <article className={`message message-${message.role}`} id={`message-${message.id}`} data-message-id={message.id} key={message.id} tabIndex={-1} aria-label={t(message.role === 'user' ? 'conversation.yourMessage' : message.role === 'assistant' ? 'conversation.assistantMessage' : 'conversation.workspaceMessage')}>
+      return <article className={`message message-${message.role}`} id={`message-${message.id}`} data-message-id={message.id} data-target={message.id === targetMessageId || undefined} key={message.id} tabIndex={-1} aria-label={t(message.role === 'user' ? 'conversation.yourMessage' : message.role === 'assistant' ? 'conversation.assistantMessage' : 'conversation.workspaceMessage')}>
       <div className="message-label">{message.pageSource ? t('source.heading') : message.role === 'user' ? t('conversation.you') : message.role === 'assistant' ? <><Icon name="pulse" size={20} /> Per Pulse</> : t('conversation.workspace')}</div>
       {!message.pageSource && message.sourcePageId && message.sourcePageId !== view.page.id ? <div className="source-line">{t("conversation.from")} <SessionLink pageId={message.sourcePageId} label={pageMap.get(message.sourcePageId) ? pageTitle(pageMap.get(message.sourcePageId)!) : t('conversation.sourcePage')} targetMessageId={message.sourceMessageId ?? undefined} origin={{ pageId: view.page.id, messageId: message.id }} navigate={navigate} /></div> : null}
       <ReplayOrigin message={message} pageId={view.page.id} navigate={navigate} />
@@ -115,6 +116,7 @@ export function Conversation({ onDirection, view, pages, navigate, onCreate, onR
       <MessageContent content={liveReply.text} referenceKey="[]" pageId={view.page.id} messageId={`live-${liveReply.turnId}`} navigate={navigate} />
     </article> : null}
     {pageReferences.length ? <div className="page-references">{pageReferences.map(reference => <SessionLink key={reference.id} pageId={reference.targetPageId} label={reference.label} referenceId={reference.id} origin={{ pageId: view.page.id, referenceId: reference.id }} navigate={navigate} />)}</div> : null}
-    {!view.messages.length && !pageReferences.length ? <p className="empty-conversation">{view.page.kind === 'home' ? t('conversation.emptyHome') : t('conversation.emptyPage')}</p> : null}
+    {view.page.kind !== 'home' && !view.messages.length && !pageReferences.length
+      ? <p className="empty-conversation">{t('conversation.emptyPage')}</p> : null}
   </div>;
 }
