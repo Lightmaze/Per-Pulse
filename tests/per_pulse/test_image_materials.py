@@ -371,3 +371,116 @@ def test_native_kernel_sends_original_pixels_without_persisting_base64(tmp_path,
     for path in tmp_path.rglob("*"):
         if path.is_file() and "workspace" not in path.parts:
             assert b"data:image/" not in path.read_bytes(), path
+
+
+def test_current_image_remains_visible_with_native_advice(source):
+    provider, scope, result, data = source
+    advice = {"role": "system", "item_id": "turn-advice:turn:round:1",
+              "content": "Use the current image as source evidence."}
+    auxiliary = {"role": "assistant", "item_id": "auxiliary-context:memory",
+                 "content": "Earlier experience."}
+    adapter = ChatHTTPModelAdapter(ChatHTTPConfig("http://127.0.0.1:9/chat", "fixture",
+        allow_local_http=True, no_auth_local=True))
+    adapter.workspace_image_resolver = provider.resolve_image
+    try:
+        body = adapter.request_body(request_for(scope, result, suffix=(advice, auxiliary)))
+        assert pixels(body) == [data]
+        assert any(m["content"] == advice["content"] for m in body["messages"])
+        for later in ({"role": "user", "content": "Next task"},
+                      {"role": "assistant", "content": "Done."},
+                      {"role": "system", "item_id": "other", "content": "New boundary"},
+                      {"role": "user", "item_id": advice["item_id"], "content": "Not an advisor"}):
+            assert not pixels(adapter.request_body(request_for(scope, result, suffix=(advice, later, auxiliary))))
+        assert not pixels(adapter.request_body(request_for(scope, result, tool="other_tool", suffix=(advice,))))
+        (provider.workspace_root / "picture.png").write_bytes(picture("JPEG"))
+        body = adapter.request_body(request_for(scope, result, suffix=(advice,)))
+        assert not pixels(body)
+        assert "No pixels accompany" in body["messages"][-1]["content"][0]["text"]
+    finally:
+        adapter.close()
+
+
+def test_native_advisor_image_to_durable_report(tmp_path, monkeypatch):
+    """Actual Kernel, image resolver, HTTP encoding and durable file effects."""
+    from pulse_harness.core.turn_advice import TurnAdvice
+
+    monkeypatch.setenv("PER_PULSE_IMAGE_FIXTURE_KEY", "synthetic-credential")
+    seen = []
+    data = picture()
+    advice_text = "Use the freshly read image to prepare the report."
+    expected = b"Observed RGB at (0, 0): 25, 100, 225\n"
+    providers = []
+
+    class ContinuingAdvisor:
+        continues = True
+
+        def advise(self, request, *, cancel_event):
+            if any(call.name == "read_file" for call in request.continuation_of):
+                return TurnAdvice(context=advice_text, receipt={"kind": "synthetic-advisor"})
+            return None
+
+    def respond(delta, finish):
+        chunks = [{"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                  {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+            content="".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n")
+
+    def tool(name, identity, arguments):
+        return respond({"tool_calls": [{"index": 0, "id": identity, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls")
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        if len(seen) == 1:
+            return tool("read_file", "inspect-image", {"path": "picture.png",
+                "expected_digest": hashlib.sha256(data).hexdigest()})
+        if len(seen) == 2:
+            assert any(m["content"] == advice_text for m in body["messages"])
+            assert pixels(body) == [data]
+            with Image.open(BytesIO(pixels(body)[0])) as image:
+                rgb = ", ".join(str(x) for x in image.getpixel((0, 0)))
+            return tool("mutate_file", "write-report", {"path": "report.txt",
+                "expected_digest": None, "content": "Observed RGB at (0, 0): " + rgb + "\n"})
+        assert not pixels(body)
+        return respond({"content": "Report ready. [Synthetic HTTP fixture]"}, "stop")
+
+    def provider_factory(store, workspace, checkpoints):
+        provider = StructuredWorkspaceToolProvider(store, workspace, checkpoints)
+        providers.append(provider)
+        return provider
+
+    def adapter_factory(_scope):
+        adapter = ChatHTTPModelAdapter(ChatHTTPConfig("https://fixture.invalid/chat", "image-fixture",
+            credential_env="PER_PULSE_IMAGE_FIXTURE_KEY"), transport=httpx.MockTransport(handler))
+        adapter.workspace_image_resolver = providers[-1].resolve_image
+        return adapter
+
+    def open_service():
+        return HarnessKernelService(tmp_path / "kernel.db", tmp_path / "workspace", tmp_path / "checkpoints",
+            model_adapter_factory=adapter_factory, tool_provider_factory=provider_factory,
+            turn_advisor_factory=lambda *_: ContinuingAdvisor(), auto_apply_capabilities={"workspace.write"})
+
+    session = HarnessScope("world", "subject", "session", 0, "owner")
+    service = open_service()
+    try:
+        service.create(session)
+        (providers[-1].workspace_root / "picture.png").write_bytes(data)
+        service.run_turn(session.for_turn("inspect"), prompt="Inspect the image and write a report.")
+        assert len(seen) == 3
+        assert (providers[-1].workspace_root / "report.txt").read_bytes() == expected
+    finally:
+        service.close()
+
+    service = open_service()
+    try:
+        service.wake(session)
+        service.run_turn(session.for_turn("later"), prompt="Continue without reading the image again.")
+        assert len(seen) == 4
+        assert not pixels(seen[-1])
+        assert (providers[-1].workspace_root / "report.txt").read_bytes() == expected
+    finally:
+        service.close()
+    for path in tmp_path.rglob("*"):
+        if path.is_file() and "workspace" not in path.parts:
+            assert b"data:image/" not in path.read_bytes(), path

@@ -31,6 +31,7 @@ from pulse_harness.core.contracts import ARGUMENT_ERROR_KEY, ToolCall
 from pulse_harness.core.errors import ProviderProtocolError, ProviderUnavailable
 from pulse_harness.core.provider import ModelDelta, ModelDeltaKind, ModelRequest, ProviderEvidence
 from pulse_harness.core.provider import ProviderUsage, validate_provider_response_id
+from pulse_harness.core.turn_advice import TURN_ADVICE_PREFIX
 
 
 def _json(value: Any) -> str:
@@ -597,7 +598,11 @@ class ChatHTTPModelAdapter:
             elif role not in {"system", "user"}:
                 raise ProviderProtocolError("unsupported transcript role")
             messages.append(message)
-            if not str(record.get("item_id", "")).startswith("auxiliary-context:"):
+            item_id = str(record.get("item_id", ""))
+            # Advisory context is sent to the model but does not start a new
+            # exchange or consume a freshly read image.
+            if not (item_id.startswith("auxiliary-context:")
+                    or (role == "system" and item_id.startswith(TURN_ADVICE_PREFIX))):
                 transcript_messages.append(message)
         token_field = "max_completion_tokens" if profile == "openai" else "max_tokens"
         body: dict[str, Any] = {"model": self.config.model, "messages": messages,
