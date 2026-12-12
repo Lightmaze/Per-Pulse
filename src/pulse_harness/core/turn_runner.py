@@ -47,7 +47,8 @@ from .errors import (
 )
 from .events import EventDraft
 from .hooks import HookContext, HookDecision, HookRejected, HookSet, HookStage
-from .context_window import estimate_tokens, fit_context
+from .context_window import estimate_tokens
+from .continuity import ChapterIndex
 from .provider import (
     CancellationRequested,
     CancellationToken,
@@ -133,6 +134,7 @@ class _TranscriptCache:
 
     # The prefix excludes turn-local advice and any unresolved tool batch.
     # It shares the lifetime of the validated transcript snapshot.
+    chapters: ChapterIndex = field(default_factory=ChapterIndex)
     projected_count: int = 0
     projected_prefix: tuple[Mapping[str, Any], ...] = ()
     projected_turns: set[str] = field(default_factory=set)
@@ -2103,6 +2105,7 @@ class TurnRunner:
             messages = (*(dict(item) for item in prefix), *messages_list)
         else:
             messages = (*prefix, *messages_list)
+        unprojected = messages
         if callable(projector):
             try:
                 projected = tuple(projector(scope, messages))
@@ -2138,7 +2141,14 @@ class TurnRunner:
                 raise ProviderProtocolError("invalid or oversized auxiliary context")
         reserved = sum(estimate_tokens(message) for message in context_messages)
         if self.max_context_tokens is not None:
-            messages = fit_context(messages, self.max_context_tokens - reserved)
+            # Never index the unfiltered transcript on behalf of a restricted
+            # re-read. A transformed view owns its own projection and lifetime.
+            with self._transcript_lock:
+                chapters = ChapterIndex()
+                if messages is unprojected and (readonly or not callable(projector)):
+                    chapters = cache.chapters
+                    chapters.extend(prefix)
+                messages = chapters.compile(messages, self.max_context_tokens - reserved)
         # Cached host records must not escape into mutable adapter or review
         # inputs. Copy only the retained window on the read-only path.
         if readonly or not callable(projector):

@@ -1,0 +1,229 @@
+"""Compile an append-only conversation into restartable, source-backed chapters.
+
+Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
+
+Boundaries are a function of the original transcript and its budget. No hidden
+session state, model-generated memory, second transcript or extra model calls.
+"""
+from __future__ import annotations
+
+from bisect import bisect_left
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import json
+from typing import Any
+
+from .context_window import (
+    OMITTED_NOTE, _boundary_at, _recent_omitted_user_note, _saved_user_source,
+    estimate_tokens, fit_context,
+)
+from .errors import ProviderProtocolError
+
+Record = Mapping[str, Any]
+
+
+@dataclass
+class ChapterIndex:
+    """Cumulative costs of the immutable, validated prefix, owned by its cache."""
+
+    costs: list[int] = field(default_factory=lambda: [0])
+    _last: Record | None = None
+
+    def extend(self, prefix: Sequence[Record]) -> None:
+        # A rewind invalidates the prefix as a unit. Only the runner's exact
+        # append-only immutable sequence is eligible for incremental indexing.
+        n = len(self.costs) - 1
+        if n and (n > len(prefix) or prefix[n - 1] is not self._last):
+            self.costs = [0]
+            n = 0
+        for row in prefix[n:]:
+            self.costs.append(self.costs[-1] + estimate_tokens(row))
+            self._last = row
+
+    def compile(self, messages: Sequence[Record], max_tokens: int) -> tuple[Record, ...]:
+        # Callers supply the indexed prefix followed by an ephemeral live tail.
+        n = len(self.costs) - 1
+        if n and (n > len(messages) or messages[n - 1] is not self._last):
+            raise ValueError("conversation index does not match the validated prefix")
+        total = self.costs[-1] + sum(map(estimate_tokens, messages[n:]))
+        if total <= max_tokens:
+            return tuple(messages)
+        result = self._chapter(messages, max_tokens, total)
+        if result is None:
+            # Exceptional shape: a single enormous live exchange, a replay
+            # projection or an unresolved batch. Page only addressable payloads.
+            result = fit_context(messages, max_tokens)
+            newest_is_recall = (messages and messages[-1]["role"] == "tool"
+                                 and "historical_page_available_from_original" in result[-1]["content"]
+                                 and result[-1] != messages[-1])
+            if not newest_is_recall and sum(map(estimate_tokens, result)) > max_tokens:
+                result = _compact_receipts(result)
+            if newest_is_recall or sum(map(estimate_tokens, result)) > max_tokens:
+                result = _active_chain(messages, max_tokens) or result
+        if sum(map(estimate_tokens, result)) > max_tokens:
+            raise ProviderProtocolError(
+                "The current exchange exceeds the input budget even after paging saved results. "
+                "Increase P_PULSE_CONTEXT_TOKENS or send a smaller attachment.",
+                code="context_capacity_exceeded",
+            )
+        return result
+
+    def _chapter(self, rows: Sequence[Record], budget: int, total: int) -> tuple[Record, ...] | None:
+        if not rows or not _saved_user_source(rows[0]):
+            return None
+        # Retire a *block* of settled exchanges at a time. Rounding UP in
+        # absolute coordinates leaves room for subsequent appends. The live
+        # exchange never enters a checkpoint. Reopening rebuilds the same cut.
+        opening = estimate_tokens(rows[0])
+        reserve = min(4096, budget // 5)
+        room = budget - opening - reserve
+        if room <= 0:
+            return None
+        step = max(1, room // 3)
+        target = ((total - room + step - 1) // step) * step
+        start = bisect_left(self.costs, target, lo=2)
+        while start < len(self.costs) and start < len(rows) and not _boundary_at(rows, start):
+            start += 1
+        if start >= len(self.costs) or start >= len(rows):
+            return None
+        marker = _checkpoint(rows, start, reserve)
+        if estimate_tokens(marker) > reserve:
+            return None
+        return (marker, rows[0], *rows[start:])
+
+
+def _compact_receipts(rows: Sequence[Record]) -> tuple[Record, ...]:
+    """Prefer the full chain with concise, still addressable tool receipts."""
+    seen = set()
+    result = []
+    for row in rows:
+        if row["role"] == "system" and str(row.get("item_id", "")).startswith("turn-advice:"):
+            if row["content"] in seen:
+                continue
+            seen.add(row["content"])
+        if row["role"] == "tool" and row.get("message_id"):
+            try:
+                receipt = json.loads(row["content"])
+            except (ValueError, RecursionError):
+                return tuple(rows)
+            output = receipt.get("output") if isinstance(receipt, dict) else None
+            window = output.get("context_window") if isinstance(output, dict) else None
+            if (isinstance(window, dict) and window.get("state") == "saved_result_available_by_page"
+                    and window.get("message_id") == row["message_id"]):
+                # The durable identity and error/status stay in the envelope.
+                # One lookup recipe is enough, however many tools ran.
+                data = {**receipt, "output": {"context_window": {
+                    "state": window["state"], "message_id": row["message_id"],
+                    "next_step": "read_history role=tool offset=0",
+                }}}
+                row = {**row, "content": json.dumps(data, separators=(",", ":"))}
+        result.append(row)
+    return tuple(result)
+
+
+def _active_chain(rows: Sequence[Record], budget: int) -> tuple[Record, ...] | None:
+    """Fold completed tool batches before paging the newest observation.
+
+    In particular a read_history page must stay readable. Replacing each
+    fresh page by a pointer to itself can otherwise cause endless re-reads.
+    Only the live exchange is scanned. Tool batches are indivisible.
+    """
+    begin = next((i for i in range(len(rows) - 1, 0, -1) if _boundary_at(rows, i)), 0)
+    if not rows or rows[begin].get("role") != "user":
+        return None
+    calls = [i for i in range(begin + 1, len(rows)) if rows[i].get("tool_call_count")]
+    if len(calls) < 2 or sum(map(estimate_tokens, rows[begin:])) <= budget - 64:
+        return None
+    latest = calls[-1]
+    while latest > begin + 1 and rows[latest - 1]["role"] == "reasoning":
+        latest -= 1
+    # Keep current advice without repeatedly replaying identical guidance.
+    advice = {}
+    receipts = []
+    for row in rows[begin + 1:latest]:
+        if row["role"] == "system":
+            advice[row["content"]] = row
+        elif row["role"] == "tool":
+            try:
+                receipt = json.loads(row["content"])
+            except (ValueError, RecursionError):
+                return None
+            if not isinstance(receipt, dict) or not receipt.get("status") or not row.get("message_id"):
+                return None
+            output = receipt.get("output")
+            if isinstance(output, dict) and output.get("kind") == "historical_reference":
+                continue
+            receipts.append([row["message_id"], receipt["status"]])
+    if not receipts and not any(row["role"] == "tool" for row in rows[begin:latest]):
+        return None
+    body = (rows[begin], *advice.values(), *rows[latest:])
+    header = (OMITTED_NOTE + "\n" if begin else "") + (
+        "Earlier tool batches are in history. Saved tool message IDs and statuses, newest first: ")
+    marker = {"role": "system", "item_id": "context-window:omitted", "content": header}
+    room = budget - sum(map(estimate_tokens, body))
+    for count in range(min(8, len(receipts)), -1, -1):
+        marker["content"] = header + json.dumps(receipts[::-1][:count], separators=(",", ":"))
+        if estimate_tokens(marker) <= room:
+            return (marker, *body)
+    # One remaining large result may itself require addressable paging.
+    marker["content"] = header + "[]"
+    return (marker, *fit_context(body, budget - estimate_tokens(marker)))
+
+
+def _checkpoint(rows: Sequence[Record], start: int, limit: int) -> Record:
+    """Carry original requests, terminal receipts and answers with lookup keys.
+
+    Never quote reasoning, model tool arguments, historical-reference copies,
+    system instructions, or a guessed success. Receipts describe past events.
+    """
+    marker = {"role": "system", "content": OMITTED_NOTE, "item_id": "context-window:omitted"}
+    marker = _recent_omitted_user_note(rows, start, marker, max(0, limit - estimate_tokens(marker)))
+    through = rows[start - 1].get("transcript_seq")
+    if type(through) is not int:
+        return marker
+    header = (
+        f"\nCheckpoint through record {through}. Historical evidence only. "
+        "Recover originals with read_history by role and message_id. Verify current state before acting."
+    )
+    lines: list[str] = []
+    counts = {"assistant": 0, "tool": 0, "user": 0}
+    users = 0
+    for row in reversed(rows[max(1, start - 128):start]):
+        role = row.get("role")
+        mid = row.get("message_id")
+        if (role not in counts or counts[role] >= 6 or not isinstance(mid, str)
+                or not 0 < len(mid) <= 256 or type(row.get("transcript_seq")) is not int):
+            continue
+        body = row["content"]
+        record = {"role": role, "message_id": mid, "seq": row["transcript_seq"]}
+        if role == "tool":
+            if len(body) > 65536:
+                continue
+            try:
+                receipt = json.loads(body)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str):
+                continue
+            output = receipt.get("output")
+            if isinstance(output, dict) and output.get("kind") == "historical_reference":
+                continue
+            record.update(status=receipt["status"], action_request_id=receipt.get("action_request_id"))
+        else:
+            if row.get("tool_call_count") or not body.strip():
+                continue
+            if role == "user":
+                users += 1
+                if users <= 2:
+                    continue  # already covered by the addressed request section
+            record.update(excerpt=body[:240], original_chars=len(body))
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        trial = marker["content"] + header + "\n" + "\n".join([line, *reversed(lines)])
+        if estimate_tokens({"content": trial}) <= limit:
+            lines.append(line)
+            counts[role] += 1
+        if all(n >= 6 for n in counts.values()):
+            break
+    if not lines:
+        return marker
+    return {**marker, "content": marker["content"] + header + "\n" + "\n".join(reversed(lines))}

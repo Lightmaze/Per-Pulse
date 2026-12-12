@@ -195,11 +195,11 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
     if long_turns:
         # Exercise the shipping context budget, not an artificially tiny one.
         monkeypatch.delenv("P_PULSE_CONTEXT_TOKENS", raising=False)
-        original_fit = turn_runner.fit_context
+        original_fit = turn_runner.ChapterIndex.compile
 
-        def measured_fit(messages, max_tokens):
+        def measured_fit(index, messages, max_tokens):
             began = time.perf_counter()
-            retained = original_fit(messages, max_tokens)
+            retained = original_fit(index, messages, max_tokens)
             elapsed = time.perf_counter() - began
             if stage["value"] == "long-review":
                 window_samples.append({
@@ -211,7 +211,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                 })
             return retained
 
-        monkeypatch.setattr(turn_runner, "fit_context", measured_fit)
+        monkeypatch.setattr(turn_runner.ChapterIndex, "compile", measured_fit)
         # Inclusive timings: runner_request contains transcript, authority,
         # stable_projection and fit; wire_body and HTTP build are later phases.
         # The mock responder also parses/scans the request, unlike a real
