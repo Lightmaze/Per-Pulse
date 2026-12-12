@@ -33,6 +33,10 @@ in separate conversations. If the destination changes, change it in one place.
    of pages to start with, remove any now assigned elsewhere and save again.
    Your draft text stays editable until you decide.
 
+When a Work reports back to Home, read its note and open the linked
+message or file. Expand **Source record** to see or copy the complete original
+record. The regular Copy action on that update copies the note.
+
 ## What persists
 
 Direction revisions and message references live in the existing World. A

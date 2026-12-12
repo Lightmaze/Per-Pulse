@@ -48,6 +48,7 @@ export type Message = {
   status: string;
   sourcePageId: string | null;
   sourceMessageId: string | null;
+  reportNote?: string;
   reportedArtifact?: OriginalFileReference;
   inputArtifact?: OriginalFileReference;
   references: PageReference[];

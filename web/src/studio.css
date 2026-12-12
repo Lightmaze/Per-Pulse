@@ -44,6 +44,11 @@
 .message-footer { gap: 0 14px; margin-top: 5px; }
 .message-actions button.set-direction { color: var(--accent); font-weight: 500; }
 .message-actions button:hover { background-color: #e9eee9; }
+.report-record { margin-top: 6px; font-size: 13px; color: var(--muted); }
+.report-record summary { width: fit-content; cursor: pointer; padding: 9px 0; }
+.report-record summary:hover { color: var(--accent); }
+.report-record pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto;
+  padding: 12px; margin: 0; background: var(--sidebar); font: 12px/1.65 ui-monospace, monospace; color: var(--text); }
 .message[data-target] > .message-label { color: var(--accent); font-weight: 600; }
 .message[data-target] { outline: 2px solid #6d9187; outline-offset: 6px; border-radius: 5px; }
 .composer-wrap { padding-top: 20px; }

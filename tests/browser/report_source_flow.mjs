@@ -132,6 +132,10 @@ try {
   const human = (await view('home')).messages.find(row => row.content === impersonation);
   assert.equal(human.sourcePageId, null);
   assert.equal(human.role, 'user');
+  assert.equal(human.reportNote, undefined);
+  const written = page.locator(`#message-${human.id}`);
+  assert.match(await written.locator('.message-content').innerText(), /Selected update from Work/);
+  assert.equal(await written.locator('.report-record').count(), 0);
   assert.equal(await page.locator(`#message-${human.id} .message-label`).innerText(), 'You');
   assert.equal(await page.locator(`#message-${human.id} .source-line`).count(), 0);
   for (let i = 0; i < 3; i++) await sendHome(`Later Home discussion ${i}.\n\n` +
@@ -144,6 +148,15 @@ try {
   assert.equal(await sourceLink.getAttribute('href'), `/page/${report.workId}#message-${report.sourceResultMessageId}`);
   const projected = (await view('home')).messages.find(row => row.id === report.eventId);
   assert.equal(projected.role, 'system');
+  assert.equal(projected.reportNote, report.origin.note);
+  assert.equal(await homeArticle.locator('.message-content').innerText(), report.origin.note);
+  const disclosure = homeArticle.locator('.report-record');
+  assert.equal(await disclosure.locator('pre').isVisible(), false);
+  await disclosure.locator('summary').click();
+  assert.equal(await disclosure.locator('pre').innerText(), projected.content);
+  await disclosure.getByRole('button', {name:'Copy full source record'}).waitFor();
+  await disclosure.locator('summary').click();
+  checks.push('Verified Home reports show the authored note and disclose the exact source record on demand. Human text keeps its original presentation.');
   assert.equal(await homeArticle.locator('.message-label').innerText(), 'Workspace');
   assert.equal(await homeArticle.getByRole('button', { name: 'Save example', exact: true }).count(), 0);
   assert.equal(projected.sourceMessageId, report.sourceResultMessageId);
@@ -650,6 +663,18 @@ try {
   await outputCard.getByText('Based on the verified source Work file.', { exact: true }).waitFor();
   checks.push('undoing the source invalidates input preview without deleting the derived output');
   checks.push('Undo after restart invalidates Home preview and download without erasing report provenance');
+  await page.setViewportSize({width:1280,height:900});
+  await nav('Results').click();
+  await results.getByRole('button', {name:/^Files/}).click();
+  await results.getByRole('searchbox').fill('report');
+  const outputFile = results.locator('.result-open').filter({hasText:'home-report-brief.md'});
+  await outputFile.click();
+  await results.getByText('This is the completed Work file.', {exact:true}).waitFor();
+  await file.getByText(/Undone/i).waitFor();
+  await page.setViewportSize({width:390,height:844});
+  await outputFile.click();
+  await results.getByRole('dialog').getByText('This is the completed Work file.', {exact:true}).waitFor();
+  checks.push('Desktop and phone reopen the finished Home file through Results after restart and source Undo.');
   assert.deepEqual(errors, []);
   assert.deepEqual(externalRequests, []);
   console.log(JSON.stringify({ checks, errors, externalRequests, restartNetworkErrors,

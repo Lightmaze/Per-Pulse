@@ -904,7 +904,9 @@ class PageService:
             self._check_message(front.id, result.id)
         except PageError:
             return None
-        origin = {"pageId": front.id, "messageId": result.id}
+        # The verified outbox already has the exact authored note. Keep the
+        # complete envelope for inspection and avoid parsing user prose.
+        origin = {"pageId": front.id, "messageId": result.id, "reportNote": report["note"]}
         file_source = report.get("artifact_source")
         if isinstance(file_source, dict):
             try:
@@ -993,6 +995,7 @@ class PageService:
                 "sourcePageId": origin.get("pageId"),
                 "sourceMessageId": origin.get("messageId"),
                 "activation": activation,
+                **({"reportNote": origin["reportNote"]} if activation == "work_report" else {}),
                 **({"reportedArtifact": reported_artifact} if reported_artifact else {}),
                 **({"inputArtifact": input_artifact} if input_artifact else {}),
                 "replay": self.replay.message(page_id, row, origin),
