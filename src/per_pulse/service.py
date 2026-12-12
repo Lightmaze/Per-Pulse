@@ -196,6 +196,9 @@ class PageService:
         self.replay = PageReplay(self)
         from .learning import PageLearning
         self.learning = PageLearning(self)
+        from .directions import Directions
+        self.directions = Directions(self)
+        self.runtime.harness.page_context = self.directions.context
         self._state_key = f"per-pulse-pages-v1:{self.runtime.world_id}"
         self._state = self.runtime.storage.load_component_state(self._state_key)
         if self._state is None:
@@ -838,6 +841,7 @@ class PageService:
                 "homeId": "home", "provider": self.provider, "pages": pages,
                 "settings": self.settings(),
                 "postureEnabled": self.learning.enabled,
+                "directions": list(self.directions.heads().values()),
             }
 
     def _native_report_origin(self, row: dict) -> dict | None:
@@ -1579,7 +1583,7 @@ class PageService:
     def _seed_example(self) -> None:
         # Authored example notes are actual user inputs in a separately marked
         # World. No assistant result is created without an actual Kernel turn.
-        first = self.send("home", "Let’s give the launch a little room to grow.")
+        first = self.send("home", "I want to release a field guide to winter trails. Could the first page feel like a walk?")
         notes = self.create_page(
             "Launch notes", "A place to work through the launch: the story, the first audience, and what to ship.",
             source_message_id=first["messageId"],
@@ -1591,14 +1595,23 @@ class PageService:
         self.create_page("Product ideas", "Small ideas for a calmer workspace: linked pages, clear context, and a way back.")
         self.send(
             "home",
-            "There is a space for the launch. Work through the details in Launch notes and keep this conversation open.\n\n"
-            "Keep references in Reading room. These pages stay connected, so you can pick up the thread whenever you’re ready.\n\n"
-            "Where would you like to begin?",
+            "Let’s try one trail first. Draft the opening in Launch notes. "
+            "Keep the maps and trail reports in Reading room.",
             references=[
                 {"targetPageId": notes["page"]["id"], "label": "Launch notes"},
                 {"targetPageId": reading["page"]["id"], "label": "Reading room"},
             ],
         )
-        self.send(notes["page"]["id"], "Start with a small release that makes one complete path feel effortless: open a page, explore an idea, and bring a useful result home.")
+        self.send(notes["page"]["id"], "Lead with the first mile on foot, from the train station to the frozen lake.")
+        v1 = self.directions.revise(
+            key=None, version=0, text="Launch a field guide to winter trails.",
+            page_ids=["home", notes["page"]["id"]], request_id=uuid4().hex,
+            source={"pageId": "home", "messageId": first["messageId"]},
+        )
+        self.directions.revise(
+            key=v1["id"], version=1, text="Start with one winter walk. Let the reader hear the ice.",
+            page_ids=["home", notes["page"]["id"], reading["page"]["id"]],
+            request_id=uuid4().hex, source=None,
+        )
         self._state["exampleSeeded"] = True
         self._save()

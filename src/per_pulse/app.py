@@ -42,6 +42,20 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DirectionSource(Input):
+    pageId: Identifier
+    messageId: Identifier
+
+
+class DirectionEdit(Input):
+    id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")] | None = None
+    version: int = Field(strict=True, ge=0)
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=360)]
+    pageIds: list[Identifier] = Field(max_length=64)
+    source: DirectionSource | None = None
+    requestId: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{16,64}$")]
+
+
 class ReferenceInput(Input):
     targetPageId: Identifier
     label: Title | None = None
@@ -409,6 +423,24 @@ def create_app(
     @app.get("/api/bootstrap")
     def bootstrap(request: Request):
         return pages(request).bootstrap()
+
+    def direction_service(request):
+        service = pages(request)
+        if (request.headers.get("x-per-pulse-world") != service.runtime.world_id
+                or request.headers.get("x-per-pulse-service-instance") != service.service_instance_id):
+            raise PageError("direction_conflict", "Refresh the workspace before editing a direction.", 409)
+        return service.directions
+
+    @app.get("/api/directions/{key}")
+    def direction_history(key: str, request: Request, before: int | None = Query(None, ge=1)):
+        return direction_service(request).history(key, before)
+
+    @app.post("/api/directions")
+    def direction_edit(body: DirectionEdit, request: Request):
+        return direction_service(request).revise(
+            key=body.id, version=body.version, text=body.text, page_ids=body.pageIds,
+            source=body.source.model_dump() if body.source else None, request_id=body.requestId,
+        )
 
     @app.get("/api/settings")
     def settings(request: Request):
