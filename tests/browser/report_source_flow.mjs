@@ -151,11 +151,12 @@ try {
   assert.equal(projected.reportNote, report.origin.note);
   assert.equal(await homeArticle.locator('.message-content').innerText(), report.origin.note);
   const disclosure = homeArticle.locator('.report-record');
-  assert.equal(await disclosure.locator('pre').isVisible(), false);
+  assert.equal(await disclosure.locator('pre').count(), 0);
   await disclosure.locator('summary').click();
   assert.equal(await disclosure.locator('pre').innerText(), projected.content);
   await disclosure.getByRole('button', {name:'Copy full source record'}).waitFor();
   await disclosure.locator('summary').click();
+  await disclosure.locator('pre').waitFor({state:'detached'});
   checks.push('Verified Home reports show the authored note and disclose the exact source record on demand. Human text keeps its original presentation.');
   assert.equal(await homeArticle.locator('.message-label').innerText(), 'Workspace');
   assert.equal(await homeArticle.getByRole('button', { name: 'Save example', exact: true }).count(), 0);

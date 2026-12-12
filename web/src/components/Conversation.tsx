@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { Artifact, Message, PageSummary, PageView } from '../types';
 import { Icon } from './Icon';
 import { SessionLink, type Navigate } from './SessionLink';
@@ -12,6 +13,20 @@ import { ReportedArtifact } from './ReportedArtifact';
 import { initialWorkHandoffExcerpt } from '../workHandoffExcerpt';
 import { readTransferPresentation } from '../transferPresentation';
 import { useLiveReply } from '../liveReply';
+
+// The original envelope includes the note again. Mount it only while
+// inspecting the record, so normal page search finds one visible result.
+function ReportRecord({ content }: { content: string }) {
+  const { t } = useLanguage();
+  const [expanded, setExpanded] = useState(false);
+  return <details className="report-record" onToggle={e => setExpanded(e.currentTarget.open)}>
+    <summary>{t('room.record')}</summary>
+    {expanded && <>
+      <pre tabIndex={0}>{content}</pre>
+      <div className="message-actions"><CopyButton text={content} label={t('room.copyRecord')} /></div>
+    </>}
+  </details>;
+}
 
 export function Conversation({ targetMessageId, onDirection, view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, onUseReportedFile, stale = false }: {
   targetMessageId?: string;
@@ -51,11 +66,7 @@ export function Conversation({ targetMessageId, onDirection, view, pages, naviga
       </div> : <MessageContent content={messageBody(message)} referenceKey={referenceKey} pageId={view.page.id} messageId={message.id} navigate={navigate} />}
       {view.page.kind === 'home' && message.reportedArtifact ? <ReportedArtifact key={message.reportedArtifact.artifactId} source={message.reportedArtifact} homeMessageId={message.id} navigate={navigate} onUseInHome={onUseReportedFile} /> : null}
       {view.page.kind === 'home' && message.inputArtifact ? <ReportedArtifact key={`input-${message.inputArtifact.artifactId}`} source={message.inputArtifact} homeMessageId={message.id} navigate={navigate} origin="input" onUseInHome={onUseReportedFile} /> : null}
-      {message.reportNote !== undefined && <details className="report-record">
-        <summary>{t('room.record')}</summary>
-        <pre tabIndex={0}>{message.content}</pre>
-        <div className="message-actions"><CopyButton text={message.content} label={t('room.copyRecord')} /></div>
-      </details>}
+      {message.reportNote !== undefined && <ReportRecord content={message.content} />}
       {message.materials?.length ? <ul className="message-materials" aria-label={t('materials.attached')}>{message.materials.map(material => <li key={material.id}><button className="material-chip" onClick={() => onMaterial?.(material.id, material.pageId)}><Icon name="page" size={16} /><span>{material.name}</span></button></li>)}</ul> : null}
       <div className="message-footer">
         {activity ? <span className={`message-status tone-${activity.tone}`} title={t(activity.detailKey, activity.detailParams)}>{t(activity.labelKey)}</span> : null}
