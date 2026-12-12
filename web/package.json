@@ -8,7 +8,9 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "node --experimental-strip-types --test tests/*.test.mjs"
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "dev:intentide": "vite --config vite.intentide.config.ts --host 127.0.0.1",
+    "build:intentide": "tsc -b && vite build --config vite.intentide.config.ts"
   },
   "dependencies": {
     "react": "^19.1.0",
