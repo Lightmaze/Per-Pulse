@@ -15,7 +15,7 @@ from typing import Any
 
 from .context_window import (
     OMITTED_NOTE, _boundary_at, _recent_omitted_user_note, _saved_user_source,
-    estimate_tokens, fit_context,
+    _project_saved_tool_result, estimate_tokens, fit_context,
 )
 from .errors import ProviderProtocolError
 
@@ -28,6 +28,8 @@ class ChapterIndex:
 
     costs: list[int] = field(default_factory=lambda: [0])
     _last: Record | None = None
+    _paged: list[Record] = field(default_factory=list)
+    _paged_costs: list[int] = field(default_factory=lambda: [0])
 
     def extend(self, prefix: Sequence[Record]) -> None:
         # A rewind invalidates the prefix as a unit. Only the runner's exact
@@ -35,6 +37,9 @@ class ChapterIndex:
         n = len(self.costs) - 1
         if n and (n > len(prefix) or prefix[n - 1] is not self._last):
             self.costs = [0]
+            self._paged_costs = [0]
+            self._paged.clear()
+            self._last = None
             n = 0
         for row in prefix[n:]:
             self.costs.append(self.costs[-1] + estimate_tokens(row))
@@ -48,6 +53,23 @@ class ChapterIndex:
         total = self.costs[-1] + sum(map(estimate_tokens, messages[n:]))
         if total <= max_tokens:
             return tuple(messages)
+        # First reduce the cost of *observations*, preserving the decisions
+        # around them. Never page the fresh tool result on this path. Lazily
+        # build the second cost column once per immutable transcript record.
+        for i in range(len(self._paged), n):
+            row = messages[i]
+            cost = self.costs[i + 1] - self.costs[i]
+            if row["role"] == "tool" and cost >= 1024:
+                ref = _project_saved_tool_result(row)
+                if ref is not None:
+                    row, cost = ref, estimate_tokens(ref)
+            self._paged.append(row)
+            self._paged_costs.append(self._paged_costs[-1] + cost)
+        if self._paged_costs[-1] != self.costs[-1]:
+            messages = (*self._paged, *messages[n:])
+            total += self._paged_costs[-1] - self.costs[-1]
+            if total <= max_tokens:
+                return messages
         result = self._chapter(messages, max_tokens, total)
         if result is None:
             # Exceptional shape: a single enormous live exchange, a replay
@@ -61,6 +83,13 @@ class ChapterIndex:
             if newest_is_recall or sum(map(estimate_tokens, result)) > max_tokens:
                 result = _active_chain(messages, max_tokens) or result
         if sum(map(estimate_tokens, result)) > max_tokens:
+            # A committed first tool batch can itself be larger than a
+            # *history* target. Keep its exact admitted input and call
+            # authority. Bound extra room to one small continuation, never
+            # an arbitrary prior transcript or an unaddressable tool dump.
+            live = _committed_batch(messages, max_tokens)
+            if live:
+                return live
             raise ProviderProtocolError(
                 "The current exchange exceeds the input budget even after paging saved results. "
                 "Increase P_PULSE_CONTEXT_TOKENS or send a smaller attachment.",
@@ -81,15 +110,34 @@ class ChapterIndex:
             return None
         step = max(1, room // 3)
         target = ((total - room + step - 1) // step) * step
-        start = bisect_left(self.costs, target, lo=2)
-        while start < len(self.costs) and start < len(rows) and not _boundary_at(rows, start):
+        start = bisect_left(self._paged_costs, target, lo=2)
+        while start < len(self._paged_costs) and start < len(rows) and not _boundary_at(rows, start):
             start += 1
-        if start >= len(self.costs) or start >= len(rows):
+        if start >= len(self._paged_costs) or start >= len(rows):
             return None
         marker = _checkpoint(rows, start, reserve)
         if estimate_tokens(marker) > reserve:
             return None
         return (marker, rows[0], *rows[start:])
+
+
+def _committed_batch(rows: Sequence[Record], budget: int) -> tuple[Record, ...]:
+    begin = next((i for i in range(len(rows) - 1, 0, -1) if _boundary_at(rows, i)), 0)
+    batch = rows[begin:]
+    if not batch or not _saved_user_source(batch[0]):
+        return ()
+    calls = [i for i, r in enumerate(batch) if r.get("tool_call_count")]
+    if len(calls) != 1:
+        return ()
+    end = calls[0] + 1
+    tools = batch[end:]
+    if (not tools or len(tools) != batch[end - 1]["tool_call_count"]
+            or any(r["role"] != "tool" or not r.get("message_id") for r in tools)):
+        return ()
+    if sum(map(estimate_tokens, batch)) <= budget + 2048:
+        return tuple(batch)
+    retained = (*batch[:end], *(_project_saved_tool_result(r) or r for r in tools))
+    return retained if sum(map(estimate_tokens, retained)) <= budget + 2048 else ()
 
 
 def _compact_receipts(rows: Sequence[Record]) -> tuple[Record, ...]:
