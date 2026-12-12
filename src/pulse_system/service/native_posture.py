@@ -1029,6 +1029,15 @@ class NativePosture:
                 # learning. Drain still verifies its exact native action.
                 if source is not None and source.state is HarnessTurnState.SETTLED and source.result_event_id:
                     continue
+                if (source is not None and source.state is HarnessTurnState.UNCERTAIN
+                        and record["arguments"]["op"] in {"remember_example", "remember_reading",
+                                                          "remember_command", "remember_web"}):
+                    # The selecting turn may have yielded, but its exact
+                    # continuation can already be settled before the next drain.
+                    scope = HarnessScope.from_dict(record["source_scope"])
+                    state, _ = self._observation_continuation(source, scope)
+                    if state == "settled":
+                        continue
                 self._finish(record, "cancelled", "subject_stopped")
                 cancelled += 1
             return cancelled
