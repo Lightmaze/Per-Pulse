@@ -132,6 +132,10 @@ try {
   const human = (await view('home')).messages.find(row => row.content === impersonation);
   assert.equal(human.sourcePageId, null);
   assert.equal(human.role, 'user');
+  assert.equal(human.reportNote, undefined);
+  const written = page.locator(`#message-${human.id}`);
+  assert.match(await written.locator('.message-content').innerText(), /Selected update from Work/);
+  assert.equal(await written.locator('.report-record').count(), 0);
   assert.equal(await page.locator(`#message-${human.id} .message-label`).innerText(), 'You');
   assert.equal(await page.locator(`#message-${human.id} .source-line`).count(), 0);
   for (let i = 0; i < 3; i++) await sendHome(`Later Home discussion ${i}.\n\n` +
@@ -144,6 +148,16 @@ try {
   assert.equal(await sourceLink.getAttribute('href'), `/page/${report.workId}#message-${report.sourceResultMessageId}`);
   const projected = (await view('home')).messages.find(row => row.id === report.eventId);
   assert.equal(projected.role, 'system');
+  assert.equal(projected.reportNote, report.origin.note);
+  assert.equal(await homeArticle.locator('.message-content').innerText(), report.origin.note);
+  const disclosure = homeArticle.locator('.report-record');
+  assert.equal(await disclosure.locator('pre').count(), 0);
+  await disclosure.locator('summary').click();
+  assert.equal(await disclosure.locator('pre').innerText(), projected.content);
+  await disclosure.getByRole('button', {name:'Copy full source record'}).waitFor();
+  await disclosure.locator('summary').click();
+  await disclosure.locator('pre').waitFor({state:'detached'});
+  checks.push('Verified Home reports show the authored note and disclose the exact source record on demand. Human text keeps its original presentation.');
   assert.equal(await homeArticle.locator('.message-label').innerText(), 'Workspace');
   assert.equal(await homeArticle.getByRole('button', { name: 'Save example', exact: true }).count(), 0);
   assert.equal(projected.sourceMessageId, report.sourceResultMessageId);
@@ -414,6 +428,75 @@ try {
   }
   checks.push('after native context omission, the revised purpose retrieves an older planning example, changes the actual source selection and delivers a separate real file while original observations remain intact');
 
+  // The user remembers a file, not which Work produced it. Start with an
+  // unrelated chat underneath Results and a real nonempty draft in Home.
+  await page.goto(comparisonUrl);
+  await comparisonComposer.fill('Keep this independent comparison draft.');
+  const nav = name => page.locator('.global-nav').getByRole('button', {name, exact:true});
+  const results = page.locator('main.results');
+  const file = results.locator('.result-open').filter({hasText:'report-delivery.md'});
+  const toDraft = results.getByRole('button', {name:'Add full file to Home draft', exact:true});
+  const startCount = (await status()).requests;
+  await nav('Results').click();
+  await results.getByRole('button', {name:/^Files/}).click();
+  await file.waitFor();
+  await results.getByRole('searchbox').fill('delivery');
+  await results.getByText(/Earlier version/).first().waitFor();
+  await file.click();
+  await results.getByText('This is the completed Work file.', {exact:true}).waitFor();
+  if (screenshots) await page.screenshot({path:join(screenshots, 'file-reader.png')});
+  // Let the service verify the file, then leave before the response arrives.
+  // The response belongs to the old visit, even on immediate re-entry.
+  let release, ready;
+  const hold = new Promise(done => { release = done; });
+  const received = new Promise(done => { ready = done; });
+  await page.route('**/api/pages/home/materials/reference', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 201);
+    ready();
+    await hold;
+    await route.fulfill({response}).catch(() => {});
+  }, {times:1});
+  await toDraft.click();
+  await Promise.race([received, new Promise((_, reject) => {
+    setTimeout(() => reject(Error('File reference never arrived')), 30000).unref();
+  })]);
+  await nav('Overview').click();
+  await page.locator('.room-row').first().waitFor();
+  release();
+  await nav('Chat').click();
+  await comparisonComposer.waitFor();
+  assert.equal(await comparisonComposer.inputValue(), 'Keep this independent comparison draft.');
+  await page.locator('.main-nav').getByRole('link', { name:'Home', exact:true }).click();
+  await homeComposer.waitFor();
+  assert.equal(await homeComposer.inputValue(), homeDraft);
+  assert.equal(await page.getByRole('button', {name:/Inspect report-delivery.md before sending/}).count(), 0);
+  await page.goto(comparisonUrl);
+  await comparisonComposer.waitFor();
+  await page.setViewportSize({width:375,height:812});
+  await nav('Results').click();
+  await results.getByRole('searchbox').fill('report-delivery.md');
+  await file.waitFor();
+  assert.equal(await results.locator('.result-open').count(), 1);
+  await file.click();
+  await results.getByText('This is the completed Work file.', {exact:true}).waitFor();
+  if (screenshots) await page.screenshot({path:join(screenshots, 'phone-file-reader.png')});
+  await toDraft.click();
+  await homeComposer.waitFor();
+  await page.locator('.composer textarea:focus').waitFor();
+  assert.equal(new URL(page.url()).pathname, '/');
+  assert.equal(new URL(page.url()).search, '');
+  assert.ok((await homeComposer.inputValue()).startsWith(homeDraft));
+  assert.equal((await status()).requests, startCount);
+  const viaReader = await homeComposer.inputValue();
+  assert.ok(viaReader.includes('report-delivery.md') && viaReader.includes(title));
+  await page.reload();
+  await homeComposer.waitFor();
+  assert.equal(await homeComposer.inputValue(), viaReader);
+  assert.equal(await page.getByRole('button', {name:/Inspect report-delivery.md before sending/}).count(), 1);
+  await page.setViewportSize({width:1280,height:900});
+  checks.push('Results finds an exact file across Works, cancels a late response and stages the verified original once from a phone, preserving both drafts without a model call');
+
   // Complete the earlier Home attachment journey while the model interface is
   // available. The authored fixture chooses tools; the original World
   // verifies and reads the selected version and performs the new file effect.
@@ -422,6 +505,8 @@ try {
   await homeArticle.getByRole('button', { name: 'Add full file to Home draft', exact: true }).click();
   const sentChip = page.getByRole('button', { name: 'Inspect report-delivery.md before sending', exact: true });
   await sentChip.waitFor();
+  assert.equal(await sentChip.count(), 1);
+  assert.equal(await homeComposer.inputValue(), viaReader);
   const material = (await json('/api/pages/home/materials')).materials.find(item =>
     item.originArtifactId === firstFileAction.id && item.originArtifactPageId === workId);
   assert.ok(material);
@@ -579,10 +664,22 @@ try {
   await outputCard.getByText('Based on the verified source Work file.', { exact: true }).waitFor();
   checks.push('undoing the source invalidates input preview without deleting the derived output');
   checks.push('Undo after restart invalidates Home preview and download without erasing report provenance');
+  await page.setViewportSize({width:1280,height:900});
+  await nav('Results').click();
+  await results.getByRole('button', {name:/^Files/}).click();
+  await results.getByRole('searchbox').fill('report');
+  const outputFile = results.locator('.result-open').filter({hasText:'home-report-brief.md'});
+  await outputFile.click();
+  await results.getByText('This is the completed Work file.', {exact:true}).waitFor();
+  await file.getByText(/Undone/i).waitFor();
+  await page.setViewportSize({width:390,height:844});
+  await outputFile.click();
+  await results.getByRole('dialog').getByText('This is the completed Work file.', {exact:true}).waitFor();
+  checks.push('Desktop and phone reopen the finished Home file through Results after restart and source Undo.');
   assert.deepEqual(errors, []);
   assert.deepEqual(externalRequests, []);
   console.log(JSON.stringify({ checks, errors, externalRequests, restartNetworkErrors,
-    viewports: ['1280x900', '390x844'] }, null, 2));
+    viewports: ['1280x900', '375x812', '390x844'] }, null, 2));
 } catch (error) {
   if (screenshots && page) await page.screenshot({ path: join(screenshots, 'report-source-failure.png') }).catch(() => {});
   throw error;

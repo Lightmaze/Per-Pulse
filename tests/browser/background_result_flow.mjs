@@ -129,6 +129,27 @@ try {
     'native fresh Work list replaces the temporary review projection');
   checks.push('A Pulse-only outage keeps current Work review navigable without exposing unverified background results.');
 
+  // A click without a rendered destination is still unread. Suppress
+  // the one destination from the real page response, then allow a retry.
+  const seen = id => page.evaluate(value => Object.keys(localStorage).some(key =>
+    key.endsWith('.visited-local-events') && JSON.parse(localStorage[key]).includes(value)), id);
+  const missingTarget = '**/api/pages/' + work + '?*';
+  const hideResult = async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.messages = data.messages.filter(row => row.id !== activation.resultMessageId);
+    await route.fulfill({ response, json: data });
+  };
+  await page.route(missingTarget, hideResult);
+  await page.locator('.home-continuation-open').click();
+  await page.locator('.source-notice').waitFor();
+  assert.equal(await page.locator('[data-message-id="' + activation.resultMessageId + '"]').count(), 0);
+  assert.equal(await seen(activation.eventId), false);
+  await page.unroute(missingTarget, hideResult);
+  await page.locator('.return-to-thread').click();
+  await page.locator('.home-continuation-open').waitFor();
+  checks.push('A receiving message absent from a successful response stays unread until it is located.');
+
   // The archive and quiet preview must not duplicate the same visible card.
   await page.getByRole('button', { name: 'Browse saved results', exact: true }).click();
   await page.getByText('No more saved results to show.', { exact: true }).waitFor();
@@ -143,7 +164,23 @@ try {
   await page.locator('.return-to-thread').click();
   await page.locator('.home-continuation-open').waitFor();
   assert.equal(await page.locator('.composer textarea').inputValue(), homeDraft);
+  assert.equal(await seen(activation.eventId), false, 'opening the source never consumes the answer');
+  // Hold just the answer back until the next real poll of this same page.
+  await page.route(missingTarget, async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.messages = data.messages.filter(row => row.id !== activation.resultMessageId);
+    data.page.status = 'working';
+    await route.fulfill({response, json: data});
+  }, {times: 1});
   await page.locator('.home-continuation-open').click();
+  await page.locator('.source-notice').waitFor();
+  assert.equal(await seen(activation.eventId), false);
+  await page.locator('.composer textarea').focus();
+  await page.locator('#message-' + activation.resultMessageId).waitFor();
+  assert.equal(await seen(activation.eventId), true, 'a later committed view resolves the exact target');
+  await page.locator('.source-notice').waitFor({state:'detached'});
+  assert.equal(await page.locator('.composer textarea:focus').count(), 1);
   await wait(() => new URL(page.url()).hash === '#message-' + activation.resultMessageId, 'exact background answer');
   assert.equal(await page.locator('.composer textarea').inputValue(), workDraft);
   checks.push('Home opens the original source and separate background answer while keeping both drafts.');
@@ -546,9 +583,21 @@ try {
   await wait(() => new URL(page.url()).hash === '#message-' + propagated.sourceMessageId, 'original propagation source');
   assert.equal(new URL(page.url()).pathname, '/page/' + sender);
   await page.locator('.return-to-thread').click();
+  // Focus the composer between the React commit and its scheduled scroll.
+  await page.evaluate(id => {
+    const observer = new MutationObserver(() => {
+      if (document.getElementById('message-' + id)) {
+        observer.disconnect();
+        document.querySelector('.composer textarea').focus();
+      }
+    });
+    observer.observe(document.body, { childList:true, subtree:true });
+  }, propagated.resultMessageId);
   await receivingCard.locator('.home-continuation-open').click();
   await wait(() => new URL(page.url()).hash === '#message-' + propagated.resultMessageId, 'completed propagation answer');
   await page.locator('#message-' + propagated.resultMessageId).waitFor();
+  await page.locator('.composer textarea:focus').waitFor();
+  assert.equal(await seen(propagated.eventId), true, 'typing immediately cannot suppress the arrival');
   const receiverDraft = 'Continue with this answer.';
   await page.locator('.composer textarea').fill(receiverDraft);
   await page.locator('.return-to-thread').click();

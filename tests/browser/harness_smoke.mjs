@@ -49,6 +49,19 @@ try {
   await page.getByText('A real file from a synthetic model fixture.',{exact:true}).waitFor();
   check('approved effect has a readable source-linked artifact',true);
   await page.screenshot({path:output+'/qa-artifact-desktop.png',fullPage:false});
+  await page.getByRole('button',{name:'Results',exact:true}).click();
+  const results = page.locator('main.results');
+  const file = results.getByRole('button',{name:/approved\.txt.*Approved note/});
+  await file.click();
+  const preview = results.getByRole('region',{name:'Preview',exact:true});
+  await preview.getByRole('heading',{name:'approved.txt',exact:true}).waitFor();
+  await preview.getByText('A real file from a synthetic model fixture.',{exact:true}).waitFor();
+  check('Results reopens the selected version next to its originating Work',
+    await file.getAttribute('aria-current') === 'true'
+      && await preview.getByRole('button',{name:/Approved note/}).isVisible());
+  check('Results leaves Undo in the original Work',
+    await results.getByRole('button',{name:'Undo',exact:true}).count() === 0);
+  await page.getByRole('button',{name:'Chat',exact:true}).click();
   // The native file action and the Work's completed message must return to Home
   // with a usable source link, not as an unattributed copied conversation.
   const approvedResult = page.locator('.message-assistant').filter({hasText:'Synthetic model fixture: this page has finished its turn.'}).last();

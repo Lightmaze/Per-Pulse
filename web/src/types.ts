@@ -29,6 +29,7 @@ export type PageReference = {
   sourcePageId: string;
   sourceMessageId: string | null;
   targetPageId: string;
+  targetMessageId?: string;
   label: string;
   kind: 'created' | 'reference' | 'return' | 'transfer';
   createdAt: string;
@@ -47,6 +48,7 @@ export type Message = {
   status: string;
   sourcePageId: string | null;
   sourceMessageId: string | null;
+  reportNote?: string;
   reportedArtifact?: OriginalFileReference;
   inputArtifact?: OriginalFileReference;
   references: PageReference[];
@@ -213,6 +215,7 @@ export type ResponseLanguage = 'auto' | 'en' | 'zh-CN';
 export type WorkspaceSettings = { responseLanguage: ResponseLanguage };
 
 export type Bootstrap = {
+  directions?: Direction[];
   name: 'Per Pulse';
   version: string;
   workspaceId: string;
@@ -275,7 +278,7 @@ export type PostureExample = ExperienceBase & {
 export type PostureExperience = PostureLesson | PostureExample;
 export type PostureView = { enabled: boolean; experiences: PostureExperience[] };
 
-export type DraftReference = { targetPageId: string; label: string };
+export type DraftReference = { targetPageId: string; targetMessageId?: string; label: string };
 export type Draft = { text: string; references: DraftReference[]; materials?: Pick<Material, 'id' | 'name'>[]; pendingSend?: string };
 export type NavigationOrigin = { pageId: string; messageId?: string; referenceId?: string };
 
@@ -440,4 +443,18 @@ export type PulseObservation = {
   workspaceId: string;
   serviceInstanceId: string;
   pulse: PulseState;
+};
+
+export type Direction = {
+  id: string; version: number; createdAt: string; text: string; pageIds: string[];
+  source: { pageId: string; messageId: string } | null;
+};
+export type DirectionEdit = Omit<Direction, 'createdAt' | 'id'> & { id: string | null; requestId: string };
+
+export type DirectionReply = { messageId: string; text: string; longer: boolean; createdAt: string };
+export type DirectionResults = { pageId: string; before: DirectionReply | null; after: DirectionReply | null };
+
+export type WorkResult = {
+  pageId: string; reply: DirectionReply | null;
+  artifacts: Artifact[]; artifactsTruncated: boolean; artifactsNextCursor: string | null;
 };

@@ -9592,6 +9592,7 @@ class RuntimeService(_RuntimeShutdownCoordinator):
         content_query: str | None = None,
         owned_work_messages: bool = False,
         pulse_results_only: bool = False,
+        settled_answers_only: bool = False,
     ) -> list[dict[str, Any]]:
         clauses = [
             "world_id = ?",
@@ -9632,6 +9633,8 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 'AND owned_front.focal_engram_id = ?)'
             )
             params.append(engram_id)
+        if settled_answers_only:
+            clauses.append("kind = 'assistant_result' AND status = 'settled'")
         if pulse_results_only:
             # Filter before applying the history cursor/limit. A propagation
             # input can repeat the very same passage as a completed answer.
@@ -11157,7 +11160,9 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                     or not isinstance(_host_message_references, list)
                     or any(
                         not isinstance(ref, dict)
-                        or set(ref) != {"targetPageId", "label", "displayLabel"}
+                        or set(ref) - {"targetMessageId"} != {"targetPageId", "label", "displayLabel"}
+                        or ("targetMessageId" in ref and
+                            (not isinstance(ref["targetMessageId"], str) or not ref["targetMessageId"]))
                         or not isinstance(ref["targetPageId"], str)
                         or not ref["targetPageId"]
                         or (ref["label"] is not None and not isinstance(ref["label"], str))

@@ -42,9 +42,27 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DirectionSource(Input):
+    pageId: Identifier
+    messageId: Identifier
+
+
+class DirectionEdit(Input):
+    id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")] | None = None
+    version: int = Field(strict=True, ge=0)
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=360)]
+    pageIds: list[Identifier] = Field(max_length=64)
+    source: DirectionSource | None = None
+    requestId: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{16,64}$")]
+
+
 class ReferenceInput(Input):
     targetPageId: Identifier
     label: Title | None = None
+
+
+class MessageReference(ReferenceInput):
+    targetMessageId: Identifier | None = None
 
 
 class SourceArtifact(Input):
@@ -67,7 +85,7 @@ class NewPage(Input):
 
 class NewMessage(Input):
     content: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32_000)]
-    references: list[ReferenceInput] = Field(default_factory=list, max_length=20)
+    references: list[MessageReference] = Field(default_factory=list, max_length=20)
     materials: list[Identifier] = Field(default_factory=list, max_length=5)
     requestId: Identifier | None = None
 
@@ -410,6 +428,32 @@ def create_app(
     def bootstrap(request: Request):
         return pages(request).bootstrap()
 
+    def checked_workspace(request):
+        service = pages(request)
+        if (request.headers.get("x-per-pulse-world") != service.runtime.world_id
+                or request.headers.get("x-per-pulse-service-instance") != service.service_instance_id):
+            raise PageError("direction_conflict", "Refresh to reconnect to this workspace.", 409)
+        return service
+
+    @app.get("/api/work-results")
+    def work_results(request: Request, pages: list[Identifier] = Query(min_length=1, max_length=12)):
+        return checked_workspace(request).work_results(pages)
+
+    @app.get("/api/directions/{key}")
+    def direction_history(key: str, request: Request, before: int | None = Query(None, ge=1)):
+        return checked_workspace(request).directions.history(key, before)
+
+    @app.get("/api/directions/{key}/results")
+    def direction_results(key: str, request: Request, version: int = Query(ge=1)):
+        return checked_workspace(request).directions.compare(key, version)
+
+    @app.post("/api/directions")
+    def direction_edit(body: DirectionEdit, request: Request):
+        return checked_workspace(request).directions.revise(
+            key=body.id, version=body.version, text=body.text, page_ids=body.pageIds,
+            source=body.source.model_dump() if body.source else None, request_id=body.requestId,
+        )
+
     @app.get("/api/settings")
     def settings(request: Request):
         return pages(request).settings()
@@ -717,18 +761,25 @@ def create_app(
         return StreamingResponse(_reply_events(read, request), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    def artifact_reader(request: Request):
+        # The results reader binds all three reads to the same workspace
+        # snapshot. Page clients that already own a view can omit the headers.
+        if "x-per-pulse-world" in request.headers or "x-per-pulse-service-instance" in request.headers:
+            return checked_workspace(request).artifacts
+        return pages(request).artifacts
+
     @app.get("/api/pages/{page_id}/artifacts")
     def artifacts(page_id: str, request: Request, cursor: str | None = Query(default=None, max_length=2048)):
-        return pages(request).artifacts.snapshot(page_id, cursor=cursor)
+        return artifact_reader(request).snapshot(page_id, cursor=cursor)
 
     @app.get("/api/pages/{page_id}/artifacts/{artifact_id}")
     def artifact(page_id: str, artifact_id: str, request: Request):
-        return pages(request).artifacts.read(page_id, artifact_id)
+        return artifact_reader(request).read(page_id, artifact_id)
 
     @app.get("/api/pages/{page_id}/artifacts/{artifact_id}/download", response_class=Response,
              responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
     def download_artifact(page_id: str, artifact_id: str, request: Request):
-        result = pages(request).artifacts.download(page_id, artifact_id)
+        result = artifact_reader(request).download(page_id, artifact_id)
         # RFC 6266: offer only a basename, with UTF-8 filename* and an ASCII
         # fallback. The browser controls the destination; no file is served by
         # reopening a path after the version/content checks above.

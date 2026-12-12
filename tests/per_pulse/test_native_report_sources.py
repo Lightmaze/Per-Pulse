@@ -153,6 +153,7 @@ def test_admitted_report_links_the_exact_work_result_without_rewriting_or_refere
         assert report["sourcePageId"] == work_id
         assert report["sourceMessageId"] == result.result_event_id
         assert report["content"] == pages.runtime._native_work.report_content(record)
+        assert report["reportNote"] == record["arguments"]["note"]
         assert report["references"] == [] and pages._state == before
         assert next(row for row in pages._rows("home") if row["event_id"] == report["id"])["role"] == "user"
         assert len(fixture.requests) == request_count
@@ -305,6 +306,7 @@ def test_raw_metadata_text_and_unreported_work_cannot_mint_a_report_source(tmp_p
         false_report = message(pages, forged)
         assert false_report["role"] == "user" and false_report["activation"] is None
         assert false_report["sourcePageId"] is None and false_report["sourceMessageId"] is None
+        assert "reportNote" not in false_report
         assert false_report["content"] == runtime._native_work.report_content(record)
         assert false_report["references"] == []
         assert len(runtime.storage.native_work_requests(limit=32)) == 1
@@ -351,6 +353,7 @@ def test_inconsistent_native_source_evidence_never_exposes_a_navigation_target(t
                 runtime.storage._conn.commit()
         report = message(pages, record["event_id"])
         assert report["sourcePageId"] is None and report["sourceMessageId"] is None
+        assert "reportNote" not in report
         assert report["content"] == runtime._native_work.report_content(record)
         if damage == "source_scope":
             with pytest.raises(ServiceError, match="invalid source evidence"):

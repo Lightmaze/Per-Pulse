@@ -108,11 +108,12 @@ class _GuardedModel:
 
 
 class _WorldWorkspace(CommandWorkspaceToolProvider):
-    def __init__(self, *args, guard, mutation_guard, allow_mutations, auto_apply_edits=False, history_scopes, life_hub, cognition, cognition_authorize, work, team, command_history_scopes=None, local=None, posture=None, attention=None, notice=None, habitat=None, replay_authorize=None, background_main_round_limit=None, rim_policy=False, **kwargs):
+    def __init__(self, *args, guard, mutation_guard, allow_mutations, auto_apply_edits=False, history_scopes, life_hub, cognition, cognition_authorize, work, team, command_history_scopes=None, local=None, posture=None, attention=None, notice=None, habitat=None, replay_authorize=None, background_main_round_limit=None, rim_policy=False, page_context=None, **kwargs):
         self._guard, self._mutation_guard = guard, mutation_guard
         self._allow_mutations = allow_mutations
         self._auto_apply_edits = bool(allow_mutations and auto_apply_edits)
         self._background_main_round_limit = background_main_round_limit
+        self._page_context = page_context
         self._rim_policy = rim_policy
         super().__init__(*args, command_guard=guard, command_start_guard=mutation_guard, **kwargs)
         self._life = life_hub
@@ -209,8 +210,10 @@ class _WorldWorkspace(CommandWorkspaceToolProvider):
     def model_context_messages(self, scope, max_tokens):
         if native_replay.mode(self.store, scope):
             return ()
-        notices = (self._notice.model_context_messages(scope, max_tokens)
-                   if self._notice is not None else ())
+        direction = self._page_context(scope) if self._page_context is not None else ()
+        available = max_tokens - sum(estimate_tokens(item) for item in direction)
+        notices = (*direction, *(self._notice.model_context_messages(scope, available)
+                                 if self._notice is not None and available > 0 else ()))
         habitat = self._bound_habitat()
         remaining = max(0, max_tokens - sum(estimate_tokens(item) for item in notices))
         context = (*notices, *(habitat.model_context_messages(scope, remaining) if habitat is not None else ()))
@@ -445,6 +448,7 @@ class KernelHarnessRuntime:
         self._max_model_rounds = max_model_rounds
         self._approval_ttl_sec = approval_ttl_sec
         self._max_context_tokens = max_context_tokens
+        self.page_context = None
         self._max_payload_bytes = max_payload_bytes
         self.life = LifeHub()
         self.work = None
@@ -721,6 +725,7 @@ class KernelHarnessRuntime:
                     command_history_scopes=self._own_history_scopes, life_hub=self.life, habitat=lambda: self.habitat,
                     cognition=self.cognition, cognition_authorize=self._cognition_authorize, work=self.work, team=self.team, local=self.local, attention=self.attention, posture=self.posture, notice=self.notice, replay_authorize=self.authorize_replay,
                     background_main_round_limit=background_main_round_limit_for_turn,
+                    page_context=lambda scope: self.page_context(scope) if self.page_context else (),
                     rim_policy=self._rim_policy),
             )
             # The database lifetime mutex above proves the previous Python

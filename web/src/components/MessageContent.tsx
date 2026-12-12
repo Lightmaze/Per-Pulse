@@ -17,7 +17,7 @@ export const MessageContent = memo(function MessageContent({ content, referenceK
     h1: 'h2', h2: 'h3', h3: 'h4', h4: 'h5', h5: 'h6',
     a: ({ node, href, children, ...rest }) => {
       const reference = references.find(item => item.id === node?.properties['data-page-reference']);
-      if (reference) return <SessionLink pageId={reference.targetPageId} label={reference.label} referenceId={reference.id} origin={{ pageId, messageId, referenceId: reference.id }} navigate={navigate} />;
+      if (reference) return <SessionLink pageId={reference.targetPageId} targetMessageId={reference.targetMessageId} label={reference.label} referenceId={reference.id} origin={{ pageId, messageId, referenceId: reference.id }} navigate={navigate} />;
       if (!href) return <span>{children}</span>;
       return <a {...rest} href={href} target={href.startsWith('#') ? undefined : '_blank'} rel="noopener noreferrer">{children}</a>;
     },

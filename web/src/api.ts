@@ -1,3 +1,4 @@
+import type { WorkResult, Direction, DirectionEdit, DirectionResults } from './types';
 import type { Artifact, ArtifactRead, Bootstrap, DraftReference, LessonCondition, LessonShift, LessonVerdict, Material, MaterialList, MaterialRead, MessageHistory, PageReference, PageSummary, PageView, PulseObservation, PulseResultHistory, PulseState, WeeklyRequestUsage, PostureExperience, PostureView, ResponseLanguage, TickRun, WorkspaceSettings, WebObservation } from './types';
 import type { AdaptiveWorkChoices, CollaboratorOutcome, CollaboratorFeedbackScope, CollaboratorFeedbackView, WorkspaceFile, WorkspaceFileIdentity, WorkspaceFileList, WorkspaceUpload } from './types';
 import type { CommandOutput, CommandOutputRead, CommandOutputStream } from './types';
@@ -70,6 +71,17 @@ const pulseWriteHeaders = (identity: PulseWriteIdentity) => ({
 });
 
 export const api = {
+  workResults: (pages: string[], identity: WorkspaceFileIdentity, signal: AbortSignal) =>
+    request<WorkResult[]>('/work-results?' + new URLSearchParams(pages.map(id => ['pages', id])).toString(),
+      { headers: pulseWriteHeaders(identity), signal }),
+  revise: (edit: DirectionEdit, identity: WorkspaceFileIdentity) =>
+    request<Direction>('/directions', { method: 'POST', headers: pulseWriteHeaders(identity), body: JSON.stringify(edit) }),
+  compare: (head: Direction, identity: WorkspaceFileIdentity, signal: AbortSignal) =>
+    request<DirectionResults[]>(`/directions/${head.id}/results?version=${head.version}`,
+      { headers: pulseWriteHeaders(identity), signal }),
+  revisions: (id: string, identity: WorkspaceFileIdentity, before?: number, signal?: AbortSignal) =>
+    request<Direction[]>(`/directions/${encodeURIComponent(id)}${before ? '?before=' + before : ''}`,
+      { headers: pulseWriteHeaders(identity), signal }),
   files: (path: string, identity: WorkspaceFileIdentity, signal?: AbortSignal, cursor?: string) =>
     request<WorkspaceFileList>(`/workspace/files?path=${encodeURIComponent(path)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers: pulseWriteHeaders(identity), signal }),
   file: (path: string, identity: WorkspaceFileIdentity, signal?: AbortSignal) =>
@@ -195,10 +207,13 @@ export const api = {
     }),
   stop: (id: string, turnId: string) => request<{ accepted: boolean; repeated: boolean; view: PageView }>(`${pagePath(id)}/execution/stop`, { method: 'POST', body: JSON.stringify({ turnId }) }),
   decide: (id: string, actionId: string, decision: 'allow_once' | 'deny' | 'cancel') => request<ActionReceipt>(`${pagePath(id)}/execution/actions/${encodeURIComponent(actionId)}`, { method: 'POST', body: JSON.stringify({ decision }) }),
-  artifacts: (id: string, cursor: string) =>
+  artifacts: (id: string, cursor: string, identity?: WorkspaceFileIdentity, signal?: AbortSignal) =>
     request<{ pageId: string; artifacts: Artifact[]; truncated: boolean; nextCursor: string | null }>(
-      `${pagePath(id)}/artifacts?cursor=${encodeURIComponent(cursor)}`),
-  artifact: (id: string, artifactId: string) => request<ArtifactRead>(`${pagePath(id)}/artifacts/${encodeURIComponent(artifactId)}`),
+      `${pagePath(id)}/artifacts?cursor=${encodeURIComponent(cursor)}`,
+      { headers: identity && pulseWriteHeaders(identity), signal }),
+  artifact: (id: string, artifactId: string, identity?: WorkspaceFileIdentity) =>
+    request<ArtifactRead>(`${pagePath(id)}/artifacts/${encodeURIComponent(artifactId)}`,
+      { headers: identity && pulseWriteHeaders(identity) }),
   commandOutput: (id: string, actionId: string, stream: CommandOutputStream, offset: number, signal: AbortSignal) =>
     request<CommandOutputRead>(`${pagePath(id)}/execution/commands/${encodeURIComponent(actionId)}/${stream}?offset=${offset}&limit=4000`, { signal }),
   downloadCommandOutput: async (id: string, output: CommandOutput, stream: CommandOutputStream, signal: AbortSignal) => {
@@ -206,8 +221,9 @@ export const api = {
     return verifiedDownload(response, output.streams[stream]!.sha256, 'command_output_unverified');
   },
   undoArtifact: (id: string, artifactId: string) => request<{ pageId: string; artifact: Artifact }>(`${pagePath(id)}/artifacts/${encodeURIComponent(artifactId)}/undo`, { method: 'POST', body: JSON.stringify({}) }),
-  downloadArtifact: async (id: string, artifact: Artifact, signal: AbortSignal) => {
-    const response = await fetchResponse(`${pagePath(id)}/artifacts/${encodeURIComponent(artifact.id)}/download`, { signal });
+  downloadArtifact: async (id: string, artifact: Artifact, signal: AbortSignal, identity?: WorkspaceFileIdentity) => {
+    const response = await fetchResponse(`${pagePath(id)}/artifacts/${encodeURIComponent(artifact.id)}/download`,
+      { signal, headers: identity && pulseWriteHeaders(identity) });
     return verifiedDownload(response, artifact.sha256, 'artifact_download_unverified');
   },
   rename: (id: string, title: string) => request<PageView>(pagePath(id), { method: 'PATCH', body: JSON.stringify({ title }) }),

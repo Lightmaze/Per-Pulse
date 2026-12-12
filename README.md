@@ -2,14 +2,14 @@
 
 **A place to keep going.**
 
-Per Pulse is an open-source workspace for one continuing conversation. Start in
-Home, open a focused page from a link inside the conversation, and bring a
-selected result back with its source attached.
+Per Pulse is a local workspace where one agent can keep working with you across
+projects. Start with a conversation in Home. Open a Work for each part that
+needs its own history. When you change your mind, set a direction once for
+the pages that should follow it.
 
-Home and pages are contexts of the same continuing subject. Each page keeps its
-own history; a link opens that context without copying the Home conversation
-into it. With a model connected, pages can also continue on their own within an
-hourly budget.
+Use **Overview** to find what needs you, **Results** to read files and bring
+selected passages back to one editable draft, and **Activity** to control
+background work. [Try the winter field guide walkthrough](docs/working-together.md).
 
 The interface is available in English and 简体中文. Per Pulse is a local Python
 service with a React client, built on the existing Pulse Home/Work and Harness
