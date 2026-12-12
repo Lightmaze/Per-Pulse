@@ -218,6 +218,26 @@ def _active_chain(rows: Sequence[Record], budget: int) -> tuple[Record, ...] | N
     return (marker, *fit_context(body, budget - estimate_tokens(marker)))
 
 
+def _checkpoint_receipt(row: Record) -> dict | None:
+    body = row["content"]
+    if len(body) > 65536:
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
+        return None
+    output = payload.get("output")
+    if isinstance(output, dict):
+        window = output.get("context_window")
+        if output.get("kind") == "historical_reference" or (
+            isinstance(window, dict) and window.get("state") == "historical_page_available_from_original"
+        ):
+            return None
+    return payload
+
+
 def _checkpoint(rows: Sequence[Record], start: int, limit: int) -> Record:
     """Carry original requests, terminal receipts and answers with lookup keys.
 
@@ -236,7 +256,29 @@ def _checkpoint(rows: Sequence[Record], start: int, limit: int) -> Record:
     lines: list[str] = []
     counts = {"assistant": 0, "tool": 0, "user": 0}
     users = 0
-    for row in reversed(rows[max(1, start - 128):start]):
+    # Recall passages are deliberately absent from the archive. The final
+    # assistant answer can quote the same passage verbatim. Keep its address
+    # only, including when the recall tool itself was paged or has a long ID.
+    # A sample starting halfway through a turn has unknown provenance.
+    begin = max(0, start - 128)
+    receipts = {}
+    address_only = set()
+    can_quote = False
+    for i in range(begin, start):
+        row = rows[i]
+        if row.get("role") == "user":
+            can_quote = True
+        elif row.get("role") == "tool":
+            receipt = _checkpoint_receipt(row)
+            if receipt is None:
+                can_quote = False
+            else:
+                receipts[i] = receipt
+        elif row.get("role") == "assistant" and not can_quote:
+            address_only.add(i)
+
+    for i in range(start - 1, max(begin, 1) - 1, -1):
+        row = rows[i]
         role = row.get("role")
         mid = row.get("message_id")
         if (role not in counts or counts[role] >= 6 or not isinstance(mid, str)
@@ -245,16 +287,8 @@ def _checkpoint(rows: Sequence[Record], start: int, limit: int) -> Record:
         body = row["content"]
         record = {"role": role, "message_id": mid, "seq": row["transcript_seq"]}
         if role == "tool":
-            if len(body) > 65536:
-                continue
-            try:
-                receipt = json.loads(body)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str):
-                continue
-            output = receipt.get("output")
-            if isinstance(output, dict) and output.get("kind") == "historical_reference":
+            receipt = receipts.get(i)
+            if receipt is None:
                 continue
             record.update(status=receipt["status"], action_request_id=receipt.get("action_request_id"))
         else:
@@ -264,7 +298,8 @@ def _checkpoint(rows: Sequence[Record], start: int, limit: int) -> Record:
                 users += 1
                 if users <= 2:
                     continue  # already covered by the addressed request section
-            record.update(excerpt=body[:240], original_chars=len(body))
+            if i not in address_only:
+                record.update(excerpt=body[:240], original_chars=len(body))
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
         trial = marker["content"] + header + "\n" + "\n".join([line, *reversed(lines)])
         if estimate_tokens({"content": trial}) <= limit:

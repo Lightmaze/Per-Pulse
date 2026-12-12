@@ -112,3 +112,22 @@ def test_expert_prompt_orders_common_material_before_variable_review_text():
     assert first.index("stable material") < first.index("executor_tools") < first.index("latest_tool_results")
     assert json.loads(first)["current_work"] == view
     assert json.loads(second)["candidate_response"] == "two"
+
+
+@pytest.mark.parametrize("output", [
+    {"kind": "historical_reference", "content": "old raw material"},
+    {"context_window": {"state": "historical_page_available_from_original"}},
+])
+def test_recalled_answer_is_addressable_without_requoting_the_old_source(output):
+    from pulse_harness.core.continuity import _checkpoint
+
+    rows = _exchange(0) + _exchange(1)
+    rows[2]["message_id"] = "lengthy-" * 50
+    rows[2]["content"] = json.dumps({"status": "succeeded", "output": output})
+    rows[3]["content"] = "Answer includes old raw material."
+    rows[7]["content"] = "The next decision remains visible."
+    marker = _checkpoint(rows, len(rows), 4096)["content"]
+    assert "old raw material" not in marker
+    assert '"message_id":"original-4"' in marker
+    assert "The next decision remains visible." in marker
+    assert rows[3]["content"] == "Answer includes old raw material."

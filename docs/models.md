@@ -181,8 +181,10 @@ Provider options inherited from Pulse include `P_PULSE_CHAT_TIMEOUT`, `P_PULSE_M
 conversations pass through unchanged. As a page fills, Per Pulse first replaces
 large saved observations with references. It then groups settled exchanges into
 chapters. A checkpoint carries original requests, excerpts of replies and tool
-outcomes with links back to the saved messages. The opening and a run of whole
-recent exchanges follow it. The same transcript and budget rebuild the same
+outcomes with links back to the saved messages. For a reply following a history
+lookup, the checkpoint retains its address only. This keeps recalled passages
+from resurfacing in later checkpoints through a quoted answer. The opening
+and a run of whole recent exchanges follow it. The same transcript and budget rebuild the same
 boundary on restart. New messages can accumulate before another checkpoint is
 needed. Exact passages remain available through `read_history`.
 
