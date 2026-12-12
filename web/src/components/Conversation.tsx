@@ -1,4 +1,4 @@
-import type { Message, PageSummary, PageView } from '../types';
+import type { Artifact, Message, PageSummary, PageView } from '../types';
 import { Icon } from './Icon';
 import { SessionLink, type Navigate } from './SessionLink';
 import { getMessageActivity } from '../status';
@@ -13,10 +13,11 @@ import { initialWorkHandoffExcerpt } from '../workHandoffExcerpt';
 import { readTransferPresentation } from '../transferPresentation';
 import { useLiveReply } from '../liveReply';
 
-export function Conversation({ view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, stale = false }: {
+export function Conversation({ view, pages, navigate, onCreate, onReference, onReturn, onTransfer, onSaveExample, onHistory, onFind, onMaterial, onResultFeedback, onUseReportedFile, stale = false }: {
   view: PageView; pages: PageSummary[]; navigate: Navigate; onCreate: (message?: Message, excerpt?: string, needsExactExcerpt?: boolean) => void; onReference: (message: Message) => void; onReturn: (message: Message, selection: string, needsExactExcerpt: boolean) => void; onTransfer?: (message: Message, excerpt: string) => void; onHistory: (beforeMessageId: string) => void; onFind: () => void; stale?: boolean;
   onSaveExample?: (message: Message, excerpt: string, needsExactExcerpt: boolean) => void;
   onMaterial?: (materialId: string, pageId: string) => void;
+  onUseReportedFile?: (artifact: Artifact) => Promise<void>;
   onResultFeedback?: (pageId: string, messageId: string, originMessageId?: string) => void;
 }) {
   const { t, pageTitle } = useLanguage();
@@ -46,8 +47,8 @@ export function Conversation({ view, pages, navigate, onCreate, onReference, onR
           <MessageContent content={transferPresentation.instruction} referenceKey={referenceKey} pageId={view.page.id} messageId={message.id} navigate={navigate} />
         </section>
       </div> : <MessageContent content={messageBody(message)} referenceKey={referenceKey} pageId={view.page.id} messageId={message.id} navigate={navigate} />}
-      {view.page.kind === 'home' && message.reportedArtifact ? <ReportedArtifact key={message.reportedArtifact.artifactId} source={message.reportedArtifact} homeMessageId={message.id} navigate={navigate} /> : null}
-      {view.page.kind === 'home' && message.inputArtifact ? <ReportedArtifact key={`input-${message.inputArtifact.artifactId}`} source={message.inputArtifact} homeMessageId={message.id} navigate={navigate} origin="input" /> : null}
+      {view.page.kind === 'home' && message.reportedArtifact ? <ReportedArtifact key={message.reportedArtifact.artifactId} source={message.reportedArtifact} homeMessageId={message.id} navigate={navigate} onUseInHome={onUseReportedFile} /> : null}
+      {view.page.kind === 'home' && message.inputArtifact ? <ReportedArtifact key={`input-${message.inputArtifact.artifactId}`} source={message.inputArtifact} homeMessageId={message.id} navigate={navigate} origin="input" onUseInHome={onUseReportedFile} /> : null}
       {message.materials?.length ? <ul className="message-materials" aria-label={t('materials.attached')}>{message.materials.map(material => <li key={material.id}><button className="material-chip" onClick={() => onMaterial?.(material.id, material.pageId)}><Icon name="page" size={16} /><span>{material.name}</span></button></li>)}</ul> : null}
       <div className="message-footer">
         {activity ? <span className={`message-status tone-${activity.tone}`} title={t(activity.detailKey, activity.detailParams)}>{t(activity.labelKey)}</span> : null}

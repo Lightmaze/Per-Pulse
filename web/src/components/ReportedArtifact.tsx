@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, invalidatedFile } from '../api';
+import { api, ApiError, invalidatedFile } from '../api';
 import { useLanguage } from '../i18n';
-import type { ArtifactRead, Message } from '../types';
+import type { Artifact, ArtifactRead, Message } from '../types';
 import { SessionLink, type Navigate } from './SessionLink';
 import { TextDocument } from './TextDocument';
 
 type ReportedArtifactSource = NonNullable<Message['reportedArtifact']>;
 
 /** Read an actual Work file only through its original scoped Kernel receipt. */
-export function ReportedArtifact({ source, homeMessageId, navigate, origin = 'result' }: {
+export function ReportedArtifact({ source, homeMessageId, navigate, origin = 'result', onUseInHome }: {
   source: ReportedArtifactSource; homeMessageId: string; navigate: Navigate; origin?: 'result' | 'input';
+  onUseInHome?: (artifact: Artifact) => Promise<void>;
 }) {
   const { t, errorText } = useLanguage();
   const [opened, setOpened] = useState(false);
@@ -19,6 +20,8 @@ export function ReportedArtifact({ source, homeMessageId, navigate, origin = 're
   const [downloadState, setDownloadState] = useState<'ready' | 'loading' | 'started'>('ready');
   const downloadRequest = useRef<AbortController | null>(null);
   const request = useRef(0);
+  const carryingRequest = useRef(false);
+  const [carrying, setCarrying] = useState(false);
   useEffect(() => () => { request.current++; downloadRequest.current?.abort(); }, []);
 
   const open = async (refresh = false) => {
@@ -69,6 +72,22 @@ export function ReportedArtifact({ source, homeMessageId, navigate, origin = 're
     }
   };
 
+  const useInHome = async () => {
+    if (!onUseInHome || carryingRequest.current || read?.state !== 'current' || !read.downloadable) return;
+    const id = request.current;
+    carryingRequest.current = true; setCarrying(true); setError(null);
+    try {
+      await onUseInHome(read.artifact);
+    } catch (problem) {
+      if (request.current === id) {
+        if (invalidatedFile(problem) || (problem instanceof ApiError && problem.code === 'material_artifact_unavailable')) setRead(null);
+        setError(problem);
+      }
+    } finally {
+      carryingRequest.current = false; setCarrying(false);
+    }
+  };
+
   const title = origin === 'input' ? 'artifacts.inputUsed' : 'artifacts.reported';
   return <section className="artifact-preview reported-artifact" aria-label={t(title)}>
     <p><strong>{t(title)}</strong> · <code>{source.path}</code> · {t('artifacts.version', { digest: source.sha256.slice(0, 8) })}</p>
@@ -87,6 +106,8 @@ export function ReportedArtifact({ source, homeMessageId, navigate, origin = 're
         {read.downloadable ? <div className="artifact-actions">
           <button type="button" className="secondary-button" disabled={downloadState === 'loading'}
             onClick={() => void download()}>{t(downloadState === 'loading' ? 'artifacts.downloading' : 'artifacts.download')}</button>
+          {onUseInHome ? <button type="button" className="secondary-button" disabled={carrying}
+            onClick={() => void useInHome()}>{t(carrying ? 'library.artifactToHomeBusy' : 'library.artifactToHome')}</button> : null}
           {downloadState === 'started' ? <span role="status">{t('artifacts.downloadStarted')}</span> : null}
         </div> : null}
       </> : read?.state === 'changed' ? <p role="status">{t('artifacts.changed')}</p>
