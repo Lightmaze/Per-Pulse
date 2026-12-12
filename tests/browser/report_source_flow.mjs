@@ -414,6 +414,40 @@ try {
   }
   checks.push('after native context omission, the revised purpose retrieves an older planning example, changes the actual source selection and delivers a separate real file while original observations remain intact');
 
+  // Complete the earlier Home attachment journey while the model interface is
+  // available. The authored fixture chooses tools; the original World
+  // verifies and reads the selected version and performs the new file effect.
+  await homeArticle.getByRole('button', { name: 'Open verified file' }).click();
+  await homeArticle.getByText('This is the completed Work file.', { exact: true }).waitFor();
+  await homeArticle.getByRole('button', { name: 'Add full file to Home draft', exact: true }).click();
+  const sentChip = page.getByRole('button', { name: 'Inspect report-delivery.md before sending', exact: true });
+  await sentChip.waitFor();
+  const material = (await json('/api/pages/home/materials')).materials.find(item =>
+    item.originArtifactId === firstFileAction.id && item.originArtifactPageId === workId);
+  assert.ok(material);
+  assert.equal(material.sha256, projected.reportedArtifact.sha256);
+  await homeComposer.fill('Build a new brief from this selected report.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => {
+    const snapshot = await view('home');
+    return snapshot.page.status === 'idle' &&
+      snapshot.messages.some(row => row.content === 'The new Home brief is ready.');
+  }, 'complete the Home attachment as a new native file', 30000);
+  const continuedHome = await view('home');
+  const submitted = continuedHome.messages.find(row => row.role === 'user' &&
+    row.content.includes('Build a new brief from this selected report.'));
+  assert.ok(submitted);
+  assert.deepEqual(submitted.materials, [material]);
+  const homeBrief = continuedHome.artifacts.find(item => item.path === 'home-report-brief.md');
+  assert.ok(homeBrief && !homeBrief.undone);
+  const briefBytes = Buffer.from('# Home brief\n\nThis is the completed Work file.\n');
+  assert.deepEqual(await readFile(join(directory, 'workspace', homeBrief.path)), briefBytes);
+  assert.equal(homeBrief.sha256, createHash('sha256').update(briefBytes).digest('hex'));
+  assert.deepEqual(await readFile(join(directory, 'workspace', material.path)), originalBytes);
+  await homeArticle.getByRole('button', { name: 'Close file preview' }).click();
+  await homeComposer.fill(homeDraft);
+  checks.push('Home sends the reported artifact as selected material, reads its exact version through reading.open and creates a separate native file from the returned passage');
+
   if (screenshots) await page.screenshot({ path: join(screenshots, 'report-source-home-desktop.png') });
 
   restarting = true;
@@ -526,6 +560,15 @@ try {
   await homeArticle.getByText('Undone', { exact: true }).waitFor();
   assert.equal(await homeArticle.getByRole('button', { name: 'Download file', exact: true }).count(), 0);
   assert.equal(await homeArticle.getByRole('button', { name: 'Add full file to Home draft', exact: true }).count(), 0);
+  // Undo of the source does not retroactively destroy a later actual work.
+  const recoveredHome = await view('home');
+  assert.deepEqual(recoveredHome.messages.find(row => row.id === submitted.id).materials, [material]);
+  const recoveredBrief = recoveredHome.artifacts.find(item => item.id === homeBrief.id);
+  assert.ok(recoveredBrief && !recoveredBrief.undone);
+  const briefDownload = await fetch(base + '/api/pages/home/artifacts/' + encodeURIComponent(homeBrief.id) + '/download');
+  assert.ok(briefDownload.ok);
+  assert.deepEqual(Buffer.from(await briefDownload.arrayBuffer()), briefBytes);
+  checks.push('the later Home file and exact submitted material provenance survive an offline restart and Undo of the original source');
   const finalDerived = (await view('home')).messages.find(row => row.id === derivedReport.eventId);
   assert.equal(finalDerived.inputArtifact.undone, true);
   assert.equal(finalDerived.reportedArtifact.undone, false);
