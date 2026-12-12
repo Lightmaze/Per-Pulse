@@ -180,15 +180,15 @@ class ObservationFixture(MaterialFixture):
         return self.response("Completed this fixture step.")
 
 
-@pytest.mark.parametrize("retire,multi_slice,prior_example,mixed_models", [
-    (None, False, False, False), ("CANCEL_OBSERVATION", False, False, False),
-    ("REPLACE_OBSERVATION", False, False, False), (None, True, False, False),
-    (None, False, True, False), ("REPLACE_OBSERVATION", False, True, False),
-    (None, False, True, True),
+@pytest.mark.parametrize("retire,multi_slice,prior_example,mixed_models,stop_after_settlement", [
+    (None, False, False, False, False), ("CANCEL_OBSERVATION", False, False, False, False),
+    ("REPLACE_OBSERVATION", False, False, False, False), (None, True, False, False, False),
+    (None, False, True, False, False), ("REPLACE_OBSERVATION", False, True, False, False),
+    (None, False, True, True, False), (None, False, False, False, True),
 ], ids=["continue", "clear", "replace", "two-holds", "prior-result",
-        "prior-result-replaced", "different-settlement-model"])
+        "prior-result-replaced", "different-settlement-model", "stop-after-settlement"])
 def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(
-        tmp_path, monkeypatch, retire, multi_slice, prior_example, mixed_models):
+        tmp_path, monkeypatch, retire, multi_slice, prior_example, mixed_models, stop_after_settlement):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
     fixture.multi_slice = multi_slice
@@ -290,6 +290,11 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
         assert client.get("/api/pulse").json()["paused"] is True
         assert runtime.causal_ledger.get_event(terminal_child.id).status.value == ("cancelled" if retire else "queued")
+        if stop_after_settlement:
+            # Defer only the observer to deterministically place a subject stop
+            # between the native terminal receipt and the next journal drain.
+            drain = runtime._native_posture.drain
+            monkeypatch.setattr(runtime._native_posture, "drain", lambda: None)
         assert client.patch("/api/pulse/weekly-usage", json={"enabled": True, "weeklyLimit": 4 if multi_slice else 3}).status_code == 200
         assert client.patch("/api/pulse", json={"paused": False}).status_code == 200
         if retire:
@@ -300,6 +305,14 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
                                    lambda p: p and p.get("lastCompleted"), timeout=30)["lastCompleted"]
             assert completed["rootEventId"] == root.id and completed["terminalEventId"] == terminal_child.id
             assert runtime.causal_ledger.get_event(terminal_child.id).status.value == "settled"
+            if stop_after_settlement:
+                assert source_records(runtime)[0]["status"] == "prepared"
+                assert journal(runtime) == []
+                # Exercise the exact subject-stop cancellation boundary used
+                # by KernelHarnessRuntime.abort; no synthetic ledger state.
+                assert runtime._native_posture.cancel_subject(subject) == 0
+                assert source_records(runtime)[0]["status"] == "prepared"
+                monkeypatch.setattr(runtime._native_posture, "drain", drain)
             eventually(lambda: source_records(runtime)[0],
                        lambda row: row["status"] != "prepared", timeout=30)
         assert client.patch("/api/pulse", json={"paused": True}).status_code == 200
