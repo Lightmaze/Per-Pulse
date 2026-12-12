@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Keep ordinary Work and quiet Pulse continuations on the actual user task after context compaction or committed succession; recover original history passages and preserve earlier successful file and tool receipts (#417–419, #437–441, #479–480).
+- Give the foreground user's revision the next available slot while safely retaining quiet Work, and expose retained activity and admission recovery in Activity (#442–446).
+- Let native Context Pulse choose reading, work and rest with original activity sources; preserve rest and held or replaced activities across restart, foreground revision and hourly/weekly allowance holds (#450–452, #455, #461–466).
+- Use original activity ratings and source-backed observations as reusable experience in later native decisions; preserve selected experience through safe continuation, revision and withdrawal (#425–427, #447–448, #453, #456, #458–460, #468–471).
+- Keep the configured model and exact selector round attributable when native learning is used, including model changes and suppression before action (#472, #474–478).
+- Reduce repeated work in long histories using native indexed receipt and transcript reads, bounded context fitting, reusable message projections and atomic status/receipt publication (#420, #423, #428–436).
+- Recover a stale Work file preview after another Work revises the file; deliver the verified revised bytes and source to an unsent Home draft (#481).
+- Keep empty-environment wheel installation working with the compatible telemetry API and exercise native activity journeys against an isolated installed wheel (#454, #457).
+
 ## 0.1.0a44
 
 - Open completed multi-source Pulse answers from Home, Activity and later Work search, preserving the original contributions and source navigation (#412).
