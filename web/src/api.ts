@@ -1,4 +1,4 @@
-import type { Direction, DirectionEdit, DirectionResults } from './types';
+import type { WorkResult, Direction, DirectionEdit, DirectionResults } from './types';
 import type { Artifact, ArtifactRead, Bootstrap, DraftReference, LessonCondition, LessonShift, LessonVerdict, Material, MaterialList, MaterialRead, MessageHistory, PageReference, PageSummary, PageView, PulseObservation, PulseResultHistory, PulseState, WeeklyRequestUsage, PostureExperience, PostureView, ResponseLanguage, TickRun, WorkspaceSettings, WebObservation } from './types';
 import type { AdaptiveWorkChoices, CollaboratorOutcome, CollaboratorFeedbackScope, CollaboratorFeedbackView, WorkspaceFile, WorkspaceFileIdentity, WorkspaceFileList, WorkspaceUpload } from './types';
 import type { CommandOutput, CommandOutputRead, CommandOutputStream } from './types';
@@ -71,6 +71,9 @@ const pulseWriteHeaders = (identity: PulseWriteIdentity) => ({
 });
 
 export const api = {
+  workResults: (pages: string[], identity: WorkspaceFileIdentity, signal: AbortSignal) =>
+    request<WorkResult[]>('/work-results?' + new URLSearchParams(pages.map(id => ['pages', id])).toString(),
+      { headers: pulseWriteHeaders(identity), signal }),
   revise: (edit: DirectionEdit, identity: WorkspaceFileIdentity) =>
     request<Direction>('/directions', { method: 'POST', headers: pulseWriteHeaders(identity), body: JSON.stringify(edit) }),
   compare: (head: Direction, identity: WorkspaceFileIdentity, signal: AbortSignal) =>

@@ -13,7 +13,9 @@ function unavailableReason(reason: string | null, t: Translate): string {
   return t('artifacts.missing');
 }
 
-export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: PageView & { artifactsNextCursor?: string | null }; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {
+export function PageArtifacts({ view, onUseInHome, onUseInWork, onCreateWork, onChanged }: { view: Pick<PageView, 'page' | 'artifacts' | 'artifactsTruncated'> & {
+    artifactsNextCursor?: string | null; provider?: PageView['provider'];
+  }; onUseInHome?: (artifact: Artifact) => Promise<void>; onUseInWork?: (artifact: Artifact) => void; onCreateWork?: (artifact: Artifact) => void; onChanged?: () => Promise<unknown> }) {
   const { t, errorText } = useLanguage();
   const [opened, setOpened] = useState<string | null>(null);
   const openedArtifact = useRef<string | null>(null);

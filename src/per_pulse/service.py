@@ -750,7 +750,7 @@ class PageService:
 
     def _rows(self, page_id: str, *, limit: int = MAX_MESSAGES + 1,
               event_id: str | None = None, before_seq: int | None = None,
-              content_query: str | None = None) -> list[dict]:
+              content_query: str | None = None, settled_answers_only: bool = False) -> list[dict]:
         front = self._front(page_id)
         return self.runtime._causal_message_projection(
             center_id=front.center_id if front else None,
@@ -759,8 +759,30 @@ class PageService:
             # Offline input is real queued input. Do not hide it until a
             # provider admits a Kernel turn, and do not fabricate a transcript.
             session_admitted=False, limit=limit, event_id=event_id, before_seq=before_seq,
-            content_query=content_query,
+            content_query=content_query, settled_answers_only=settled_answers_only,
         )
+
+    @staticmethod
+    def reply_excerpt(rows):
+        if not rows:
+            return None
+        row = rows[0]
+        return {"messageId": row["event_id"], "text": row["content"][:650],
+                "longer": len(row["content"]) > 650, "createdAt": row["timestamp"]}
+
+    def work_results(self, page_ids: list[str]) -> list[dict]:
+        """Bounded, on-demand reads. No page bootstrap, file reads or new inbox."""
+        result = []
+        for page_id in dict.fromkeys(page_ids):
+            # Do not hold the page lock over a whole batch, or while the
+            # browser is reading a preview. Artifacts keep their own cursors.
+            with self._lock:
+                reply = self._rows(page_id, limit=1, settled_answers_only=True)
+                files = self.artifacts.snapshot(page_id)
+                result.append({"pageId": page_id, "reply": self.reply_excerpt(reply),
+                               "artifacts": files["artifacts"], "artifactsTruncated": files["truncated"],
+                               "artifactsNextCursor": files["nextCursor"]})
+        return result
 
     def _check_message(self, page_id: str, message_id: str | None) -> None:
         front = self._front(page_id)

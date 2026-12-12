@@ -451,3 +451,8 @@ export type DirectionEdit = Omit<Direction, 'createdAt' | 'id'> & { id: string |
 
 export type DirectionReply = { messageId: string; text: string; longer: boolean; createdAt: string };
 export type DirectionResults = { pageId: string; before: DirectionReply | null; after: DirectionReply | null };
+
+export type WorkResult = {
+  pageId: string; reply: DirectionReply | null;
+  artifacts: Artifact[]; artifactsTruncated: boolean; artifactsNextCursor: string | null;
+};

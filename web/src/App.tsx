@@ -12,8 +12,9 @@ import { EMPTY_DRAFT, readCurrentDraft, readDraft, readPosition, saveDraft, save
 import type { Artifact, Draft, NavigationOrigin, PageSummary } from './types';
 import { Icon } from './components/Icon';
 import { Dialog } from './components/Dialog';
+import { Navigation, Workroom, readSurface, type Selection, type Surface } from './components/Workroom';
 import { DirectionDesk, DirectionEditor, draftFor, type Edit } from './components/DirectionDesk';
-import { markVisitedLocalEvent } from './storage';
+import { pageHref, markVisitedLocalEvent } from './storage';
 import { Sidebar } from './components/Sidebar';
 import { SessionLink, type Navigate } from './components/SessionLink';
 import { Conversation } from './components/Conversation';
@@ -38,6 +39,12 @@ export default function App() {
   const { t, pageTitle, errorText } = useLanguage();
   const workspace = useWorkspace();
   const { bootstrap, route, view, loading, error, setError, applyView, refreshPage, syncError, isRefreshing, refreshWorkspace } = workspace;
+  const [surface, setSurface] = useState(readSurface);
+  useEffect(() => {
+    const back = () => setSurface(readSurface());
+    window.addEventListener('popstate', back);
+    return () => window.removeEventListener('popstate', back);
+  }, []);
   const [hideDesk, setHideDesk] = useState(false);
   const [deskOpen, setDeskOpen] = useState(false);
   const [editing, setEditing] = useState<Edit | null>(null);
@@ -96,6 +103,7 @@ export default function App() {
     setModal(null);
     pendingResult.current = null;
     setDeskOpen(false);
+    setSurface('chat');
     workspace.navigate(id, origin, targetMessageId);
   }, [workspace.navigate, route.id, workspaceId]);
 
@@ -273,7 +281,7 @@ export default function App() {
   useEffect(() => () => window.clearTimeout(scrollTimer.current), [route.id]);
 
   useLayoutEffect(() => {
-    if (!view || loading || !workspaceId) return;
+    if (!view || loading || !workspaceId || surface !== 'chat') return;
     const key = `${workspaceId}-${route.id}-${route.serial}`;
     if (restored.current === key) return;
     const frame = requestAnimationFrame(() => {
@@ -306,7 +314,7 @@ export default function App() {
       restored.current = key;
     });
     return () => cancelAnimationFrame(frame);
-  }, [view, loading, route.id, route.serial, route.targetMessageId, route.restoreFocus, route.restorePosition, workspaceId]);
+  }, [view, loading, route.id, route.serial, route.targetMessageId, route.restoreFocus, route.restorePosition, workspaceId, surface]);
 
   useEffect(() => {
     const preservePosition = () => {
@@ -749,11 +757,50 @@ export default function App() {
   };
 
   const editDirection = (draft: Edit) => { setDeskOpen(false); setEditing(draft); };
+  const openSurface = (to: Surface) => {
+    setSidebarOpen(false);
+    if (to === surface) return;
+    const url = new URL(location.href);
+    if (to === 'chat') url.searchParams.delete('view');
+    else url.searchParams.set('view', to);
+    history.pushState(history.state, '', url);
+    setSurface(to);
+  };
+  const gather = (picks: Selection[]) => {
+    if (!workspaceId || !bootstrap || syncError) return t('dir.stale');
+    const key = workspaceId + '/home';
+    const current = readCurrentDraft(workspaceId, 'home', draftsRef.current[key] ?? EMPTY_DRAFT);
+    if (pendingSends.current.has(key) || current.pendingSend) return t('room.wait');
+    const references = [...current.references];
+    const lines = [t('room.quote')];
+    for (const pick of picks) {
+      const page = pages.find(p => p.id === pick.pageId && p.kind === 'work');
+      if (!page) return t('dir.stale');
+      const existing = references.find(r => r.targetPageId === page.id);
+      if (!existing) references.push({targetPageId: page.id, label: page.title});
+      lines.push((existing?.label ?? page.title) + ' · ' + pageHref(page.id, pick.reply.messageId)
+        + '\n' + pick.reply.text.split('\n').map(s => '> ' + s).join('\n') + (pick.reply.longer ? '…' : ''));
+    }
+    const text = [current.text, ...lines].filter(Boolean).join('\n\n');
+    if (text.length > 32000 || references.length > 20) return t('room.roomFull');
+    const next = { ...current, text, references };
+    draftsRef.current = { ...draftsRef.current, [key]: next };
+    setDrafts(draftsRef.current);
+    persistDraft('home', next);
+    if (route.id !== 'home') navigate('home', {pageId: route.id});
+    else openSurface('chat');
+    setToast(t('room.copied'));
+    return '';
+  };
   const guidance = bootstrap?.directions?.find(d => d.pageIds.includes(route.id));
   const desk = bootstrap && <DirectionDesk key={bootstrap.workspaceId + bootstrap.serviceInstanceId + route.id}
     workspace={bootstrap} page={route.id} navigate={navigate} stale={Boolean(syncError)}
     edit={editDirection} close={() => setDeskOpen(false)} />;
   return <div className={`app-shell ${sidebarHidden ? 'is-sidebar-collapsed' : ''}`}>
+    <Navigation surface={surface} ready={Boolean(bootstrap)} go={openSurface}
+      attention={!syncError && pages.some(p => p.status === 'error' || p.status === 'needs_attention')}
+      activity={() => { setModal(null); setSidebarOpen(false); setPulseOpen(true); }} />
+    <div className={'conversation-space' + (surface !== 'chat' && bootstrap ? ' is-away' : '')}>
     <Sidebar onFiles={() => openModal({ kind: 'materials' })} onLearning={() => openModal({ kind: 'learning' })} stale={Boolean(syncError)} bootstrap={bootstrap} sendingPages={sendingPages} sendErrors={sendErrors} activePageId={route.id} open={sidebarOpen} close={() => setSidebarOpen(false)} navigate={navigate} onSearch={() => openModal({ kind: 'picker', mode: 'search' })} onCreate={() => openModal({ kind: 'create' })} onSettings={() => openModal({ kind: 'settings' })} />
     <div className="workspace">
       <header className="topbar">
@@ -764,7 +811,6 @@ export default function App() {
             {crumb.id === route.id && crumb.id !== 'home' ? <span className="current-crumb" aria-current="page" title={pageTitle(crumb)}>{pageTitle(crumb)}</span> : <button className="crumb-ancestor" onClick={() => navigate(crumb.id)} title={pageTitle(crumb)}>{crumb.id === 'home' ? <Icon name="home" size={18} /> : null}<span>{pageTitle(crumb)}</span></button>}
           </Fragment>)}
         </nav>
-        <button className="text-button pulse-activity-trigger" onClick={() => { setModal(null); setSidebarOpen(false); setPulseOpen(true); }}><Icon name="pulse" size={17} />{t('pulse.title')}</button>
         {(route.id !== 'home' || Boolean(route.origin) || Boolean(route.samePageReturn)) ? <button className="text-button return-to-thread" onClick={goBack} aria-label={t('app.back')}><Icon name="back" size={16} /><span className="return-label-long">{t('app.back')}</span><span className="return-label-short">{t('app.backShort')}</span></button> : null}
         <button className="icon-button desk-toggle" title={t(hideDesk ? 'dir.show' : 'dir.hide')}
           aria-label={t(hideDesk ? 'dir.show' : 'dir.hide')} aria-expanded={!hideDesk} onClick={() => setHideDesk(!hideDesk)}>
@@ -844,6 +890,11 @@ export default function App() {
       </main>
     </div>
     {!hideDesk && !deskOpen && <aside className="desk" aria-label={t('dir.title')}>{desk}</aside>}
+    </div>
+    {surface !== 'chat' && bootstrap && <Workroom workspace={bootstrap}
+      key={bootstrap.workspaceId + bootstrap.serviceInstanceId + surface} surface={surface}
+      navigate={navigate} edit={editDirection} stale={Boolean(syncError)}
+      create={() => openModal({kind:'create'})} gather={gather}/>}
     {deskOpen && <Dialog className="desk-sheet" title={t('dir.title')} onClose={() => setDeskOpen(false)}>{desk}</Dialog>}
     {editing && bootstrap && <DirectionEditor workspace={bootstrap} draft={editing} close={() => setEditing(null)}
       refresh={() => workspace.refreshBootstrap()} saved={() => { setEditing(null); setToast(t('dir.saved')); }} />}

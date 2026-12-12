@@ -424,24 +424,28 @@ def create_app(
     def bootstrap(request: Request):
         return pages(request).bootstrap()
 
-    def direction_service(request):
+    def checked_workspace(request):
         service = pages(request)
         if (request.headers.get("x-per-pulse-world") != service.runtime.world_id
                 or request.headers.get("x-per-pulse-service-instance") != service.service_instance_id):
-            raise PageError("direction_conflict", "Refresh the workspace before editing a direction.", 409)
-        return service.directions
+            raise PageError("direction_conflict", "Refresh to reconnect to this workspace.", 409)
+        return service
+
+    @app.get("/api/work-results")
+    def work_results(request: Request, pages: list[Identifier] = Query(min_length=1, max_length=12)):
+        return checked_workspace(request).work_results(pages)
 
     @app.get("/api/directions/{key}")
     def direction_history(key: str, request: Request, before: int | None = Query(None, ge=1)):
-        return direction_service(request).history(key, before)
+        return checked_workspace(request).directions.history(key, before)
 
     @app.get("/api/directions/{key}/results")
     def direction_results(key: str, request: Request, version: int = Query(ge=1)):
-        return direction_service(request).compare(key, version)
+        return checked_workspace(request).directions.compare(key, version)
 
     @app.post("/api/directions")
     def direction_edit(body: DirectionEdit, request: Request):
-        return direction_service(request).revise(
+        return checked_workspace(request).directions.revise(
             key=body.id, version=body.version, text=body.text, page_ids=body.pageIds,
             source=body.source.model_dump() if body.source else None, request_id=body.requestId,
         )

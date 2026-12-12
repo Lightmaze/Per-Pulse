@@ -1,7 +1,10 @@
 import type { CSSProperties, ReactNode } from 'react';
 
-type IconName = 'books' | 'panel' | 'star' |  'pulse' | 'home' | 'search' | 'page' | 'menu' | 'close' | 'link' | 'send' | 'settings' | 'plus' | 'chevron' | 'back' | 'return' | 'check' | 'edit' | 'copy';
+type IconName = 'chat' | 'grid' | 'stack' | 'books' | 'panel' | 'star' |  'pulse' | 'home' | 'search' | 'page' | 'menu' | 'close' | 'link' | 'send' | 'settings' | 'plus' | 'chevron' | 'back' | 'return' | 'check' | 'edit' | 'copy';
 const paths: Record<IconName, ReactNode> = {
+  chat: <path d="M21 12a8 8 0 0 1-8 8H3l2.2-4A8.5 8.5 0 0 1 12 3h1a8 8 0 0 1 8 9Z" />,
+  grid: <path d="M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h7v7h-7Z"/>,
+  stack: <path d="m2 8 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5"/>,
   books: <path d="M4 4v16m4-16v16m4-16v16m3-15 5 14" />,
   panel: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></>,
   star: <path d="M11 3q1 8 9 9-8 1-9 9-1-8-9-9 8-1 9-9ZM19 2v5m-2.5-2.5h5"/>,

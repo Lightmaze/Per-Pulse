@@ -175,7 +175,7 @@ export function DirectionDesk(props: Props) {
   </div>;
 }
 
-function Comparison({ head, workspace, close, navigate }: {
+export function Comparison({ head, workspace, close, navigate }: {
   head: Direction; workspace: Bootstrap; close: () => void; navigate: Navigate;
 }) {
   const { t, pageTitle, errorText, locale } = useLanguage();

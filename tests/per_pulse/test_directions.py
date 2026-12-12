@@ -97,3 +97,55 @@ def test_real_next_decision_reads_one_revision_after_restart_and_pressure(tmp_pa
             assert row["after"]["longer"]
             earlier = next(r for r in previous if r["pageId"] == key)
             assert earlier["after"] == (row["before"] if key == a else None)
+
+
+def test_result_shelf_is_bounded_read_only_and_checks_the_service(tmp_path):
+    with client_for(tmp_path, model_factory=None) as c:
+        a = page(c, "Outline", "Do not treat a request as an answer")
+        h = identity(c)
+        url = "/api/work-results"
+        assert c.get(url, params={"pages": [a]}).status_code == 409
+        assert c.get(url, params={"pages": [a] * 13}, headers=h).status_code == 422
+        assert c.get(url, params={"pages": [a, "unknown"]}, headers=h).status_code == 404
+        result = c.get(url, params={"pages": [a, a, "home"]}, headers=h).json()
+        assert [row["pageId"] for row in result] == [a, "home"]
+        assert all(not r["artifacts"] and r["reply"] is None for r in result)
+        assert len(view(c, a)["messages"]) == 1
+    with client_for(tmp_path, model_factory=None) as c:
+        assert c.get(url, params={"pages": [a]}, headers=h).status_code == 409
+
+
+def test_direction_changed_during_a_request_reaches_next_tool_round(tmp_path, monkeypatch):
+    from threading import Event
+    entered, resume = Event(), Event()
+    requests = []
+    monkeypatch.setenv("DIRECTION_TEST_KEY", "synthetic")
+    def factory(scope):
+        def respond(request):
+            rows = json.loads(request.content)["messages"]
+            requests.append(rows)
+            if len(requests) == 1:
+                entered.set()
+                assert resume.wait(timeout=8)
+                return MaterialFixture.response(tool="read_file", arguments={"path": "notes.txt"})
+            return MaterialFixture.response("A changed answer")
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://fixture.invalid/chat/completions", "test", credential_env="DIRECTION_TEST_KEY",
+        ), transport=httpx.MockTransport(respond))
+    with client_for(tmp_path, model_factory=factory, allow_workspace_actions=True) as c:
+        h = identity(c)
+        v1 = c.post("/api/directions", headers=h, json=edit(["home"], "The old plan")).json()
+        assert c.post("/api/pages/home/messages", json={"content": "Review my notes"}).status_code == 202
+        try:
+            assert entered.wait(timeout=5)
+            change = c.post("/api/directions", headers=h, json=edit(["home"], "The new plan", v1))
+            assert change.status_code == 200
+        finally:
+            resume.set()
+        eventually(lambda: view(c, "home"), lambda v: assistant_count(v) == 1)
+        assert len(requests) == 2
+        assert "The old plan" in str(requests[0]) and "The new plan" not in str(requests[0])
+        assert "The new plan" in str(requests[1]) and "The old plan" not in str(requests[1])
+        assert any(r["role"] == "tool" for r in requests[1])
+        result, = c.get("/api/work-results", params={"pages": ["home"]}, headers=h).json()
+        assert result["reply"]["text"] == "A changed answer"

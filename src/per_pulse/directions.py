@@ -90,12 +90,7 @@ class Directions:
         store = self.runtime.storage
         def read_cut(v):
             return store.load_component_state(self._revision(key, v) + ":cut")
-        def preview(rows):
-            if not rows:
-                return None
-            row = rows[0]
-            return {"messageId": row["event_id"], "text": row["content"][:650],
-                    "longer": len(row["content"]) > 650, "createdAt": row["timestamp"]}
+        preview = self.pages.reply_excerpt
 
         if key not in self.heads():
             raise PageError("direction_missing", "This direction is unavailable.", 404)

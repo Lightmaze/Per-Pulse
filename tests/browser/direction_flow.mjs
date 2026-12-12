@@ -67,7 +67,11 @@ try {
   };
   await page.goto(base);
   await page.locator('.composer').waitFor();
+  await page.locator('.first-step').waitFor();
   await shot('first');
+  await button('Draft a short opening with me').click();
+  assert.match(await page.locator('.composer textarea').inputValue(), /sound/);
+  assert.equal(await page.locator('.message-user').count(), 0);
   await send('Can we turn the winter walk into a short field guide?');
   await create('The winter atlas', 'Write the opening.');
   await create('Sound sketches', 'Score the walk.');
@@ -99,6 +103,23 @@ try {
   }
   await page.locator('.revisions li').nth(1).waitFor();
   await shot('workspace');
+  await button('Overview').click();
+  await page.locator('.room-row').nth(2).waitFor();
+  await shot('overview');
+  await page.locator('.room-tools input').fill('atlas');
+  assert.equal(await page.locator('.room-row').count(), 1);
+  await button('Results').click();
+  await page.locator('.result-sheet').nth(2).waitFor();
+  await page.getByLabel('Use excerpt').nth(0).check();
+  await page.getByLabel('Use excerpt').nth(1).check();
+  await shot('shelf');
+  await button('Add to Home draft').click();
+  const assembled = await page.locator('.composer textarea').inputValue();
+  assert.match(assembled, /^A note to revisit later/);
+  assert.match(assembled, /Three soft footsteps/);
+  assert.match(assembled, /hairline crack/);
+  assert.equal(assembled.match(/#message-/g).length, 2);
+  assert.equal(await page.locator('.message-user').count(), 2);
   await button('Compare results').first().click();
   const comparison = page.locator('.direction-compare');
   await comparison.getByText(/Three soft footsteps/).waitFor();
@@ -112,6 +133,13 @@ try {
   await page.locator('.brief-download').click();
   assert.match(await readFile(await (await download).path(), 'utf8'), /#message-/);
   await page.setViewportSize({width:390,height:844});
+  await button('Results').click();
+  await page.locator('.result-sheet').nth(2).waitFor();
+  await page.locator('.result-sheet').filter({hasText:'Three soft footsteps'}).getByText(/Open reply/).click();
+  await page.locator('.message-assistant[data-target]:focus').waitFor();
+  await page.goBack();
+  await page.locator('.result-sheet').nth(2).waitFor();
+  await button('Chat').click();
   await page.locator('.compact-direction').click();
   await page.locator('.desk-sheet .revisions li').nth(1).waitFor();
   await shot('phone-direction');
@@ -126,7 +154,13 @@ try {
   await page.evaluate(() => localStorage.setItem('per-pulse.ui.language.v1','zh-CN'));
   await page.goto(base);
   await page.locator('.compact-direction').getByText(/当前方向/).waitFor();
+  await page.locator('.workspace-main').evaluate(el => el.scrollTop = 0);
   await shot('phone-home');
+  await button('总览').click();
+  await shot('phone-overview');
+  await button('成果').click();
+  await page.locator('.result-sheet').nth(2).waitFor();
+  await shot('phone-results');
   assert.deepEqual(errors, []);
   console.log('PASS · 2 Works · restart · compare · exact source · download · restore v3 · 390px zh-CN');
 } finally {
