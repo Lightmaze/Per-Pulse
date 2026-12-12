@@ -48,6 +48,8 @@ __all__ = [
     "ExternalEffectTransaction",
     "ExternalEffectUncertainError",
     "HabitatChange",
+    "HabitatPreimageMissing",
+    "HabitatUndoConflict",
     "ManagedHabitat",
     "ManagedHabitatEffectUncertain",
     "OrdinaryExternalEffectAuthority",
@@ -57,6 +59,7 @@ __all__ = [
 _STATE_FILE = ".managed-habitat-state.json"
 _EFFECT_JOURNAL_FILE = ".managed-effect-journal.jsonl"
 _PRIVATE_PREFIX = ".managed-"
+_BLOB_DIR = ".managed-blobs"
 _MAX_READ_CHARS = 64_000
 _MAX_WRITE_CHARS = 1_000_000
 _WORLD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -87,6 +90,14 @@ class ExternalEffectUncertainError(ExternalEffectPublicationError):
 
 class HabitatVersionChanged(ValueError):
     """A pinned Habitat mutation no longer matches the current file."""
+
+
+class HabitatUndoConflict(HabitatVersionChanged):
+    """The target Habitat file diverged after the effect being undone."""
+
+
+class HabitatPreimageMissing(RuntimeError):
+    """The original bytes required for Undo are unavailable or corrupted."""
 
 
 class OrdinaryExternalEffectAuthority:
@@ -670,7 +681,7 @@ class ManagedHabitat(Habitat):
                 "filesystem", Reply.REFUSE,
                 "habitat_version_changed: file changed; read the current version before editing",
             )]
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, HabitatPreimageMissing) as exc:
             return [Response("filesystem", Reply.REFUSE, f"环境拒绝：{self._safe_error(exc)}")]
         return [
             Response(
@@ -692,17 +703,24 @@ class ManagedHabitat(Habitat):
         changes: list[HabitatChange] = []
         with self._lock:
             current: dict[str, str] = {}
-            for path in sorted(self._root.rglob("*")):
+            public_paths: list[Path] = []
+            for parent, directories, files in os.walk(self._root):
+                # Original bytes grow with edits. Keep private storage outside
+                # both the observation content and its directory-scan cost.
+                directories[:] = [name for name in directories if not name.startswith(_PRIVATE_PREFIX)]
+                public_paths.extend(Path(parent) / name for name in files)
+            for path in sorted(public_paths):
                 if not path.is_file():
                     continue
                 try:
-                    path.resolve().relative_to(self._root)
+                    resolved_relative = path.resolve().relative_to(self._root)
                 except ValueError:
                     # A symlink placed inside the root must not turn polling
                     # into an outside-workspace read either.
                     continue
                 relative = self._relative(path)
-                if self._is_private_relative(relative):
+                if (self._is_private_relative(relative)
+                        or self._is_private_relative(resolved_relative.as_posix())):
                     # Atomic adapter/state writes briefly exist on disk. They
                     # are implementation state, never speech from the world.
                     continue
@@ -845,6 +863,8 @@ class ManagedHabitat(Habitat):
             candidate.relative_to(self._root)
         except ValueError as exc:
             raise ValueError("path escapes the Habitat root") from exc
+        if self._is_private_relative(candidate.relative_to(self._root).as_posix()):
+            raise ValueError("ManagedHabitat private paths are reserved")
         if candidate == self._state_path:
             raise ValueError("Habitat state is private")
         return candidate
@@ -924,9 +944,10 @@ class ManagedHabitat(Habitat):
         # updates.  ``RLock`` permits ``_remember`` to reuse the same domain.
         with self._lock:
             self._publication.assert_active()
+            before_bytes = path.read_bytes() if path.is_file() else None
             before_digest = (
-                hashlib.sha256(path.read_bytes()).hexdigest()
-                if path.is_file()
+                hashlib.sha256(before_bytes).hexdigest()
+                if before_bytes is not None
                 else None
             )
             # Compare while holding the same lock as append and replacement,
@@ -940,9 +961,7 @@ class ManagedHabitat(Habitat):
                 # ``_read_text`` is intentionally bounded for perception.  An
                 # append must preserve the complete durable file instead of
                 # silently truncating it at the perception limit.
-                content = (
-                    path.read_bytes().decode("utf-8", errors="replace") + payload
-                )
+                content = before_bytes.decode("utf-8", errors="replace") + payload
                 if len(content) > _MAX_WRITE_CHARS:
                     raise ValueError("resulting file is too large")
             effect_id = uuid.uuid4().hex
@@ -955,6 +974,12 @@ class ManagedHabitat(Habitat):
                 with self._publication.transaction(
                     "managed-habitat:file-prepare"
                 ) as transaction:
+                    if before_bytes is not None and before_digest is not None:
+                        self._store_preimage_blob(
+                            before_bytes,
+                            before_digest,
+                            transaction=transaction,
+                        )
                     self._record_effect(
                         effect_id,
                         state="prepared",
@@ -1018,6 +1043,196 @@ class ManagedHabitat(Habitat):
                 path=relative,
                 before_digest=before_digest,
                 after_digest=digest,
+                terminal_state="committed",
+            )
+
+    def _store_preimage_blob(
+        self,
+        content_bytes: bytes,
+        digest: str,
+        *,
+        transaction: ExternalEffectTransaction,
+    ) -> Path:
+        """Persist immutable pre-image bytes under .managed-blobs/ before replacement."""
+
+        self._publication.assert_transaction(transaction)
+        blob_path = self._preimage_path(digest, transaction=transaction)
+        if blob_path.exists():
+            if hashlib.sha256(blob_path.read_bytes()).hexdigest() != digest:
+                raise HabitatPreimageMissing("The saved original file bytes are corrupted")
+            return blob_path
+        tmp_path = blob_path.parent / f".managed-blob-{uuid.uuid4().hex}.tmp"
+        transaction.mark_mutation()
+        try:
+            with tmp_path.open("xb") as stream:
+                stream.write(content_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, blob_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return blob_path
+
+    def _preimage_path(
+        self, digest: str, *, transaction: ExternalEffectTransaction | None = None,
+    ) -> Path:
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise HabitatPreimageMissing("The original file digest is invalid")
+        current = self._root
+        for part in (_BLOB_DIR, digest[:2]):
+            current = current / part
+            if current.is_symlink() or not current.resolve().is_relative_to(self._root):
+                raise HabitatPreimageMissing("The original file storage path changed")
+            if not current.exists() and transaction is not None:
+                self._publication.assert_transaction(transaction)
+                transaction.mark_mutation()
+                current.mkdir()
+            if not current.is_dir():
+                raise HabitatPreimageMissing("The original file storage is unavailable")
+        path = current / digest
+        if path.is_symlink() or not path.resolve().is_relative_to(self._root):
+            raise HabitatPreimageMissing("The original file storage path changed")
+        return path
+
+    def undo_effect(
+        self,
+        journal_effect_id: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> HabitatEffectReceipt:
+        """Undo one committed write once, preserving its original journal identity.
+
+        The native lifecycle permit and Habitat lock cover this operation.
+        A prepared Undo without terminal evidence remains uncertain on retry;
+        an already committed Undo returns its original receipt after restart.
+        """
+
+        with self._lock:
+            self._publication.assert_active()
+            if not isinstance(journal_effect_id, str) or not journal_effect_id:
+                raise ValueError("journal_effect_id must be a non-empty string")
+            if correlation_id is not None and (
+                not isinstance(correlation_id, str) or not correlation_id or len(correlation_id) > 128
+            ):
+                raise ValueError("correlation_id must be a bounded non-empty string")
+            latest: dict[str, Mapping[str, object]] = {}
+            try:
+                with self._effect_journal_path.open(encoding="utf-8") as journal:
+                    for line in journal:
+                        record = json.loads(line)
+                        if not isinstance(record, dict) or not isinstance(record.get("effect_id"), str):
+                            raise ValueError("invalid effect record")
+                        latest[record["effect_id"]] = record
+            except FileNotFoundError:
+                raise KeyError(f"unknown Habitat effect: {journal_effect_id}") from None
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise ManagedHabitatEffectUncertain(
+                    "habitat_undo_journal_unavailable", effect_name="managed-habitat:file-undo",
+                ) from exc
+            entry = latest.get(journal_effect_id)
+            if entry is None or entry.get("state") != "committed":
+                raise KeyError(f"committed Habitat effect not found: {journal_effect_id}")
+            kind = entry.get("kind")
+            if kind not in {"habitat_file_write", "habitat_file_append"}:
+                raise ValueError(f"effect kind {kind!r} is not undoable")
+            if (not isinstance(entry.get("after_digest"), str)
+                    or re.fullmatch(r"[0-9a-f]{64}", entry["after_digest"]) is None
+                    or entry.get("digest") != entry["after_digest"]):
+                raise ManagedHabitatEffectUncertain(
+                    "habitat_undo_receipt_invalid", effect_name="managed-habitat:file-undo",
+                )
+            for previous in latest.values():
+                if previous.get("undo_of") != journal_effect_id:
+                    continue
+                if previous.get("state") == "rejected":
+                    raise HabitatUndoConflict("This Undo was rejected because the file changed")
+                if previous.get("state") != "committed":
+                    raise ManagedHabitatEffectUncertain(
+                        "habitat_undo_effect_uncertain", effect_name="managed-habitat:file-undo",
+                    )
+                return HabitatEffectReceipt(
+                    journal_effect_id=str(previous["effect_id"]),
+                    correlation_id=previous.get("correlation_id"),
+                    kind=str(previous["kind"]), path=str(previous["path"]),
+                    before_digest=previous.get("before_digest"),
+                    after_digest=previous.get("after_digest"), terminal_state="committed",
+                )
+            relative = str(entry["path"])
+            path = self._safe_path(relative, allow_root=False)
+            current_digest = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                if path.is_file()
+                else None
+            )
+            if current_digest != entry.get("after_digest"):
+                raise HabitatUndoConflict(
+                    f"Habitat file {relative!r} changed after effect {journal_effect_id}"
+                )
+
+            before_digest = entry.get("before_digest")
+            undo_id = uuid.uuid4().hex
+            preimage_bytes = None
+            if before_digest is not None:
+                blob_path = self._preimage_path(before_digest)
+                try:
+                    preimage_bytes = blob_path.read_bytes()
+                except OSError as exc:
+                    raise HabitatPreimageMissing("The original file bytes are unavailable") from exc
+                if hashlib.sha256(preimage_bytes).hexdigest() != before_digest:
+                    raise HabitatPreimageMissing("The original file bytes are corrupted")
+            undo_kind = "habitat_file_undo_delete" if before_digest is None else "habitat_file_undo_restore"
+            staged_path = path.parent / f".managed-{undo_id}.staged"
+            prepared = False
+            fields = dict(kind=undo_kind, path=relative, digest=before_digest,
+                          correlation_id=correlation_id, before_digest=current_digest,
+                          after_digest=before_digest, undo_of=journal_effect_id)
+            try:
+                with self._publication.transaction("managed-habitat:file-undo-prepare") as transaction:
+                    self._record_effect(undo_id, state="prepared", transaction=transaction, **fields)
+                    prepared = True
+                    if preimage_bytes is not None:
+                        with staged_path.open("xb") as stream:
+                            stream.write(preimage_bytes)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                self._failpoint("before_external_effect_commit")
+                with self._publication.transaction("managed-habitat:file-undo-commit") as transaction:
+                    # Recheck after staging, before the physical mutation. Other
+                    # managed writers share our lock; external edits may occur.
+                    checked = self._safe_path(relative, allow_root=False)
+                    actual = hashlib.sha256(checked.read_bytes()).hexdigest() if checked.is_file() else None
+                    conflict = checked != path or actual != current_digest
+                    if conflict:
+                        self._record_effect(undo_id, state="rejected", transaction=transaction, **fields)
+                        staged_path.unlink(missing_ok=True)
+                    else:
+                        transaction.mark_mutation()
+                        if preimage_bytes is None:
+                            path.unlink()
+                            self._seen.pop(relative, None)
+                        else:
+                            os.replace(staged_path, path)
+                            self._seen[relative] = self._fingerprint(path)
+                        self._failpoint("after_business_replace_before_terminal_evidence")
+                        self._save_seen(transaction=transaction)
+                        self._record_effect(undo_id, state="committed", transaction=transaction, **fields)
+                if conflict:
+                    raise HabitatUndoConflict("The file changed while Undo was being prepared")
+            except HabitatUndoConflict:
+                raise
+            except Exception as exc:
+                if prepared or isinstance(exc, ExternalEffectUncertainError):
+                    raise ManagedHabitatEffectUncertain(
+                        "habitat_undo_effect_uncertain", effect_name="managed-habitat:file-undo",
+                    ) from exc
+                raise
+            return HabitatEffectReceipt(
+                journal_effect_id=undo_id,
+                correlation_id=correlation_id,
+                kind=undo_kind,
+                path=relative,
+                before_digest=current_digest,
+                after_digest=before_digest,
                 terminal_state="committed",
             )
 
@@ -1126,6 +1341,7 @@ class ManagedHabitat(Habitat):
         before_digest: str | None = None,
         after_digest: str | None = None,
         error: str | None = None,
+        undo_of: str | None = None,
         transaction: ExternalEffectTransaction,
     ) -> None:
         """Append payload-free evidence only inside a typed transaction."""
@@ -1148,6 +1364,8 @@ class ManagedHabitat(Habitat):
                 timespec="milliseconds"
             ),
         }
+        if undo_of is not None:
+            record["undo_of"] = undo_of
         try:
             with self._effect_journal_path.open(
                 "a",

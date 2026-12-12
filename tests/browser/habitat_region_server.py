@@ -109,4 +109,17 @@ if __name__ == "__main__":
     index = next(i for i, item in enumerate(app.router.routes)
                  if getattr(item, "path", None) == "/{route:path}")
     app.router.routes.insert(index, route)
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="warning"))
+
+    @app.post("/__habitat/shutdown")
+    def shutdown():
+        # The fixture must finish the real app lifespan and release its lease.
+        # Windows process.kill('SIGTERM') terminates without running cleanup.
+        server.should_exit = True
+        return {"stopping": True}
+
+    route = app.router.routes.pop()
+    index = next(i for i, item in enumerate(app.router.routes)
+                 if getattr(item, "path", None) == "/{route:path}")
+    app.router.routes.insert(index, route)
+    server.run()
