@@ -484,6 +484,36 @@ try {
   assert.equal(await page.locator(`#message-${selected.id} .message-label`).innerText(), 'You');
   assert.equal(await homeArticle.locator('.message-label').innerText(), 'Workspace');
   checks.push('verified automatic reports are Workspace messages; human prefix text and selected Home returns stay You');
+  // Reuse the original file directly from the Home report, with the provider
+  // offline. The existing native receipt must preserve exact file provenance,
+  // not just the report prose. A repeated click must not duplicate the draft.
+  const beforeAttach = (await status()).requests;
+  const beforeDraft = await homeComposer.inputValue();
+  await homeArticle.getByRole('button', { name: 'Open verified file' }).click();
+  await homeArticle.getByText('This is the completed Work file.', { exact: true }).waitFor();
+  const attach = homeArticle.getByRole('button', { name: 'Add full file to Home draft', exact: true });
+  const chip = page.getByRole('button', { name: 'Inspect report-delivery.md before sending', exact: true });
+  await attach.click();
+  await chip.waitFor();
+  assert.equal(new URL(page.url()).pathname, '/');
+  assert.ok((await homeComposer.inputValue()).startsWith(beforeDraft));
+  const attachedDraft = await homeComposer.inputValue();
+  const materialList = await (await fetch(base + '/api/pages/home/materials')).json();
+  const exactMaterial = materialList.materials.find(item => item.originArtifactId === firstFileAction.id
+    && item.originArtifactPageId === workId);
+  assert.ok(exactMaterial);
+  assert.equal(exactMaterial.sha256, projected.reportedArtifact.sha256);
+  await attach.click();
+  await attach.waitFor();
+  await wait(() => attach.isEnabled(), 'repeat reference settles');
+  assert.equal(await chip.count(), 1);
+  assert.equal(await homeComposer.inputValue(), attachedDraft);
+  assert.equal((await status()).requests, beforeAttach);
+  await page.reload();
+  await homeComposer.waitFor();
+  await chip.waitFor();
+  assert.equal(await homeComposer.inputValue(), attachedDraft);
+  checks.push('Home reuses the verified report file directly in its unsent draft; native provenance, repeat and reload are preserved without a model request');
   // Undo the real producing action after restart. The old report is still
   // historical, but its file can no longer be opened as a current deliverable.
   await sourceLink.click();
@@ -495,6 +525,7 @@ try {
   await homeArticle.getByRole('button', { name: 'Open verified file' }).click();
   await homeArticle.getByText('Undone', { exact: true }).waitFor();
   assert.equal(await homeArticle.getByRole('button', { name: 'Download file', exact: true }).count(), 0);
+  assert.equal(await homeArticle.getByRole('button', { name: 'Add full file to Home draft', exact: true }).count(), 0);
   const finalDerived = (await view('home')).messages.find(row => row.id === derivedReport.eventId);
   assert.equal(finalDerived.inputArtifact.undone, true);
   assert.equal(finalDerived.reportedArtifact.undone, false);
