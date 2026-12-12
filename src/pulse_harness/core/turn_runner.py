@@ -2148,7 +2148,7 @@ class TurnRunner:
                 if messages is unprojected and (readonly or not callable(projector)):
                     chapters = cache.chapters
                     chapters.extend(prefix)
-                messages = chapters.compile(messages, self.max_context_tokens - reserved)
+                messages = chapters.compile(messages, self.max_context_tokens, auxiliary_tokens=reserved)
         # Cached host records must not escape into mutable adapter or review
         # inputs. Copy only the retained window on the read-only path.
         if readonly or not callable(projector):

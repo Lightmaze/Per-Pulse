@@ -45,7 +45,15 @@ class ChapterIndex:
             self.costs.append(self.costs[-1] + estimate_tokens(row))
             self._last = row
 
-    def compile(self, messages: Sequence[Record], max_tokens: int) -> tuple[Record, ...]:
+    def compile(self, messages: Sequence[Record], max_tokens: int, *,
+                auxiliary_tokens: int = 0) -> tuple[Record, ...]:
+        # Auxiliary messages are appended by the caller. An effect (such as
+        # recording a notice) can change their size between two decisions.
+        # Charge them now without reclassifying the admitted user input.
+        if auxiliary_tokens < 0 or auxiliary_tokens >= max_tokens:
+            raise ValueError("invalid auxiliary context reservation")
+        window = max_tokens
+        max_tokens -= auxiliary_tokens
         # Callers supply the indexed prefix followed by an ephemeral live tail.
         n = len(self.costs) - 1
         if n and (n > len(messages) or messages[n - 1] is not self._last):
@@ -87,7 +95,7 @@ class ChapterIndex:
             # *history* target. Keep its exact admitted input and call
             # authority. Bound extra room to one small continuation, never
             # an arbitrary prior transcript or an unaddressable tool dump.
-            live = _committed_batch(messages, max_tokens)
+            live = _committed_batch(messages, max_tokens, window)
             if live:
                 return live
             raise ProviderProtocolError(
@@ -121,7 +129,7 @@ class ChapterIndex:
         return (marker, rows[0], *rows[start:])
 
 
-def _committed_batch(rows: Sequence[Record], budget: int) -> tuple[Record, ...]:
+def _committed_batch(rows: Sequence[Record], budget: int, window: int) -> tuple[Record, ...]:
     begin = next((i for i in range(len(rows) - 1, 0, -1) if _boundary_at(rows, i)), 0)
     batch = rows[begin:]
     if not batch or not _saved_user_source(batch[0]):
@@ -134,16 +142,27 @@ def _committed_batch(rows: Sequence[Record], budget: int) -> tuple[Record, ...]:
     if (not tools or len(tools) != batch[end - 1]["tool_call_count"]
             or any(r["role"] != "tool" or not r.get("message_id") for r in tools)):
         return ()
-    # A large user input reached the first decision as an addressed view.
-    # Keep that same representation for the committed continuation. Restoring
-    # its raw bytes here can strand an effect after it has already happened.
-    opening = _project_saved_user_input(batch[0], budget)
+    # A user input larger than the entire window was already paged
+    # before the call. Conversely, a new notice may have reduced only
+    # the *remaining* budget. Prefer the intact instruction in that case.
+    opening = _project_saved_user_input(batch[0], window)
     if opening is not None:
         batch = (opening, *batch[1:])
-    if sum(map(estimate_tokens, batch)) <= budget + 2048:
+    limit = budget + 2048
+    if sum(map(estimate_tokens, batch)) <= limit:
         return tuple(batch)
     retained = (*batch[:end], *(_project_saved_tool_result(r) or r for r in tools))
-    return retained if sum(map(estimate_tokens, retained)) <= budget + 2048 else ()
+    if sum(map(estimate_tokens, retained)) <= limit:
+        return retained
+    # The reserve still counts against the very same bound. A smaller
+    # addressed opening is a last resort after paging the tool results.
+    if budget < window:
+        smaller = _project_saved_user_input(rows[begin], budget)
+        if smaller is not None:
+            retained = (smaller, *retained[1:])
+            if sum(map(estimate_tokens, retained)) <= limit:
+                return retained
+    return ()
 
 
 def _compact_receipts(rows: Sequence[Record]) -> tuple[Record, ...]:

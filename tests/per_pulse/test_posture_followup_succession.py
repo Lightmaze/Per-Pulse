@@ -197,9 +197,9 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
         monkeypatch.delenv("P_PULSE_CONTEXT_TOKENS", raising=False)
         original_fit = turn_runner.ChapterIndex.compile
 
-        def measured_fit(index, messages, max_tokens):
+        def measured_fit(index, messages, max_tokens, *, auxiliary_tokens=0):
             began = time.perf_counter()
-            retained = original_fit(index, messages, max_tokens)
+            retained = original_fit(index, messages, max_tokens, auxiliary_tokens=auxiliary_tokens)
             elapsed = time.perf_counter() - began
             if stage["value"] == "long-review":
                 window_samples.append({
@@ -207,7 +207,7 @@ def test_ordinary_followup_recalls_older_shared_lesson_after_succession(tmp_path
                     "input_messages": len(messages),
                     "retained_messages": len(retained),
                     "retained_tokens": sum(map(estimate_tokens, retained)),
-                    "budget": max_tokens,
+                    "budget": max_tokens - auxiliary_tokens,
                 })
             return retained
 

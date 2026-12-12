@@ -190,3 +190,22 @@ def test_oversize_opening_cannot_bypass_the_receipt_or_batch_bounds():
     ]:
         with pytest.raises(ProviderProtocolError, match="input budget"):
             index.compile(rows, 1024)
+
+
+def test_changing_auxiliary_size_preserves_the_opening_and_charges_the_reserve():
+    opening, call, receipt, _ = _exchange(0)
+    opening["content"] = "a" * 3000
+    call["content"] = "b" * 4000
+    rows = [opening, call, receipt]
+    index = ChapterIndex()
+    assert index.compile([opening], 1024) == (opening,)
+    assert index.compile(rows, 1024, auxiliary_tokens=400) == tuple(rows)
+    # When the intact batch no longer fits, retain its exact tool pair
+    # and use the saved user source only within the remaining allowance.
+    call["content"] = "b" * 5400
+    smaller = index.compile(rows, 1024, auxiliary_tokens=400)
+    assert smaller[0]["context_window_user_preview"] and smaller[1:] == (call, receipt)
+    assert sum(map(estimate_tokens, smaller)) + 400 <= 1024 + 2048
+    call["content"] = "b" * 7800
+    with pytest.raises(ProviderProtocolError, match="input budget"):
+        index.compile(rows, 1024, auxiliary_tokens=400)
