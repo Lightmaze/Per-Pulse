@@ -77,6 +77,8 @@ jobs:
         if: github.event_name == 'workflow_run'
         run: |
           git merge-base --is-ancestor HEAD origin/main
+      - name: Check the running source version before building
+        run: PYTHONPATH=src python -c "import runpy; runpy.run_path('tests/per_pulse/test_runtime_version.py')['test_runtime_version_matches_distribution_project_version']()"
       - name: Build the bundled client and both distributions
         run: |
           npm --prefix web ci
@@ -211,4 +213,14 @@ jobs:
             node tests/browser/active_pulse_crash_flow.mjs
           "$PER_PULSE_INSTALLED_PYTHON" -m pip install 'pytest>=8,<10'
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" node tests/browser/web_read_flow.mjs
+      - name: Exercise native activity experience from the installed wheel
+        if: runner.os == 'Linux'
+        run: |
+          for mode in 0 1 2 3; do
+            PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+              PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+              PER_PULSE_INSTALLED_WHEEL=1 \
+              PER_PULSE_SHARED_ACTIVITY_EXPERIENCE="$mode" \
+              node tests/browser/native_activity_flow.mjs
+          done
 
