@@ -213,24 +213,54 @@ def test_undone_survives_kernel_event_rollover_and_restart(tmp_path, monkeypatch
         assert notes.read_text(encoding="utf-8") == original
 
 
-def test_a_file_already_back_to_its_earlier_content_counts_as_undone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("preexisting", [False, True], ids=["new-file", "rewrite"])
+def test_manual_restore_can_be_acknowledged_without_another_file_effect(tmp_path, monkeypatch, preexisting):
     original = "Original notes.\n"
     (tmp_path / "workspace").mkdir()
     notes = tmp_path / "workspace" / "notes.md"
-    notes.write_text(original, encoding="utf-8", newline="")
+    if preexisting:
+        notes.write_text(original, encoding="utf-8", newline="")
     factory = _factory(monkeypatch, {"REVISE_NOTES": {
-        "path": "notes.md", "expected_digest": _sha(original), "content": "Revised.\n",
+        "path": "notes.md", "expected_digest": _sha(original) if preexisting else None,
+        "content": "Revised.\n",
     }})
     with _client(tmp_path, model_factory=factory, allow_workspace_actions=True,
                  auto_apply_edits=True) as client:
         page_id = _page(client, "REVISE_NOTES")
         _settle(client, page_id)
         item, = client.get(f"/api/pages/{page_id}/artifacts").json()["artifacts"]
-        notes.write_text(original, encoding="utf-8", newline="")  # put back by hand
-        undone = _undo(client, page_id, item["id"])
+        if preexisting:
+            notes.write_text(original, encoding="utf-8", newline="")
+            before_stat = notes.stat()
+        else:
+            notes.unlink()
+
+    # The owner's manual restore is not a prior inverse-effect receipt.
+    # A fresh, explicit request acknowledges it without writing the file.
+    from pulse_harness.adapters import workspace as adapter
+    atomic_write = adapter._atomic_write_bytes
+
+    def no_workspace_write(path, data):
+        assert path != notes, "Undo must not rewrite the manually restored file"
+        return atomic_write(path, data)
+
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        with monkeypatch.context() as injected:
+            injected.setattr(adapter, "_atomic_write_bytes", no_workspace_write)
+            undone = _undo(client, page_id, item["id"])
         assert undone.status_code == 200, undone.text
         assert undone.json()["artifacts"]["artifacts"][0]["undone"] is True
-        assert notes.read_text(encoding="utf-8") == original
+        if preexisting:
+            assert notes.read_text(encoding="utf-8") == original
+            assert notes.stat().st_mtime_ns == before_stat.st_mtime_ns
+        else:
+            assert not notes.exists()
+
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        again = _undo(client, page_id, item["id"])
+        assert again.status_code == 409
+        assert again.json()["error"]["code"] == "artifact_already_undone"
+        assert notes.exists() == preexisting
 
 
 def test_an_approval_waits_for_you_instead_of_expiring_in_minutes(tmp_path, monkeypatch):

@@ -304,6 +304,70 @@ try {
   assert.equal((await json('/__undo/files'))['summary.md'], 'Edited by hand.\n');
   checks.push('Undo leaves a later edit alone and says why');
 
+  // Three ordinary Works produce independent native effects on one file.
+  // The last file has the original bytes but a different action identity.
+  const versions = [
+    ['Shared original', 'IDENTITY_CREATE', 'Shared result.\n'],
+    ['Shared revision', 'IDENTITY_CHANGE', 'Later result.\n'],
+    ['Shared final', 'IDENTITY_RECREATE', 'Shared result.\n'],
+  ];
+  const effects = [];
+  const identityButton = files.getByRole('button', { name: /^identity\.md/ });
+  const identityRow = files.locator('li').filter({ has: page.getByRole('button', { name: /^identity\.md/ }) });
+  const visitIdentity = async (title) => {
+    await page.locator('nav.page-nav').getByRole('link', { name: title, exact: true }).click();
+    await page.getByRole('heading', { name: title, exact: true }).waitFor();
+    await identityButton.waitFor();
+  };
+  for (const [title, instruction, content] of versions) {
+    await create(title, instruction);
+    await identityButton.waitFor();
+    const workId = (await json('/api/bootstrap')).pages.find(item => item.title === title)?.id;
+    assert.ok(workId);
+    const artifact = (await json('/api/pages/' + workId)).artifacts.find(item => item.path === 'identity.md');
+    assert.ok(artifact && !artifact.undone);
+    assert.equal((await json('/__undo/files'))['identity.md'], content);
+    effects.push({ title, workId, id: artifact.id });
+  }
+  assert.equal(new Set(effects.map(effect => effect.id)).size, 3);
+  await visitIdentity(effects[0].title);
+  await page.reload();
+  await page.getByRole('heading', { name: effects[0].title, exact: true }).waitFor();
+  await identityButton.click();
+  const staleUndo = page.waitForResponse(response =>
+    response.url() === base + '/api/pages/' + encodeURIComponent(effects[0].workId) +
+      '/artifacts/' + encodeURIComponent(effects[0].id) + '/undo' &&
+    response.request().method() === 'POST');
+  await identityRow.getByRole('button', { name: 'Undo', exact: true }).click();
+  assert.equal((await staleUndo).status(), 409);
+  await files.getByRole('alert').getByText('This file changed after this change. Undo the later change first.', { exact: true }).waitFor();
+  assert.equal((await json('/__undo/files'))['identity.md'], versions[2][2]);
+  assert.equal((await json('/api/pages/' + effects[0].workId)).artifacts.find(item => item.id === effects[0].id).undone, false);
+  checks.push('an old Work cannot Undo a later independent effect even when their file bytes match');
+
+  await visitIdentity(effects[2].title);
+  await identityButton.click();
+  const finalDownload = page.waitForEvent('download');
+  await identityRow.getByRole('button', { name: 'Download file', exact: true }).click();
+  const finalFile = await finalDownload;
+  assert.equal(await readFile(await finalFile.path(), 'utf8'), versions[2][2]);
+  checks.push('the later Work still downloads its original exact result after the rejected Undo');
+  // The native action chain can still be reversed one effect at a time.
+  for (let index = effects.length - 1; index >= 0; index--) {
+    const effect = effects[index];
+    if (index !== effects.length - 1) {
+      await visitIdentity(effect.title);
+      await page.reload();
+      await page.getByRole('heading', { name: effect.title, exact: true }).waitFor();
+      await identityButton.click();
+    }
+    await identityRow.getByRole('button', { name: 'Undo', exact: true }).click();
+    await files.getByRole('button', { name: /^identity\.md Undone/ }).waitFor();
+    assert.equal((await json('/__undo/files'))['identity.md'], index ? versions[index - 1][2] : null);
+    assert.equal((await json('/api/pages/' + effect.workId)).artifacts.find(item => item.id === effect.id).undone, true);
+  }
+  checks.push('the three independent effects can be undone in reverse order through their own Works after reload');
+
   await page.setViewportSize({ width: 390, height: 844 });
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.ok(overflow <= 1, 'no horizontal scroll on a phone');
