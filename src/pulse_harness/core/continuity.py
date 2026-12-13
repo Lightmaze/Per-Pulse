@@ -412,6 +412,37 @@ def _active_chain(rows: Sequence[Record], budget: int, *,
                 return row
             body = tuple(page(row) for row in body)
         if sum(map(estimate_tokens, (marker, *body))) > budget:
+            # A continuing advisor can add a different contribution at every
+            # tool boundary. Completed-round guidance must not consume all
+            # room for the next observation. Keep the first (possibly one-time
+            # language/source policy) and the current batch's advice intact;
+            # only retire addressed contributions from completed rounds.
+            initial_advice = {r["content"] for r in rows[begin + 1:latest]
+                              if r["role"] == "system"
+                              and str(r.get("item_id", "")).startswith("turn-advice:")
+                              and ":round:" not in str(r["item_id"])}
+            old_rounds = [r for r in advice.values()
+                          if r.get("message_id") and r["content"] not in initial_advice
+                          and str(r.get("item_id", "")).startswith("turn-advice:")
+                          and ":round:" in str(r["item_id"])
+                          and str(r["item_id"]).rpartition(":round:")[2].isdigit()]
+            if old_rounds:
+                shortened_header = ((OMITTED_NOTE + "\n") if begin or omitted_prefix else "") + (
+                    "Earlier completed-round advice is omitted here but retained in the transcript. "
+                    "Earlier tool batches are in history. Saved tool message IDs and statuses, newest first: ")
+                trial = {**marker, "content": shortened_header + "[]"}
+                cost = sum(map(estimate_tokens, (trial, *body)))
+                removed = set()
+                for r in old_rounds:
+                    if cost <= budget:
+                        break
+                    removed.add(id(r))
+                    cost -= estimate_tokens(r)
+                if removed:
+                    body = tuple(r for r in body if id(r) not in removed)
+                    header = shortened_header
+                    marker["content"] = header + "[]"
+        if sum(map(estimate_tokens, (marker, *body))) > budget:
             smaller = _project_saved_user_input(rows[begin], budget - 2048)
             if smaller is not None:
                 body = (smaller, *body[1:])
