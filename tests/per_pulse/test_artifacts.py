@@ -589,16 +589,6 @@ def test_undo_receipt_recovery_keeps_native_workspace_boundary(tmp_path, monkeyp
         assert item["actionId"] == action_id
         assert target.read_text(encoding="utf-8") == after
 
-        # The matching pre-image alone does not prove an Undo happened.
-        if preexisting:
-            target.write_text(before, encoding="utf-8", newline="")
-        else:
-            target.unlink()
-        unproved = client.post(f"/api/pages/{work}/artifacts/{action_id}/undo", json={})
-        assert unproved.status_code == 409, unproved.text
-        assert not pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
-        target.write_text(after, encoding="utf-8", newline="")
-
         external = tmp_path / "outside-workspace"
         external.mkdir()
         if preexisting:

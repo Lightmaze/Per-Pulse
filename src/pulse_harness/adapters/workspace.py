@@ -1293,14 +1293,29 @@ class StructuredWorkspaceToolProvider:
         parent_identity = _parent_identity(target.parent)
         self._require_latest_effect(scope, action_request_id, relative_path, target)
         current = self._snapshot(target)
-        if current.digest != after_digest:
+        # An explicit Undo of the latest effect may acknowledge a file the
+        # owner already restored by hand. This is a new, no-op receipt, not
+        # evidence that a previous inverse effect completed. In particular,
+        # the pending-state and later-effect checks above must run first.
+        already_at_preimage = (
+            current.digest != after_digest
+            and current.exists == before_exists
+            and current.digest == before_digest
+        )
+        if current.digest != after_digest and not already_at_preimage:
             raise WorkspaceDigestConflict("workspace no longer has the checkpoint post-image", code="restore_conflict")
         before_path = self.checkpoint_root / checkpoint_id / "before.bin"
         # Extend the existing sealed checkpoint with the inverse effect's
         # receipt. Unlike the bounded event stream this survives long sessions.
-        pending = {**metadata, "restore_state": "pending"}
+        restore_mode = "already_at_preimage" if already_at_preimage else "inverse_effect"
+        pending = {**metadata, "restore_state": "pending", "restore_mode": restore_mode}
         try:
-            if before_exists:
+            if already_at_preimage:
+                if _parent_identity(target.parent) != parent_identity:
+                    raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
+                # Do not write or unlink the owner's file. Recheck it before
+                # recording the explicit no-op acknowledgment.
+            elif before_exists:
                 if not before_path.is_file() or _is_reparse(before_path):
                     raise WorkspaceAdapterError("checkpoint pre-image is missing", code="checkpoint_metadata_invalid")
                 before_snapshot = self._snapshot(before_path)
@@ -1343,6 +1358,7 @@ class StructuredWorkspaceToolProvider:
                         "checkpoint_id": checkpoint_id,
                         "path": relative_path,
                         "restored_digest": restored.digest,
+                        "restore_mode": restore_mode,
                     },
                     action_request_id=action_request_id,
                     operation_id=operation_id,
