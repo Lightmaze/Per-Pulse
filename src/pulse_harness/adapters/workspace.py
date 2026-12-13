@@ -1310,32 +1310,42 @@ class StructuredWorkspaceToolProvider:
         restore_mode = "already_at_preimage" if already_at_preimage else "inverse_effect"
         pending = {**metadata, "restore_state": "pending", "restore_mode": restore_mode}
         try:
-            if already_at_preimage:
-                if _parent_identity(target.parent) != parent_identity:
-                    raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
-                # Do not write or unlink the owner's file. Recheck it before
-                # recording the explicit no-op acknowledgment.
-            elif before_exists:
+            if not already_at_preimage and before_exists:
                 if not before_path.is_file() or _is_reparse(before_path):
                     raise WorkspaceAdapterError("checkpoint pre-image is missing", code="checkpoint_metadata_invalid")
                 before_snapshot = self._snapshot(before_path)
                 before_data = before_snapshot.data
                 if not before_snapshot.exists or before_snapshot.digest != before_digest:
                     raise WorkspaceAdapterError("checkpoint pre-image digest is corrupt", code="checkpoint_metadata_invalid")
-                if _parent_identity(target.parent) != parent_identity:
-                    raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
+            if _parent_identity(target.parent) != parent_identity:
+                raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
+            if not already_at_preimage:
                 _atomic_write_bytes(metadata_path, _canonical_json(pending).encode("utf-8"))
-                _atomic_write_bytes(target, before_data)
-            else:
+
+            # Persisting the pending receipt can take time. The workspace lane
+            # excludes our other mutations, not the owner's editor. Check the
+            # path and exact file identity again before the inverse effect.
+            try:
+                target = self._safe_target(relative_path, allow_missing=True)
                 if _parent_identity(target.parent) != parent_identity:
                     raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
-                if target.exists() or os.path.lexists(target):
-                    if _is_reparse(target):
-                        raise WorkspaceValidationError("restore target is a reparse point", code="reparse_path_denied")
-                    _atomic_write_bytes(metadata_path, _canonical_json(pending).encode("utf-8"))
-                    target.unlink()
+                latest = self._snapshot(target)
+                if latest.digest != current.digest or latest.identity != current.identity or latest.exists != current.exists:
+                    raise WorkspaceDigestConflict("workspace changed before Undo", code="restore_conflict")
+            except (WorkspaceAdapterError, WorkspaceValidationError):
+                # No inverse effect has been attempted. A confirmed pre-effect
+                # rejection must not strand the checkpoint in pending state.
+                # If resetting the receipt fails, the outer uncertainty fence
+                # still prevents replay.
+                if not already_at_preimage:
+                    _atomic_write_bytes(metadata_path, _canonical_json(metadata).encode("utf-8"))
+                raise
+
+            if not already_at_preimage:
+                if before_exists:
+                    _atomic_write_bytes(target, before_data)
                 else:
-                    raise WorkspaceEffectUncertain("restore target disappeared before deletion")
+                    target.unlink()
             restored = self._snapshot(target)
         except WorkspaceAdapterError:
             raise

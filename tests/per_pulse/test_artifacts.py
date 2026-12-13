@@ -1434,3 +1434,67 @@ def test_interrupted_same_content_undo_does_not_release_an_older_effect(tmp_path
             assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
             assert not client.app.state.pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
             assert target.read_bytes() == content.encode("utf-8")
+
+@pytest.mark.parametrize("initial", [None, "Owner's draft.\n"])
+@pytest.mark.parametrize("same_bytes", [False, True])
+def test_undo_preserves_an_external_replacement_during_pending_receipt(
+        tmp_path, monkeypatch, initial, same_bytes):
+    """The write lane does not lock out the owner's external editor."""
+    from pulse_harness.adapters import workspace as adapter
+
+    content = "Completed report.\n"
+    replacement = content if same_bytes else "Owner's newer revision.\n"
+    requests = []
+    factory = _factory(monkeypatch, {
+        "RACE_WRITE": {
+            "path": "report.txt",
+            "expected_digest": _sha(initial) if initial is not None else None,
+            "content": content,
+        },
+    }, requests)
+    target = tmp_path / "workspace" / "report.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        if initial is not None:
+            target.write_bytes(initial.encode("utf-8"))
+        pages = client.app.state.pages
+        work = _page(client, "RACE_WRITE")
+        action = _approve(pages.execution, work)
+        atomic_write = adapter._atomic_write_bytes
+        injected = []
+
+        def external_edit_after_pending(path, data):
+            atomic_write(path, data)
+            if path.name == "metadata.json" and json.loads(data).get("restore_state") == "pending":
+                editor_file = target.with_name("editor-save.tmp")
+                editor_file.write_bytes(replacement.encode("utf-8"))
+                os.replace(editor_file, target)
+                injected.append(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, "_atomic_write_bytes", external_edit_after_pending)
+            rejected = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+        assert len(injected) == 1
+        assert target.is_file(), rejected.text
+        assert target.read_bytes() == replacement.encode("utf-8"), rejected.text
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["error"]["code"] == "artifact_version_changed"
+        assert not pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
+        assert json.loads(injected[0].read_bytes()).get("restore_state") is None
+
+    # A clean pre-effect rejection is not an uncertain physical effect. The
+    # owner can restore the expected version and explicitly request Undo again.
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        assert target.read_bytes() == replacement.encode("utf-8")
+        if not same_bytes:
+            still_changed = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+            assert still_changed.status_code == 409, still_changed.text
+            assert target.read_bytes() == replacement.encode("utf-8")
+            target.write_bytes(content.encode("utf-8"))
+        restored = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["artifact"]["undone"]
+        if initial is None:
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == initial.encode("utf-8")
+
