@@ -28,8 +28,19 @@ def handler(request):
     last_user = max((i for i, m in enumerate(messages) if m.get('role') == 'user'), default=0)
     current = messages[last_user:]
     text = json.dumps(current)
-    if not any(m.get('role') == 'tool' for m in current) and ('REVISE_PLAN' in text or 'WRITE_SUMMARY' in text or 'WRITE_NOTES' in text):
+    identity_versions = {
+        'IDENTITY_CREATE': (None, 'Shared result.\n'),
+        'IDENTITY_CHANGE': ('Shared result.\n', 'Later result.\n'),
+        'IDENTITY_RECREATE': ('Later result.\n', 'Shared result.\n'),
+    }
+    identity = next((key for key in identity_versions if key in text), None)
+    if not any(m.get('role') == 'tool' for m in current) and (
+        identity or 'REVISE_PLAN' in text or 'WRITE_SUMMARY' in text or 'WRITE_NOTES' in text
+    ):
+        before, after = identity_versions[identity] if identity else (None, None)
         arguments = (
+            {'path': 'identity.md', 'expected_digest': hashlib.sha256(before.encode()).hexdigest() if before is not None else None, 'content': after}
+            if identity else
             {'path': 'plan.md', 'expected_digest': hashlib.sha256(original.encode()).hexdigest(), 'content': revised}
             if 'REVISE_PLAN' in text else
             {'path': 'notes.md', 'expected_digest': None, 'content': 'Review notes.\n'}
@@ -65,7 +76,7 @@ app = create_app(state, model_factory=factory, allow_workspace_actions=True, aut
 def files():
     workspace = state / 'workspace'
     return {name: (workspace / name).read_text(encoding='utf-8') if (workspace / name).exists() else None
-            for name in ('plan.md', 'summary.md', 'notes.md')}
+            for name in ('plan.md', 'summary.md', 'notes.md', 'identity.md')}
 
 
 @app.post('/__undo/edit-summary')

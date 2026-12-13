@@ -14,14 +14,13 @@ artifacts. Preview bounds the current text. Downloads verify the complete
 current file against its recorded version and preserve its UTF-8 bytes.
 
 Undo restores the change's own checkpoint through the Kernel workspace
-provider. It applies only while the file still has that change's content.
+provider. It applies only to the latest outstanding effect on that file.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 import base64
 import binascii
-import hashlib
 import json
 import re
 from typing import Any
@@ -139,22 +138,6 @@ class PageArtifacts:
     def _mark_undone(self, action: ActionRecord) -> None:
         if self._undone_record is not None:
             self._undone_record.mark_undone(action.action_request_id)
-
-    def _has_before_image(self, item: dict) -> bool:
-        """Recognize a previously restored version without following external paths.
-
-        Only the same anchored workspace file reader used for artifact previews
-        may establish the prior bytes. A missing file counts as a restored
-        create-only action only when its parent is still a trusted directory.
-        """
-        files = WorkspaceFiles(self.execution._kernel.workspace_root)
-        try:
-            if item["beforeSha256"] is None:
-                return files.is_absent(item["path"])
-            data = files.read_bytes(item["path"])
-        except FileAccessError:
-            return False
-        return hashlib.sha256(data).hexdigest() == item["beforeSha256"]
 
     @staticmethod
     def _limits() -> dict:
@@ -298,11 +281,8 @@ class PageArtifacts:
         try:
             self.execution._kernel.restore_checkpoint(action.scope, item["checkpointId"])
         except WorkspaceDigestConflict as error:
-            if self._has_before_image(item):
-                # Already back to its earlier content (for example, an undo
-                # that finished before its record was saved).
-                self._mark_undone(action)
-                return {"pageId": page_id, "artifact": {**item, "undone": True, "state": "unchecked"}}
+            # A before-image match is not a durable inverse-effect receipt.
+            # The native checkpoint owns retry and interrupted-effect recovery.
             raise ArtifactError(
                 "artifact_version_changed",
                 "This file has changed since this change. Undo the later change first.", 409,
