@@ -37,7 +37,7 @@ class HabitatEffectReceipt:
     kind: str
     path: str
     before_digest: str | None
-    after_digest: str
+    after_digest: str | None
     terminal_state: str
 
     def to_dict(self) -> dict[str, str | None]:

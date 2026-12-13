@@ -62,7 +62,16 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(base);
   await page.getByRole('button', { name: 'Activity', exact: true }).click();
-  await page.getByRole('spinbutton', { name: 'Requests per week', exact: true }).fill('1');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const limit = page.getByRole('spinbutton', { name: 'Requests per week', exact: true });
+  await limit.fill('7');
+  await page.getByRole('button', { name: 'Save limit', exact: true }).click();
+  await wait(() => get('/api/pulse/weekly-usage'), value => !value.usage.enabled && value.usage.weekly_limit === 7,
+    'saving while inactive leaves practice off');
+  assert.equal((await get('/__autonomous/status')).requests, 0);
+  await limit.fill('1');
+  assert.equal(await page.locator('.practice-controls').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  await page.setViewportSize({ width: 1280, height: 900 });
   await page.getByRole('button', { name: 'Start autonomous practice', exact: true }).click();
   await wait(() => get('/api/pulse/weekly-usage'), value => value.usage.consumed === 1 && value.usage.remaining === 0, 'first request exhausts allowance');
   await wait(() => get('/__autonomous/status'), value => value.departures[0]?.status === 'uncertain', 'original turn retains its partial outcome');
