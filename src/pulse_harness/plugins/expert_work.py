@@ -284,7 +284,23 @@ def make_work_prompt(view: dict, materials: dict, *, model_round: int,
         instruction += "\n" + POSTURE_REVIEW_INSTRUCTION
 
     def render():
-        return instruction + "\nWORK_MATERIAL_JSON\n" + canonical(packet)
+        # Serialize only the model-facing envelope in reuse order. Identity
+        # digests still use canonical JSON. Keep nested fields deterministic.
+        ordered = ("posture_experiences", "current_work", "current_selected_source",
+                   "attributed_episodes", "previous_local_work", "native_model_round",
+                   "candidate_response", "candidate_response_clipped")
+        chunks = []
+        for key in (*sorted(packet.keys() - set(ordered)), *ordered):
+            if key not in packet:
+                continue
+            value = packet[key]
+            if key == "current_work":
+                keys = sorted(value, key=lambda k: (k != "executor_tools", k))
+                encoded = "{" + ",".join(canonical(k) + ":" + canonical(value[k]) for k in keys) + "}"
+            else:
+                encoded = canonical(value)
+            chunks.append(canonical(key) + ":" + encoded)
+        return instruction + "\nWORK_MATERIAL_JSON\n{" + ",".join(chunks) + "}"
 
     if byte_budget is None:
         return render()

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import { isSupportedUpload, uploadLimit } from './uploadLimits';
 import { messageBody } from './messageBody';
@@ -11,6 +11,10 @@ import { getPageActivity } from './status';
 import { EMPTY_DRAFT, readCurrentDraft, readDraft, readPosition, saveDraft, savePosition } from './storage';
 import type { Artifact, Draft, NavigationOrigin, PageSummary } from './types';
 import { Icon } from './components/Icon';
+import { Dialog } from './components/Dialog';
+import { Navigation, Workroom, readSurface, type Selection, type ShelfState, type Surface } from './components/Workroom';
+import { DirectionDesk, DirectionEditor, draftFor, type Edit } from './components/DirectionDesk';
+import { markVisitedLocalEvent } from './storage';
 import { Sidebar } from './components/Sidebar';
 import { SessionLink, type Navigate } from './components/SessionLink';
 import { Conversation } from './components/Conversation';
@@ -35,6 +39,22 @@ export default function App() {
   const { t, pageTitle, errorText } = useLanguage();
   const workspace = useWorkspace();
   const { bootstrap, route, view, loading, error, setError, applyView, refreshPage, syncError, isRefreshing, refreshWorkspace } = workspace;
+  const shelf = useMemo<ShelfState>(() => ({ picks: [], query: '', batch: 0 }),
+    [bootstrap?.workspaceId, bootstrap?.serviceInstanceId]);
+  const [surface, setSurface] = useState(readSurface);
+  useEffect(() => {
+    const back = () => {
+      pendingResult.current = null;
+      setSurface(readSurface());
+    };
+    window.addEventListener('popstate', back);
+    return () => window.removeEventListener('popstate', back);
+  }, []);
+  const [hideDesk, setHideDesk] = useState(false);
+  const [deskOpen, setDeskOpen] = useState(false);
+  const [editing, setEditing] = useState<Edit | null>(null);
+  const pendingResult = useRef<{ eventId: string; id: string; messageId: string; world: string; service: string } | null>(null);
+  useEffect(() => { setEditing(null); setDeskOpen(false); }, [bootstrap?.workspaceId, route.id]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pulseOpen, setPulseOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -86,6 +106,14 @@ export default function App() {
     if (workspaceId) savePosition(workspaceId, route.id, main.current?.scrollTop ?? 0);
     setSidebarOpen(false);
     setModal(null);
+    pendingResult.current = null;
+    setDeskOpen(false);
+    // The source may already be the hidden chat. Same-page anchors normally
+    // replace their history entry, so keep the shelf as a Back destination.
+    if (id === route.id && readSurface() !== 'chat') {
+      history.pushState(history.state, '', location.href);
+    }
+    setSurface('chat');
     workspace.navigate(id, origin, targetMessageId);
   }, [workspace.navigate, route.id, workspaceId]);
 
@@ -262,13 +290,30 @@ export default function App() {
 
   useEffect(() => () => window.clearTimeout(scrollTimer.current), [route.id]);
 
+  // Arrival belongs to the committed destination. Focus restoration can be
+  // cancelled by typing, or finish before a later poll brings in the answer.
   useLayoutEffect(() => {
-    if (!view || loading || !workspaceId) return;
+    if (!view || loading || surface !== 'chat' || !bootstrap
+        || view.page.id !== route.id || view.workspaceId !== bootstrap.workspaceId
+        || view.serviceInstanceId !== bootstrap.serviceInstanceId) return;
+    const id = route.restoreFocus ? undefined : route.targetMessageId;
+    const target = id && document.getElementById(`message-${id}`);
+    const arrived = !!target && target.dataset.messageId === id && main.current?.contains(target);
+    setSourceNotice(id && !arrived ? t('app.sourceOutside') : '');
+    const pending = pendingResult.current;
+    if (arrived && pending && pending.messageId === id && pending.id === route.id
+        && pending.world === view.workspaceId && pending.service === view.serviceInstanceId) {
+      markVisitedLocalEvent(pending.world, pending.eventId);
+      pendingResult.current = null;
+    }
+  }, [view, bootstrap, loading, surface, route, t]);
+
+  useLayoutEffect(() => {
+    if (!view || loading || !workspaceId || surface !== 'chat') return;
     const key = `${workspaceId}-${route.id}-${route.serial}`;
     if (restored.current === key) return;
     const frame = requestAnimationFrame(() => {
       const target = route.targetMessageId ? document.getElementById(`message-${route.targetMessageId}`) : null;
-      setSourceNotice(route.targetMessageId && !target && !route.restoreFocus ? t('app.sourceOutside') : '');
       // A cached page can be edited while its fresh view is loading. Once the
       // user starts writing or opens a dialog, delayed route restoration must
       // not move their focus or scroll back to the earlier reading position.
@@ -276,7 +321,9 @@ export default function App() {
         restored.current = key;
         return;
       }
-      if (target && !route.restoreFocus) target.scrollIntoView({ block: 'center' });
+      if (target && !route.restoreFocus) {
+        target.scrollIntoView({ block: 'center' });
+      }
       else if (main.current) main.current.scrollTop = route.restorePosition?.workspaceId === workspaceId
         ? route.restorePosition.value : readPosition(workspaceId, route.id);
       const origin = route.restoreFocus;
@@ -287,7 +334,7 @@ export default function App() {
       restored.current = key;
     });
     return () => cancelAnimationFrame(frame);
-  }, [view, loading, route.id, route.serial, route.targetMessageId, route.restoreFocus, route.restorePosition, workspaceId]);
+  }, [view, loading, route.id, route.serial, route.targetMessageId, route.restoreFocus, route.restorePosition, workspaceId, surface]);
 
   useEffect(() => {
     const preservePosition = () => {
@@ -551,7 +598,7 @@ export default function App() {
       const before = draft.text.slice(0, start);
       const after = draft.text.slice(end);
       const insertion = `${before && !/\s$/.test(before) ? ' ' : ''}${page.title}${after && !/^\s/.test(after) ? ' ' : ''}`;
-      changeDraft({ ...draft, text: before + insertion + after, references: [...draft.references.filter(reference => reference.targetPageId !== page.id), { targetPageId: page.id, label: page.title }] });
+      changeDraft({ ...draft, text: before + insertion + after, references: [...draft.references.filter(reference => reference.targetMessageId || reference.targetPageId !== page.id), { targetPageId: page.id, label: page.title }] });
       finishComposerDialog(before.length + insertion.length);
       return;
     }
@@ -592,9 +639,13 @@ export default function App() {
     } finally { setBusy(false); }
   };
 
-  const prepareArtifactHome = async (artifact: Artifact) => {
-    if (!bootstrap || !workspaceId || !view
-        || (route.id !== 'home' && artifact.pageId !== route.id)) {
+  const prepareArtifactHome = async (artifact: Artifact, reader?: AbortSignal) => {
+    // A Results reader owns a particular file independently of the chat
+    // underneath. Changing the result or leaving that reader cancels its handoff.
+    const allowed = reader ? surface === 'results' && !syncError && !reader.aborted
+      && bootstrap?.pages.some(p => p.id === artifact.pageId && p.kind === 'work')
+      : view && (route.id === 'home' || artifact.pageId === route.id);
+    if (!bootstrap || !workspaceId || !allowed) {
       throw new Error(t('library.referenceUnconfirmed'));
     }
     const sourceId = artifact.pageId;
@@ -603,10 +654,12 @@ export default function App() {
     const sourceTitle = bootstrap.pages.find(page => page.id === sourceId)?.title ?? sourceId;
     const homeKey = `${workspaceId}/home`;
     const before = readCurrentDraft(workspaceId, 'home', draftsRef.current[homeKey] ?? EMPTY_DRAFT);
-    if ((before.materials?.length ?? 0) >= 5) throw new Error(t('materials.selectionFull'));
+    if (before.pendingSend || pendingSends.current.has(homeKey)) throw new Error(t('room.wait'));
     // Existing native file version/reference contract: same World, no copy,
     // no model call, and no implicit message or action permission.
-    const response = await api.referenceMaterial('home', artifact, bootstrap);
+    const response = await api.referenceMaterial('home', artifact, bootstrap, reader);
+    if (reader && (reader.aborted || readSurface() !== 'results'
+      || currentRouteSerial.current !== sourceSerial || currentPage.current !== originPage)) return;
     if (response.workspaceId !== workspaceId || response.serviceInstanceId !== bootstrap.serviceInstanceId
       || response.material.pageId !== 'home' || response.material.sha256 !== artifact.sha256
       || response.material.path !== artifact.path || response.material.originArtifactPageId !== sourceId
@@ -618,6 +671,7 @@ export default function App() {
     // Read again after the native call: Home may have been edited in another
     // local route while the file version was being verified.
     const current = readCurrentDraft(workspaceId, 'home', draftsRef.current[homeKey] ?? EMPTY_DRAFT);
+    if (current.pendingSend || pendingSends.current.has(homeKey)) throw new Error(t('room.wait'));
     if ((current.materials?.length ?? 0) >= 5 && !current.materials?.some(item => item.id === response.material.id)) {
       throw new Error(t('materials.selectionFull'));
     }
@@ -636,13 +690,17 @@ export default function App() {
           : [...current.references, { targetPageId: sourceId, label: sourceTitle }],
         materials: [...(current.materials ?? []), { id: response.material.id, name: response.material.name }],
       };
-      const updated = { ...draftsRef.current, [homeKey]: next };
-      draftsRef.current = updated;
-      setDrafts(updated);
+      if (next.text.length > 32000 || next.references.length > 20) throw new Error(t('room.roomFull'));
       persistDraft('home', next);
+      draftsRef.current = { ...draftsRef.current, [homeKey]: next };
+    } else if (reader) {
+      draftsRef.current = { ...draftsRef.current, [homeKey]: current };
     }
+    setDrafts(draftsRef.current);
     // Never steal the user's focus if they navigated elsewhere during I/O.
-    if (originPage !== 'home' && currentPage.current === originPage && currentRouteSerial.current === sourceSerial) {
+    if (reader) {
+      showHomeDraft();
+    } else if (originPage !== 'home' && currentPage.current === originPage && currentRouteSerial.current === sourceSerial) {
       navigate('home', { pageId: sourceId });
     }
     setToast(t('library.artifactToHomeAdded'));
@@ -729,8 +787,74 @@ export default function App() {
     }
   };
 
+  const editDirection = (draft: Edit) => { setDeskOpen(false); setEditing(draft); };
+  const openSurface = (to: Surface) => {
+    setSidebarOpen(false);
+    if (to === surface) return;
+    pendingResult.current = null;
+    const url = new URL(location.href);
+    if (to === 'chat') url.searchParams.delete('view');
+    else url.searchParams.set('view', to);
+    history.pushState(history.state, '', url);
+    setSurface(to);
+  };
+  const preparedHome = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (preparedHome.current !== workspaceId || !workspaceId || route.id !== 'home'
+        || surface !== 'chat' || loading || view?.page.id !== 'home') return;
+    preparedHome.current = undefined;
+    input.current?.focus();
+    input.current?.scrollIntoView({block: 'center'});
+  }, [surface, workspaceId, route.id, loading, view?.page.id]);
+  const showHomeDraft = () => {
+    preparedHome.current = workspaceId;
+    if (route.id !== 'home') navigate('home');
+    else openSurface('chat');
+  };
+  const gather = (picks: Selection[]) => {
+    if (!workspaceId || !bootstrap || syncError) return t('dir.stale');
+    const key = workspaceId + '/home';
+    const current = readCurrentDraft(workspaceId, 'home', draftsRef.current[key] ?? EMPTY_DRAFT);
+    if (pendingSends.current.has(key) || current.pendingSend) return t('room.wait');
+    const references = [...current.references];
+    const lines = [t('room.quote')];
+    for (const pick of picks) {
+      const page = pages.find(p => p.id === pick.pageId && p.kind === 'work');
+      if (!page) return t('dir.stale');
+      const existing = references.find(r => r.targetPageId === page.id && r.targetMessageId === pick.reply.messageId);
+      let label = existing?.label ?? page.title;
+      // Labels are matched against rendered message text. Keep two sources
+      // distinct even when projects share a title or the draft has old links.
+      if (!existing) {
+        let number = 1;
+        while (references.some(r => r.label === label) || current.text.includes(label)) {
+          label = Array.from(page.title).slice(0, 146).join('') + ' · ' + (++number);
+        }
+        references.push({targetPageId: page.id, targetMessageId: pick.reply.messageId, label});
+      }
+      lines.push(label
+        + '\n' + pick.reply.text.split('\n').map(s => '> ' + s).join('\n') + (pick.reply.longer ? '…' : ''));
+    }
+    const text = [current.text, ...lines].filter(Boolean).join('\n\n');
+    if (text.length > 32000 || references.length > 20) return t('room.roomFull');
+    const next = { ...current, text, references };
+    draftsRef.current = { ...draftsRef.current, [key]: next };
+    setDrafts(draftsRef.current);
+    persistDraft('home', next);
+    showHomeDraft();
+    setToast(t('room.copied'));
+    return '';
+  };
+  const guidance = bootstrap?.directions?.find(d => d.pageIds.includes(route.id));
+  const desk = bootstrap && <DirectionDesk key={bootstrap.workspaceId + bootstrap.serviceInstanceId + route.id}
+    workspace={bootstrap} page={route.id} navigate={navigate} stale={Boolean(syncError)}
+    edit={editDirection} close={() => setDeskOpen(false)} />;
   return <div className={`app-shell ${sidebarHidden ? 'is-sidebar-collapsed' : ''}`}>
-    <Sidebar stale={Boolean(syncError)} bootstrap={bootstrap} sendingPages={sendingPages} sendErrors={sendErrors} activePageId={route.id} open={sidebarOpen} close={() => setSidebarOpen(false)} navigate={navigate} onSearch={() => openModal({ kind: 'picker', mode: 'search' })} onCreate={() => openModal({ kind: 'create' })} onSettings={() => openModal({ kind: 'settings' })} />
+    <Navigation surface={surface} ready={Boolean(bootstrap)} go={openSurface}
+      attention={!syncError && pages.some(p => p.status === 'error' || p.status === 'needs_attention')}
+      activity={() => { setModal(null); setSidebarOpen(false); setPulseOpen(true); }} />
+    <div className={'conversation-space' + (surface !== 'chat' && bootstrap ? ' is-away' : '')}>
+    <Sidebar onFiles={() => openModal({ kind: 'materials' })} onLearning={() => openModal({ kind: 'learning' })} stale={Boolean(syncError)} bootstrap={bootstrap} sendingPages={sendingPages} sendErrors={sendErrors} activePageId={route.id} open={sidebarOpen} close={() => setSidebarOpen(false)} navigate={navigate} onSearch={() => openModal({ kind: 'picker', mode: 'search' })} onCreate={() => openModal({ kind: 'create' })} onSettings={() => openModal({ kind: 'settings' })} />
     <div className="workspace">
       <header className="topbar">
         <button className="icon-button nav-toggle" aria-label={t('app.toggleNavigation')} onClick={() => { if (window.matchMedia('(max-width: 760px)').matches) setSidebarOpen(previous => !previous); else setSidebarHidden(previous => !previous); }}><Icon name="menu" size={20} /></button>
@@ -740,8 +864,12 @@ export default function App() {
             {crumb.id === route.id && crumb.id !== 'home' ? <span className="current-crumb" aria-current="page" title={pageTitle(crumb)}>{pageTitle(crumb)}</span> : <button className="crumb-ancestor" onClick={() => navigate(crumb.id)} title={pageTitle(crumb)}>{crumb.id === 'home' ? <Icon name="home" size={18} /> : null}<span>{pageTitle(crumb)}</span></button>}
           </Fragment>)}
         </nav>
-        <button className="text-button pulse-activity-trigger" onClick={() => { setModal(null); setSidebarOpen(false); setPulseOpen(true); }}>{t('pulse.title')}</button>
         {(route.id !== 'home' || Boolean(route.origin) || Boolean(route.samePageReturn)) ? <button className="text-button return-to-thread" onClick={goBack} aria-label={t('app.back')}><Icon name="back" size={16} /><span className="return-label-long">{t('app.back')}</span><span className="return-label-short">{t('app.backShort')}</span></button> : null}
+        <button className="icon-button desk-toggle" title={t(hideDesk ? 'dir.show' : 'dir.hide')}
+          aria-label={t(hideDesk ? 'dir.show' : 'dir.hide')} aria-expanded={!hideDesk} onClick={() => setHideDesk(!hideDesk)}>
+          <Icon name="panel" size={19} /></button>
+        <button className="icon-button desk-mobile" aria-label={t('dir.drawer')} onClick={() => setDeskOpen(true)}>
+          <Icon name="panel" size={20} /></button>
       </header>
       <main className="workspace-main" ref={main} onPointerDownCapture={recordInteraction}
         onFocusCapture={recordInteraction} onKeyDownCapture={recordInteraction} onWheelCapture={recordInteraction} onScroll={() => {
@@ -756,8 +884,8 @@ export default function App() {
         scrollTimer.current = window.setTimeout(() => savePosition(workspaceId, id, position), 120);
       }}>
         <div className="page-column">
-          <section className="page-heading">
-            {route.id === 'home' ? <><h1 tabIndex={-1}>{t('app.heading')}</h1><p className="page-subtitle">{t('app.subtitle')}</p></> : <>
+          <section className={`page-heading ${route.id === 'home' ? 'home-heading' : 'work-heading'}`}>
+            {route.id === 'home' ? <><h1 tabIndex={-1}>{t('app.heading')}</h1><p className="page-subtitle">{t('dir.homeHint')}</p></> : <>
               <h1 tabIndex={-1}><button className="editable-title" onClick={() => openModal({ kind: 'rename' })} title={t('app.rename')}>{view?.page.title ?? t('app.openingPage')}<Icon name="edit" size={21} /></button></h1>
               {sourcePage ? <p className="page-subtitle page-origin">{t('app.origin')} <SessionLink pageId={sourcePage.id} label={pageTitle(sourcePage)} navigate={navigate} targetMessageId={view?.page.sourceMessageId ?? undefined} /></p> : <p className="page-subtitle">{t('app.pageSubtitle')}</p>}
               {sourceExperience ? <p className="page-subtitle source-experience-state" role={sourceExperience.status === 'current' ? undefined : 'status'}>
@@ -768,9 +896,15 @@ export default function App() {
             {bootstrap?.example ? <p className="mobile-workspace-status">{t('settings.exampleWorkspace')}</p> : null}
             {activity ? <div className="page-activity" role="status" aria-atomic="true"><span className={`activity-indicator tone-${activity.tone}`}><span className="activity-dot" aria-hidden="true" />{t(activity.labelKey)}</span>{['attention', 'error'].includes(activity.tone) ? <p className="page-activity-detail">{t(activity.detailKey, activity.detailParams)}</p> : null}{canSendAgain ? <button type="button" className="secondary-button send-again" onClick={() => void sendAgain()}>{t('status.sendAgain')}</button> : null}</div> : null}
             {sourceNotice ? <p className="conversation-note source-notice" role="status">{sourceNotice}</p> : null}
+            {guidance && <button className="compact-direction" onClick={() => setDeskOpen(true)}>
+              <span>{t('dir.title')} · v{guidance.version} · {guidance.pageIds.length} {t('sidebar.pages')}</span>
+              <strong>{guidance.text}</strong><Icon name="chevron" size={17} /></button>}
             <PageUsage usage={view?.execution?.usage} />
           </section>
-          {route.id === 'home' && bootstrap ? <HomeContinuations pages={pages} workspaceId={bootstrap.workspaceId} serviceInstanceId={bootstrap.serviceInstanceId} readWorkspace={workspace.refreshBootstrap} navigate={navigate} /> : null}
+          {route.id === 'home' && bootstrap ? <HomeContinuations openLocalResult={(eventId, id, messageId) => {
+            navigate(id, { pageId: 'home' }, messageId);
+            pendingResult.current = { eventId, id, messageId, world: bootstrap.workspaceId, service: bootstrap.serviceInstanceId };
+          }} pages={pages} workspaceId={bootstrap.workspaceId} serviceInstanceId={bootstrap.serviceInstanceId} readWorkspace={workspace.refreshBootstrap} navigate={navigate} /> : null}
           {error ? <div className="error-notice" role="alert"><span>{error}</span><button disabled={isRefreshing} onClick={() => { setError(''); refreshWorkspace().catch(problem => setError(errorText(problem))); }}>{t('app.retry')}</button></div> : null}
           {sendError && !error ? <div className="error-notice" role="alert"><span>{sendError}</span><button disabled={isRefreshing} onClick={() => { setSendErrors(previous => ({ ...previous, [draftKey]: '' })); refreshWorkspace().catch(problem => setError(errorText(problem))); }}>{t('app.retry')}</button></div> : null}
           {syncError && !error && !sendError ? <div className="error-notice sync-notice" role="status"><span>{syncError}</span><button disabled={isRefreshing} onClick={() => refreshWorkspace().catch(() => {})}>{isRefreshing ? t('app.checkingUpdates') : t('app.refreshUpdates')}</button></div> : null}
@@ -781,7 +915,9 @@ export default function App() {
             onContinueWork={experience => openModal({ kind: 'create', fromExperience: experience })} /> : null}
           {view ? <PageArtifacts key={`artifacts-${workspaceId}/${route.id}`} view={view} onUseInHome={view.page.kind === 'work' ? prepareArtifactHome : undefined} onUseInWork={pages.some(page => page.kind === 'work' && page.id !== view.page.id) ? artifact => openModal({ kind: 'picker', mode: 'artifact', artifact }) : undefined} onCreateWork={artifact => openModal({ kind: 'create', artifact })} onChanged={() => refreshPage(view.page.id)} /> : null}
           {view?.page.kind === 'work' ? <CollaboratorChoices key={`${workspaceId}/${route.id}`} pageId={route.id} pages={pages} navigate={navigate} /> : null}
-          {view ? <Conversation view={view} pages={pages} navigate={navigate} onUseReportedFile={prepareArtifactHome} stale={Boolean(syncError)} onCreate={(message, sourceExcerpt, needsExactExcerpt) => openModal({ kind: 'create', message, sourceExcerpt, needsExactExcerpt })} onReference={message => openModal({ kind: 'picker', mode: 'reference', message })} onReturn={(message, selection, needsExactExcerpt) => openModal({ kind: 'return', message, content: selection, needsExactExcerpt, requestId: crypto.randomUUID() })} onTransfer={(message, excerpt) => openModal({ kind: 'transfer', message, excerpt, requestId: crypto.randomUUID() })} onSaveExample={bootstrap?.postureEnabled ? (message, content, needsExactExcerpt) => openModal({ kind: 'save-example', message, content, needsExactExcerpt }) : undefined} onResultFeedback={bootstrap?.postureEnabled ? (pageId, messageId, originMessageId) => openModal({ kind: 'learning', result: { pageId, messageId, originMessageId } }) : undefined} onHistory={beforeMessageId => openModal({ kind: 'history', beforeMessageId })} onFind={() => openModal({ kind: 'message-search' })} onMaterial={(materialId, pageId) => openModal({ kind: 'materials', materialId, pageId })} /> : loading ? <div className="loading-state" role="status"><span className="loading-dot" />{t('app.openingConversation')}</div> : null}
+          {view ? <Conversation targetMessageId={route.targetMessageId} onDirection={(text, messageId) => {
+            if (bootstrap) editDirection(draftFor(bootstrap, route.id, text, messageId));
+          }} view={view} pages={pages} navigate={navigate} onUseReportedFile={prepareArtifactHome} stale={Boolean(syncError)} onCreate={(message, sourceExcerpt, needsExactExcerpt) => openModal({ kind: 'create', message, sourceExcerpt, needsExactExcerpt })} onReference={message => openModal({ kind: 'picker', mode: 'reference', message })} onReturn={(message, selection, needsExactExcerpt) => openModal({ kind: 'return', message, content: selection, needsExactExcerpt, requestId: crypto.randomUUID() })} onTransfer={(message, excerpt) => openModal({ kind: 'transfer', message, excerpt, requestId: crypto.randomUUID() })} onSaveExample={bootstrap?.postureEnabled ? (message, content, needsExactExcerpt) => openModal({ kind: 'save-example', message, content, needsExactExcerpt }) : undefined} onResultFeedback={bootstrap?.postureEnabled ? (pageId, messageId, originMessageId) => openModal({ kind: 'learning', result: { pageId, messageId, originMessageId } }) : undefined} onHistory={beforeMessageId => openModal({ kind: 'history', beforeMessageId })} onFind={() => openModal({ kind: 'message-search' })} onMaterial={(materialId, pageId) => openModal({ kind: 'materials', materialId, pageId })} /> : loading ? <div className="loading-state" role="status"><span className="loading-dot" />{t('app.openingConversation')}</div> : null}
           {view?.tick?.status === 'running' && view.provider.configured ? <div className="tick-status" role="status">
             <span className="activity-indicator tone-active"><span className="activity-dot" aria-hidden="true" />{t('tick.running', { completed: view.tick.completed, target: view.tick.target })}</span>
             <button type="button" className="text-button" onClick={() => {
@@ -790,10 +926,31 @@ export default function App() {
                 .catch(problem => setSendErrors(previous => ({ ...previous, [draftKey]: errorText(problem) })));
             }}>{t('tick.stop')}</button>
           </div> : null}
+          {view?.page.kind === 'home' && !view.messages.length && pages.length === 1 && !draft.text && !draft.materials?.length && !draft.references.length && !loading ?
+            <section className="first-step">
+              <h2>{t('dir.start')}</h2>
+              {(['draft', 'plan'] as const).map(kind => <button type="button" key={kind}
+                onClick={() => {
+                  changeDraft({ ...draft, text: t(kind === 'draft' ? 'dir.draftText' : 'dir.planText') });
+                  input.current?.focus();
+                }}><Icon name={kind === 'draft' ? 'edit' : 'star'} size={18} />
+                <span>{t(kind === 'draft' ? 'dir.draft' : 'dir.plan')}</span><Icon name="chevron" size={15} /></button>)}
+              <button type="button" onClick={() => openModal({ kind: 'materials' })}>
+                <Icon name="books" size={18} /><span>{t('dir.reading')}</span><Icon name="chevron" size={15} /></button>
+            </section> : null}
           {view && workspaceId ? <Composer draft={draft} onPasteFiles={pasteFiles} pastingImage={pastingPages[draftKey] === true} draftSaveFailed={draftSaveFailures[draftKey] === true} retryDraftSave={() => persistDraft(route.id, draft)} changeDraft={changeDraft} send={sendMessage} busy={sending} inputRef={input} pageTitle={view.page.title} pageKind={view.page.kind} provider={view.provider} onSettings={() => openModal({ kind: 'settings' })} onMaterials={() => openModal({ kind: 'materials' })} onInspectMaterial={materialId => openModal({ kind: 'materials', materialId, pageId: route.id })} onLink={() => { composerSelection.current = { start: input.current?.selectionStart ?? draft.text.length, end: input.current?.selectionEnd ?? draft.text.length }; openModal({ kind: 'picker', mode: 'compose' }); }} /> : null}
         </div>
       </main>
     </div>
+    {!hideDesk && !deskOpen && <aside className="desk" aria-label={t('dir.title')}>{desk}</aside>}
+    </div>
+    {surface !== 'chat' && bootstrap && <Workroom workspace={bootstrap} shelf={shelf}
+      key={bootstrap.workspaceId + bootstrap.serviceInstanceId + surface} surface={surface}
+      navigate={navigate} edit={editDirection} stale={Boolean(syncError)}
+      create={() => openModal({kind:'create'})} gather={gather} attach={prepareArtifactHome}/>}
+    {deskOpen && <Dialog className="desk-sheet" title={t('dir.title')} onClose={() => setDeskOpen(false)}>{desk}</Dialog>}
+    {editing && bootstrap && <DirectionEditor workspace={bootstrap} draft={editing} close={() => setEditing(null)}
+      refresh={() => workspace.refreshBootstrap()} saved={() => { setEditing(null); setToast(t('dir.saved')); }} />}
     {pulseOpen && bootstrap ? <PulseActivity pageId={route.id} pages={pages}
       workspaceId={bootstrap.workspaceId} serviceInstanceId={bootstrap.serviceInstanceId}
       navigate={navigate} onChanged={() => { void refreshWorkspace().catch(() => {}); }}

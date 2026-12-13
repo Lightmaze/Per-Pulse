@@ -348,6 +348,9 @@ jobs:
           # actual browser without an apt mirror transaction (as in verify).
           node "$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright/cli.js" install chromium
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python PER_PULSE_JOURNEY_SCREENSHOTS="$RUNNER_TEMP/per-pulse-journey-screenshots" node tests/browser/learning_artifact_flow.mjs
+      - name: Verify shared direction, concurrent edits and Results in Chromium
+        run: |
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python PER_PULSE_QA_OUTPUT="$RUNNER_TEMP/per-pulse-journey-screenshots/results" node tests/browser/direction_flow.mjs
       - name: Verify autonomous first departure and restart in Chromium
         run: |
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright" PER_PULSE_PYTHON=python PER_PULSE_AUTONOMOUS_SCREENSHOTS="$RUNNER_TEMP/per-pulse-journey-screenshots/autonomous" node tests/browser/autonomous_practice_flow.mjs
