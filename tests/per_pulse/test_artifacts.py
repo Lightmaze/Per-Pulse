@@ -589,13 +589,14 @@ def test_undo_receipt_recovery_keeps_native_workspace_boundary(tmp_path, monkeyp
         assert item["actionId"] == action_id
         assert target.read_text(encoding="utf-8") == after
 
-        # The already-restored version is recognized on a genuine workspace
-        # path, including the absence of an originally new file.
+        # The matching pre-image alone does not prove an Undo happened.
         if preexisting:
             target.write_text(before, encoding="utf-8", newline="")
         else:
             target.unlink()
-        assert pages.artifacts._has_before_image(item)
+        unproved = client.post(f"/api/pages/{work}/artifacts/{action_id}/undo", json={})
+        assert unproved.status_code == 409, unproved.text
+        assert not pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
         target.write_text(after, encoding="utf-8", newline="")
 
         external = tmp_path / "outside-workspace"
@@ -606,7 +607,6 @@ def test_undo_receipt_recovery_keeps_native_workspace_boundary(tmp_path, monkeyp
         workspace.rename(displaced)
         try:
             workspace.symlink_to(external, target_is_directory=True)
-            assert not pages.artifacts._has_before_image(item)
             with monkeypatch.context() as injected:
                 def digest_conflict(*_args, **_kwargs):
                     raise WorkspaceDigestConflict("Simulated lost Undo receipt")
@@ -1341,6 +1341,7 @@ def test_file_changed_during_new_work_preparation_does_not_leave_empty_front(tmp
     (None, ("Later report.\n", "Original report.\n")),
     (None, ("Original report.\n",)),
     ("User draft.\n", ("Later report.\n", "Original report.\n")),
+    ("User draft.\n", ("User draft.\n",)),
 ])
 def test_undo_cannot_remove_a_later_independent_same_digest_effect(
         tmp_path, monkeypatch, initial, later_versions):
@@ -1403,3 +1404,43 @@ def test_undo_cannot_remove_a_later_independent_same_digest_effect(
             else:
                 assert target.read_bytes() == previous.encode("utf-8")
     assert len(requests) == request_count
+
+
+def test_interrupted_same_content_undo_does_not_release_an_older_effect(tmp_path, monkeypatch):
+    """An inverse effect without its commit receipt never authorizes another Undo."""
+    from pulse_harness.adapters import workspace as adapter
+
+    content = "Independent report.\n"
+    requests = []
+    factory = _factory(monkeypatch, {
+        "FIRST_WRITE": {"path": "shared.txt", "expected_digest": None, "content": content},
+        "LATER_WRITE": {"path": "shared.txt", "expected_digest": _sha(content), "content": content},
+    }, requests)
+    target = tmp_path / "workspace" / "shared.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        first = _page(client, "FIRST_WRITE")
+        first_action = _approve(pages.execution, first)
+        later = _page(client, "LATER_WRITE")
+        later_action = _approve(pages.execution, later)
+        atomic_write = adapter._atomic_write_bytes
+
+        def lose_commit(path, data):
+            if path.name == "metadata.json" and json.loads(data).get("restore_state") == "committed":
+                raise OSError("injected interruption before inverse receipt")
+            return atomic_write(path, data)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(adapter, "_atomic_write_bytes", lose_commit)
+            interrupted = client.post(f"/api/pages/{later}/artifacts/{later_action}/undo", json={})
+        assert interrupted.status_code == 500, interrupted.text
+        assert interrupted.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert target.read_bytes() == content.encode("utf-8")
+
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        for work, action in ((later, later_action), (first, first_action)):
+            refused = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+            assert refused.status_code == 500, refused.text
+            assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
+            assert not client.app.state.pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
+            assert target.read_bytes() == content.encode("utf-8")
