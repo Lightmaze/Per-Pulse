@@ -1335,3 +1335,71 @@ def test_file_changed_during_new_work_preparation_does_not_leave_empty_front(tmp
         ) == []
     with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
         assert {row["id"] for row in client.app.state.pages.runtime.list_task_fronts()} == before
+
+
+@pytest.mark.parametrize("initial,later_versions", [
+    (None, ("Later report.\n", "Original report.\n")),
+    (None, ("Original report.\n",)),
+    ("User draft.\n", ("Later report.\n", "Original report.\n")),
+])
+def test_undo_cannot_remove_a_later_independent_same_digest_effect(
+        tmp_path, monkeypatch, initial, later_versions):
+    """The original Work is not the owner of a later independent write.
+
+    Real native approvals, checkpoint effects, API, files and cold restarts;
+    model tool choices are explicitly synthetic.
+    """
+    original = "Original report.\n"
+    versions = (original, *later_versions)
+    requests = []
+    plans = {}
+    previous = initial
+    for index, content in enumerate(versions):
+        plans[f"IDENTITY_WRITE_{index}"] = {
+            "path": "shared-result.txt",
+            "expected_digest": _sha(previous) if previous is not None else None,
+            "content": content,
+        }
+        previous = content
+    factory = _factory(monkeypatch, plans, requests)
+    target = tmp_path / "workspace" / "shared-result.txt"
+    actions = []
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        if initial is not None:
+            target.write_bytes(initial.encode("utf-8"))
+        pages = client.app.state.pages
+        for index, content in enumerate(versions):
+            work = _page(client, f"IDENTITY_WRITE_{index}")
+            action = _approve(pages.execution, work)
+            receipt, = pages.artifacts.snapshot(work)["artifacts"]
+            assert receipt["actionId"] == action
+            assert receipt["sha256"] == _sha(content)
+            assert target.read_bytes() == content.encode("utf-8")
+            actions.append((work, action))
+        assert len({action for _, action in actions}) == len(versions)
+
+    request_count = len(requests)
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        work, action = actions[0]
+        blocked = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+        # Check bytes first: a 200 or an error response must not destroy B's file.
+        assert target.is_file(), blocked.text
+        assert target.read_bytes() == versions[-1].encode("utf-8"), blocked.text
+        assert blocked.status_code == 409, blocked.text
+        assert not client.app.state.pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
+        later_work, later_action = actions[-1]
+        assert client.get(f"/api/pages/{later_work}/artifacts/{later_action}/download").content == versions[-1].encode("utf-8")
+
+    # A legitimate reverse-order Undo remains possible across each restart.
+    for index in reversed(range(len(actions))):
+        work, action = actions[index]
+        with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+            restored = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["artifact"]["undone"]
+            previous = versions[index - 1] if index else initial
+            if previous is None:
+                assert not target.exists()
+            else:
+                assert target.read_bytes() == previous.encode("utf-8")
+    assert len(requests) == request_count
