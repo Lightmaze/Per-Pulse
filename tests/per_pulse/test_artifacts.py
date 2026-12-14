@@ -1435,7 +1435,8 @@ def test_interrupted_same_content_undo_does_not_release_an_older_effect(tmp_path
             assert not client.app.state.pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
             assert target.read_bytes() == content.encode("utf-8")
 
-def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("receipt", ["pending", "missing", "invalid_json", "foreign_identity", "invalid_state"])
+def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch, receipt):
     """Unconfirmed inverse effects preserve history, not current file attribution."""
     from pulse_harness.adapters import workspace as adapter
 
@@ -1453,6 +1454,11 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         later = _page(client, "LATER_WRITE")
         action = _approve(pages.execution, later)
         receiver = _page(client, "Use the later report.")
+        # Creating a Work starts its initial turn asynchronously. Settle that
+        # legitimate turn before closing the World, so a restart does not
+        # race the negative source checks with unrelated pending work.
+        receiver_turn = _wait(pages.execution, receiver, lambda view:
+            view["turnId"] is not None and view["status"] == "idle")["turnId"]
         artifact, = pages.artifacts.snapshot(later)["artifacts"]
         identity = {
             "X-Per-Pulse-World": pages.runtime.world_id,
@@ -1487,10 +1493,31 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "pending"
         assert target.read_bytes() == content.encode()
 
+    settled_requests = len(requests)
+
+    # Losing or damaging the only inverse receipt must not turn uncertainty
+    # into a verified current origin. The original file bytes are unchanged.
+    if receipt == "missing":
+        checkpoint.unlink()
+    elif receipt == "invalid_json":
+        checkpoint.write_bytes(b"{")
+    elif receipt != "pending":
+        metadata = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if receipt == "foreign_identity":
+            metadata["authority_digest"] = "0" * 64
+        else:
+            metadata["restore_state"] = "unknown"
+        checkpoint.write_text(json.dumps(metadata), encoding="utf-8")
+    saved_receipt = checkpoint.read_bytes() if checkpoint.exists() else None
+
     # The inverse may have run although the same bytes are still present.
     # Do not mark the historical action undone or reapply the physical effect.
-    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
         pages = client.app.state.pages
+        assert pages.execution.snapshot(receiver)["turnId"] == receiver_turn
+        assert pages.execution.snapshot(receiver)["status"] == "idle"
+        assert len(requests) == settled_requests
+        assert not pages.runtime.kernel_service._runtimes
         original, = pages.artifacts.snapshot(later)["artifacts"]
         assert original["id"] == action and not original["undone"]
         identity = {
@@ -1500,7 +1527,8 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         for suffix in ("", "/download"):
             refused = client.get(f"/api/pages/{later}/artifacts/{action}{suffix}")
             assert refused.status_code == 409, refused.text
-            assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
+            expected = "artifact_undo_uncertain" if receipt == "pending" else "artifact_origin_unavailable"
+            assert refused.json()["error"]["code"] == expected
             assert content not in refused.text
             material = client.get(f"/api/pages/{receiver}/materials/{linked_id}{suffix}",
                                   headers=identity)
@@ -1510,6 +1538,23 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         new_ref = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json=source)
         assert new_ref.status_code == 409, new_ref.text
         assert new_ref.json()["error"]["code"] == "material_artifact_unavailable"
+        before_requests = len(requests)
+        refused_send = client.post(f"/api/pages/{receiver}/messages", headers=identity, json={
+            "content": "Continue with the unverified source.", "materials": [linked_id],
+        })
+        assert refused_send.status_code == 409, refused_send.text
+        assert refused_send.json()["error"]["code"] == "material_unavailable"
+        before_fronts = {row["id"] for row in pages.runtime.list_task_fronts()}
+        refused_work = client.post("/api/pages", json={
+            "title": "Continue the unverified result", "instruction": "Inspect this source.",
+            "sourcePageId": later,
+            "sourceArtifact": {"id": action, "pageId": later,
+                               "path": artifact["path"], "sha256": artifact["sha256"]},
+        })
+        assert refused_work.status_code == 409, refused_work.text
+        assert {row["id"] for row in pages.runtime.list_task_fronts()} == before_fronts
+        assert len(requests) == before_requests
+
         # The owner may still explicitly use the current workspace bytes
         # without making the unconfirmed producing-action claim.
         plain = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json={
@@ -1525,11 +1570,30 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         assert downloaded.status_code == 200, downloaded.text
         assert downloaded.content == content.encode()
         retry = client.post(f"/api/pages/{later}/artifacts/{action}/undo", json={})
-        assert retry.status_code == 500, retry.text
-        assert retry.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert retry.status_code == (500 if receipt == "pending" else 409), retry.text
+        assert retry.json()["error"]["code"] == (
+            "artifact_undo_uncertain" if receipt == "pending" else "artifact_undo_unavailable"
+        )
         assert target.read_bytes() == content.encode()
-        assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "pending"
+        assert (checkpoint.read_bytes() if checkpoint.exists() else None) == saved_receipt
+        assert len(requests) == settled_requests
         assert not pages.runtime.kernel_service._runtimes
+
+        # The rejected source must not prevent the owner from continuing the
+        # same Work with an explicitly selected current file.
+        sent = client.post(f"/api/pages/{receiver}/messages", headers=identity, json={
+            "content": "Continue using the current workspace file.",
+            "materials": [plain_material["id"]],
+        })
+        assert sent.status_code == 202, sent.text
+        assert sent.json()["view"]["messages"][-1]["materials"] == [plain_material]
+        _wait(pages.execution, receiver, lambda view:
+            view["turnId"] != receiver_turn and view["turnId"] is not None
+            and view["status"] == "idle")
+        assert len(requests) > settled_requests
+        assert "Continue using the current workspace file." in json.dumps(requests[-1]["messages"])
+        assert target.read_bytes() == content.encode()
+        assert (checkpoint.read_bytes() if checkpoint.exists() else None) == saved_receipt
 
 
 @pytest.mark.parametrize("initial", [None, "Owner's draft.\n"])

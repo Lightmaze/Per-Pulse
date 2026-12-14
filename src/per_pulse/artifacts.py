@@ -282,6 +282,12 @@ class PageArtifacts:
                 "Undo may not have finished. Inspect the workspace file and choose a current source.",
                 409,
             )
+        if require_resolved_origin and undo_state == "unavailable":
+            raise ArtifactError(
+                "artifact_origin_unavailable",
+                "The original file receipt cannot be verified. Choose the current workspace file instead.",
+                409,
+            )
         return item, action
 
     def undo(self, page_id: str, artifact_id: str) -> dict:

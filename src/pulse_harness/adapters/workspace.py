@@ -205,13 +205,16 @@ def checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str
     A crash after sealing the restore receipt but before publishing its event
     or updating the page projection must not make an undone source current.
     Only the original successful action's exact sealed checkpoint qualifies.
+    ``None`` means no inverse is recorded on a verified checkpoint (or the
+    action is not a successful mutation). ``unavailable`` means that the
+    checkpoint cannot establish the current origin, not that Undo occurred.
     """
     if action.status is not ActionStatus.SUCCEEDED or action.tool_name != "mutate_file":
         return None
     result = action.result if isinstance(action.result, Mapping) else {}
     output = result.get("output", result)
     if not isinstance(output, Mapping):
-        return None
+        return "unavailable"
     checkpoint_id = output.get("checkpoint_id")
     provenance = output.get("workspace_provenance")
     authority = output.get("authority_digest")
@@ -221,15 +224,15 @@ def checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str
             or not isinstance(provenance.get("workspace_digest"), str)
             or _HEX_DIGEST.fullmatch(provenance["workspace_digest"]) is None
             or not isinstance(authority, str) or _HEX_DIGEST.fullmatch(authority) is None):
-        return None
+        return "unavailable"
     path = Path(checkpoint_root) / checkpoint_id / "metadata.json"
     try:
         _reject_reparse_ancestors(path)
         if _is_reparse(path) or not path.is_file():
-            return None
+            return "unavailable"
         metadata = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, WorkspaceValidationError):
-        return None
+        return "unavailable"
     if not isinstance(metadata, Mapping) or not all(
         metadata.get(key) == value for key, value in {
             "format": "pulse-harness-workspace.v1",
@@ -245,9 +248,9 @@ def checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str
             "after_digest": output.get("after_digest"),
         }.items()
     ):
-        return None
+        return "unavailable"
     state = metadata.get("restore_state")
-    return state if state in ("pending", "committed") else None
+    return state if state in (None, "pending", "committed") else "unavailable"
 
 
 def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) -> bool:
