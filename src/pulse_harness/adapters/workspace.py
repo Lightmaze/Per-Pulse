@@ -50,6 +50,7 @@ from .document_text import MAX_PDF_BYTES, DocumentTextError, is_pdf_path, read_p
 from .resources import workspace_write_resource
 from ..core.changes import ChangePreview
 from ..core.contracts import (
+    ActionRecord,
     ActionStatus,
     ChangeRecord,
     CheckpointRecord,
@@ -196,6 +197,55 @@ def _is_reparse(path: Path) -> bool:
     if stat.S_ISLNK(info.st_mode):
         return True
     return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) -> bool:
+    """Observe the native inverse receipt without replaying a file effect.
+
+    A crash after sealing the restore receipt but before publishing its event
+    or updating the page projection must not make an undone source current.
+    Only the original successful action's exact sealed checkpoint qualifies.
+    """
+    if action.status is not ActionStatus.SUCCEEDED or action.tool_name != "mutate_file":
+        return False
+    result = action.result if isinstance(action.result, Mapping) else {}
+    output = result.get("output", result)
+    if not isinstance(output, Mapping):
+        return False
+    checkpoint_id = output.get("checkpoint_id")
+    provenance = output.get("workspace_provenance")
+    authority = output.get("authority_digest")
+    if (not isinstance(checkpoint_id, str) or _CHECKPOINT_ID.fullmatch(checkpoint_id) is None
+            or not isinstance(provenance, Mapping)
+            or provenance.get("adapter") != "pulse_harness.workspace.v1"
+            or not isinstance(provenance.get("workspace_digest"), str)
+            or _HEX_DIGEST.fullmatch(provenance["workspace_digest"]) is None
+            or not isinstance(authority, str) or _HEX_DIGEST.fullmatch(authority) is None):
+        return False
+    path = Path(checkpoint_root) / checkpoint_id / "metadata.json"
+    try:
+        _reject_reparse_ancestors(path)
+        if _is_reparse(path) or not path.is_file():
+            return False
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, WorkspaceValidationError):
+        return False
+    return isinstance(metadata, Mapping) and all(
+        metadata.get(key) == value for key, value in {
+            "format": "pulse-harness-workspace.v1",
+            "state": "sealed",
+            "restore_state": "committed",
+            "checkpoint_id": checkpoint_id,
+            "action_request_id": action.action_request_id,
+            "operation_id": action.operation_id,
+            "scope_digest": action.scope.digest,
+            "authority_digest": authority,
+            "workspace_provenance": provenance["workspace_digest"],
+            "path": output.get("path"),
+            "before_digest": output.get("before_digest"),
+            "after_digest": output.get("after_digest"),
+        }.items()
+    )
 
 
 def _is_within(path: Path, root: Path) -> bool:
