@@ -1464,7 +1464,13 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         assert linked.status_code == 201, linked.text
         linked_id = linked.json()["material"]["id"]
         assert client.get(f"/api/pages/{later}/artifacts/{action}").json()["content"] == content
-        assert client.get(f"/api/pages/{receiver}/materials/{linked_id}/download").content == content.encode()
+        preview = client.get(f"/api/pages/{receiver}/materials/{linked_id}")
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["content"] == content
+        downloaded = client.get(f"/api/pages/{receiver}/materials/{linked_id}/download",
+                                headers=identity)
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == content.encode()
         atomic_write = adapter._atomic_write_bytes
 
         def lose_commit(path, data):
@@ -1476,6 +1482,7 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
             injected.setattr(adapter, "_atomic_write_bytes", lose_commit)
             refused = client.post(f"/api/pages/{later}/artifacts/{action}/undo", json={})
         assert refused.status_code == 500, refused.text
+        assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
         checkpoint = pages.execution._kernel.checkpoint_root / artifact["checkpointId"] / "metadata.json"
         assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "pending"
         assert target.read_bytes() == content.encode()
@@ -1486,19 +1493,23 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         pages = client.app.state.pages
         original, = pages.artifacts.snapshot(later)["artifacts"]
         assert original["id"] == action and not original["undone"]
+        identity = {
+            "X-Per-Pulse-World": pages.runtime.world_id,
+            "X-Per-Pulse-Service-Instance": pages.service_instance_id,
+        }
         for suffix in ("", "/download"):
             refused = client.get(f"/api/pages/{later}/artifacts/{action}{suffix}")
             assert refused.status_code == 409, refused.text
             assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
             assert content not in refused.text
-            material = client.get(f"/api/pages/{receiver}/materials/{linked_id}{suffix}")
+            material = client.get(f"/api/pages/{receiver}/materials/{linked_id}{suffix}",
+                                  headers=identity)
             assert material.status_code == 409, material.text
-        identity = {
-            "X-Per-Pulse-World": pages.runtime.world_id,
-            "X-Per-Pulse-Service-Instance": pages.service_instance_id,
-        }
+            assert material.json()["error"]["code"] == "material_unavailable"
+            assert content not in material.text
         new_ref = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json=source)
         assert new_ref.status_code == 409, new_ref.text
+        assert new_ref.json()["error"]["code"] == "material_artifact_unavailable"
         # The owner may still explicitly use the current workspace bytes
         # without making the unconfirmed producing-action claim.
         plain = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json={
@@ -1507,11 +1518,15 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         assert plain.status_code == 201, plain.text
         plain_material = plain.json()["material"]
         assert not plain_material.get("originArtifactId")
-        assert client.get(
-            f"/api/pages/{receiver}/materials/{plain_material['id']}/download"
-        ).content == content.encode()
+        downloaded = client.get(
+            f"/api/pages/{receiver}/materials/{plain_material['id']}/download",
+            headers=identity,
+        )
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == content.encode()
         retry = client.post(f"/api/pages/{later}/artifacts/{action}/undo", json={})
         assert retry.status_code == 500, retry.text
+        assert retry.json()["error"]["code"] == "artifact_undo_uncertain"
         assert target.read_bytes() == content.encode()
         assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "pending"
         assert not pages.runtime.kernel_service._runtimes
