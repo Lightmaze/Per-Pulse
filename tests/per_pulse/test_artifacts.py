@@ -1560,3 +1560,55 @@ def test_committed_undo_with_lost_event_cannot_revive_a_work_source(tmp_path, mo
         assert target.read_text(encoding="utf-8") == content
         assert not pages.runtime.kernel_service._runtimes
 
+@pytest.mark.parametrize("corrupt_key", [None, "path", "scope_digest", "authority_digest", "before_digest", "after_digest"])
+def test_older_undo_requires_exact_later_inverse_receipt(tmp_path, monkeypatch, corrupt_key):
+    """A lost event may be recovered from exact evidence, never a damaged receipt."""
+    content = "Independent report.\n"
+    factory = _factory(monkeypatch, {
+        "FIRST_WRITE": {"path": "shared.txt", "expected_digest": None, "content": content},
+        "LATER_WRITE": {"path": "shared.txt", "expected_digest": _sha(content), "content": content},
+    }, [])
+    target = tmp_path / "workspace" / "shared.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        first = _page(client, "FIRST_WRITE")
+        first_action = _approve(pages.execution, first)
+        later = _page(client, "LATER_WRITE")
+        later_action = _approve(pages.execution, later)
+        artifact, = pages.artifacts.snapshot(later)["artifacts"]
+        kernel = pages.execution._kernel
+        store = kernel.store
+        original_append = store.append_event
+
+        def lose_restore_event(draft, *args, **kwargs):
+            if draft.event_type == "checkpoint.restored":
+                raise OSError("Injected interruption after the inverse receipt")
+            return original_append(draft, *args, **kwargs)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(store, "append_event", lose_restore_event)
+            interrupted = client.post(f"/api/pages/{later}/artifacts/{later_action}/undo", json={})
+        assert interrupted.status_code == 500, interrupted.text
+        assert interrupted.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert target.read_bytes() == content.encode("utf-8")
+        checkpoint = kernel.checkpoint_root / artifact["checkpointId"] / "metadata.json"
+        metadata = json.loads(checkpoint.read_text(encoding="utf-8"))
+        assert metadata["restore_state"] == "committed"
+
+    if corrupt_key is not None:
+        metadata[corrupt_key] = "another.txt" if corrupt_key == "path" else "0" * 64
+        checkpoint.write_text(json.dumps(metadata), encoding="utf-8")
+    receipt_bytes = checkpoint.read_bytes()
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        restored = client.post(f"/api/pages/{first}/artifacts/{first_action}/undo", json={})
+        if corrupt_key is None:
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["artifact"]["undone"]
+            assert not target.exists()
+        else:
+            assert restored.status_code == 409, restored.text
+            assert restored.json()["error"]["code"] == "artifact_version_changed"
+            assert target.read_bytes() == content.encode("utf-8")
+            assert not pages.artifacts.snapshot(first)["artifacts"][0]["undone"]
+        assert checkpoint.read_bytes() == receipt_bytes
