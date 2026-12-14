@@ -6,6 +6,7 @@ capability evidence describes this implementation, not a tested remote model.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
@@ -608,6 +609,14 @@ class ChatHTTPModelAdapter:
         body: dict[str, Any] = {"model": self.config.model, "messages": messages,
             "stream": True, token_field: self.config.max_output_tokens,
             "stream_options": {"include_usage": True}}
+        if (profile == "openrouter"
+                and self.config.endpoint.rstrip("/") == "https://openrouter.ai/api/v1/chat/completions"):
+            # OpenRouter's explicit session key preserves provider affinity
+            # even when a checkpoint changes the opening messages. Use the
+            # durable conversation, not its current turn, owner or epoch.
+            # Keep raw local identities out of the provider's routing field.
+            identity = _json([*request.scope.session_key, self.config.model])
+            body["session_id"] = "per-pulse-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
         if request.tools:
             body["tools"] = []
             for tool in request.tools:
