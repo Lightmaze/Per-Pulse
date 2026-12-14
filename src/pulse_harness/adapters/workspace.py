@@ -199,7 +199,7 @@ def _is_reparse(path: Path) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str | None:
+def checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str | None:
     """Observe the native inverse receipt without replaying a file effect.
 
     A crash after sealing the restore receipt but before publishing its event
@@ -252,7 +252,7 @@ def _checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> st
 
 def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) -> bool:
     """Return whether this exact successful action has a sealed inverse receipt."""
-    return _checkpoint_restore_state(checkpoint_root, action) == "committed"
+    return checkpoint_restore_state(checkpoint_root, action) == "committed"
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -1225,7 +1225,7 @@ class StructuredWorkspaceToolProvider:
             # checkpoint ID alone cannot authorize an older physical Undo.
             later_action = effect["action"]
             if later_action.operation_id == effect["operation_id"]:
-                restore_state = _checkpoint_restore_state(self.checkpoint_root, later_action)
+                restore_state = checkpoint_restore_state(self.checkpoint_root, later_action)
                 if restore_state == "committed":
                     continue
                 if restore_state == "pending":
