@@ -1454,6 +1454,11 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         later = _page(client, "LATER_WRITE")
         action = _approve(pages.execution, later)
         receiver = _page(client, "Use the later report.")
+        # Creating a Work starts its initial turn asynchronously. Settle that
+        # legitimate turn before closing the World, so a restart does not
+        # race the negative source checks with unrelated pending work.
+        receiver_turn = _wait(pages.execution, receiver, lambda view:
+            view["turnId"] is not None and view["status"] == "idle")["turnId"]
         artifact, = pages.artifacts.snapshot(later)["artifacts"]
         identity = {
             "X-Per-Pulse-World": pages.runtime.world_id,
@@ -1488,6 +1493,8 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "pending"
         assert target.read_bytes() == content.encode()
 
+    settled_requests = len(requests)
+
     # Losing or damaging the only inverse receipt must not turn uncertainty
     # into a verified current origin. The original file bytes are unchanged.
     if receipt == "missing":
@@ -1507,6 +1514,10 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
     # Do not mark the historical action undone or reapply the physical effect.
     with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
         pages = client.app.state.pages
+        assert pages.execution.snapshot(receiver)["turnId"] == receiver_turn
+        assert pages.execution.snapshot(receiver)["status"] == "idle"
+        assert len(requests) == settled_requests
+        assert not pages.runtime.kernel_service._runtimes
         original, = pages.artifacts.snapshot(later)["artifacts"]
         assert original["id"] == action and not original["undone"]
         identity = {
@@ -1565,7 +1576,24 @@ def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch
         )
         assert target.read_bytes() == content.encode()
         assert (checkpoint.read_bytes() if checkpoint.exists() else None) == saved_receipt
+        assert len(requests) == settled_requests
         assert not pages.runtime.kernel_service._runtimes
+
+        # The rejected source must not prevent the owner from continuing the
+        # same Work with an explicitly selected current file.
+        sent = client.post(f"/api/pages/{receiver}/messages", headers=identity, json={
+            "content": "Continue using the current workspace file.",
+            "materials": [plain_material["id"]],
+        })
+        assert sent.status_code == 202, sent.text
+        assert sent.json()["view"]["messages"][-1]["materials"] == [plain_material]
+        _wait(pages.execution, receiver, lambda view:
+            view["turnId"] != receiver_turn and view["turnId"] is not None
+            and view["status"] == "idle")
+        assert len(requests) > settled_requests
+        assert "Continue using the current workspace file." in json.dumps(requests[-1]["messages"])
+        assert target.read_bytes() == content.encode()
+        assert (checkpoint.read_bytes() if checkpoint.exists() else None) == saved_receipt
 
 
 @pytest.mark.parametrize("initial", [None, "Owner's draft.\n"])
