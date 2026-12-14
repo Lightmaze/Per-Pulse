@@ -1498,3 +1498,65 @@ def test_undo_preserves_an_external_replacement_during_pending_receipt(
         else:
             assert target.read_bytes() == initial.encode("utf-8")
 
+
+def test_committed_undo_with_lost_event_cannot_revive_a_work_source(tmp_path, monkeypatch):
+    """The sealed inverse receipt remains authoritative after interrupted delivery."""
+    content = "A report with its original Work source.\n"
+    factory = _factory(monkeypatch, {
+        "WRITE_REPORT": {"path": "report.md", "expected_digest": None, "content": content},
+    }, [])
+    target = tmp_path / "workspace" / "report.md"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        producer = _page(client, "WRITE_REPORT")
+        action_id = _approve(pages.execution, producer)
+        artifact, = pages.artifacts.snapshot(producer)["artifacts"]
+        receiver = _page(client, "Continue using the report.")
+        identity = {
+            "X-Per-Pulse-World": pages.runtime.world_id,
+            "X-Per-Pulse-Service-Instance": pages.service_instance_id,
+        }
+        linked = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json={
+            "path": artifact["path"], "sha256": artifact["sha256"],
+            "sourcePageId": producer, "sourceArtifactId": action_id,
+        })
+        assert linked.status_code == 201, linked.text
+        linked_id = linked.json()["material"]["id"]
+        assert target.read_text(encoding="utf-8") == content
+        kernel = pages.execution._kernel
+        store = kernel.store
+        original_append = store.append_event
+
+        def lose_restore_event(draft, *args, **kwargs):
+            if draft.event_type == "checkpoint.restored":
+                raise OSError("Injected interruption after sealing the inverse receipt")
+            return original_append(draft, *args, **kwargs)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(store, "append_event", lose_restore_event)
+            result = client.post(f"/api/pages/{producer}/artifacts/{action_id}/undo", json={})
+        assert result.status_code == 500, result.text
+        assert result.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert not target.exists()
+        checkpoint = kernel.checkpoint_root / artifact["checkpointId"] / "metadata.json"
+        assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "committed"
+
+    # A new, independent file contains identical bytes, but it cannot revive
+    # the withdrawn Work attribution or a material that relied on it.
+    target.write_text(content, encoding="utf-8", newline="")
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        listed, = pages.artifacts.snapshot(producer)["artifacts"]
+        assert listed["undone"]
+        preview = client.get(f"/api/pages/{producer}/artifacts/{action_id}")
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["reason"] == "artifact_undone"
+        assert client.get(f"/api/pages/{producer}/artifacts/{action_id}/download").status_code == 409
+        assert client.get(f"/api/pages/{receiver}/materials/{linked_id}").status_code == 409
+        assert client.get(f"/api/pages/{receiver}/materials/{linked_id}/download").status_code == 409
+        retry = client.post(f"/api/pages/{producer}/artifacts/{action_id}/undo", json={})
+        assert retry.status_code == 409, retry.text
+        assert retry.json()["error"]["code"] == "artifact_already_undone"
+        assert target.read_text(encoding="utf-8") == content
+        assert not pages.runtime.kernel_service._runtimes
+

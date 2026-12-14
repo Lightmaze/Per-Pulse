@@ -27,6 +27,7 @@ from typing import Any
 
 from pulse_harness.adapters.workspace import (
     WorkspaceAuthorityError, WorkspaceDigestConflict, WorkspaceEffectUncertain,
+    checkpoint_restore_committed,
 )
 from pulse_harness.core.contracts import ActionRecord, ActionStatus
 from pulse_harness.core.errors import HarnessError, ScopeConflict
@@ -130,10 +131,11 @@ class PageArtifacts:
     def _undone(self, action: ActionRecord) -> bool:
         if self._undone_record is not None and self._undone_record.is_undone(action.action_request_id):
             return True
-        return self.execution._kernel.store.has_event(
+        kernel = self.execution._kernel
+        return kernel.store.has_event(
             action.scope.session_scope(), "checkpoint.restored",
             action_request_id=action.action_request_id,
-        )
+        ) or checkpoint_restore_committed(kernel.checkpoint_root, action)
 
     def _mark_undone(self, action: ActionRecord) -> None:
         if self._undone_record is not None:
