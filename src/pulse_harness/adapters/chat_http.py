@@ -177,6 +177,7 @@ def _provider_usage(value: Mapping[str, Any]) -> ProviderUsage:
             code="provider_usage_invalid",
         )
     cached_candidates: list[int] = []
+    write_candidates: list[int] = []
     details = value.get("prompt_tokens_details")
     if details is not None:
         if not isinstance(details, Mapping):
@@ -188,6 +189,10 @@ def _provider_usage(value: Mapping[str, Any]) -> ProviderUsage:
             cached_candidates.append(
                 _usage_count(details["cached_tokens"], "prompt_tokens_details.cached_tokens")
             )
+        if details.get("cache_write_tokens") is not None:
+            write_candidates.append(
+                _usage_count(details["cache_write_tokens"], "prompt_tokens_details.cache_write_tokens")
+            )
     if value.get("prompt_cache_hit_tokens") is not None:
         cached_candidates.append(
             _usage_count(value["prompt_cache_hit_tokens"], "prompt_cache_hit_tokens")
@@ -198,11 +203,18 @@ def _provider_usage(value: Mapping[str, Any]) -> ProviderUsage:
             code="provider_usage_invalid",
         )
     cached_tokens = cached_candidates[0] if cached_candidates else 0
-    cache_write_tokens = (
-        _usage_count(value["cache_creation_input_tokens"], "cache_creation_input_tokens")
-        if value.get("cache_creation_input_tokens") is not None
-        else 0
-    )
+    # OpenRouter reports writes in prompt_tokens_details; some compatible
+    # providers report the same counter at the top level. Never sum aliases.
+    if value.get("cache_creation_input_tokens") is not None:
+        write_candidates.append(
+            _usage_count(value["cache_creation_input_tokens"], "cache_creation_input_tokens")
+        )
+    if len(set(write_candidates)) > 1:
+        raise ProviderProtocolError(
+            "model usage reports conflicting cache write token counts",
+            code="provider_usage_invalid",
+        )
+    cache_write_tokens = write_candidates[0] if write_candidates else 0
     try:
         return ProviderUsage(
             input_tokens=input_tokens,

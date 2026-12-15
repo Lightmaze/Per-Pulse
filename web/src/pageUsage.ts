@@ -1,7 +1,7 @@
 import type { Locale } from './language';
 
 /** Tokens the model service reported, never an estimate. */
-export type TokenUsage = { inputTokens: number; outputTokens: number; cachedTokens: number; unreportedRounds: number };
+export type TokenUsage = { inputTokens: number; outputTokens: number; cachedTokens: number; cacheWriteTokens?: number; unreportedRounds: number };
 export type PageUsage = TokenUsage & { lastTurn: TokenUsage | null };
 
 export function totalTokens(usage: TokenUsage): number {
