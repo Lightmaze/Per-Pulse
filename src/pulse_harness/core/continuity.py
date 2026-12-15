@@ -63,18 +63,27 @@ class ChapterIndex:
             return tuple(messages)
         original = messages
         fresh = _fresh_recall(original)
+        reading = _fresh_reading(original)
 
         def finish(result: tuple[Record, ...]) -> tuple[Record, ...]:
-            if not fresh or all(row in result for row in fresh):
+            required = (*fresh, *reading)
+            if not required or all(row in result for row in required):
                 return result
             # The immutable prefix can already include the current receipt
             # when a continuing advisor causes a second request. Rebuild from
             # original records, not the cached paged column.
             live = (_committed_batch(original, max_tokens, window)
                     or _active_chain(original, max_tokens + 2048, committed_window=window))
-            if (live and all(row in live for row in fresh)
+            if (live and all(row in live for row in required)
                     and sum(map(estimate_tokens, live)) <= max_tokens + 2048):
                 return live
+            # Ordinary reading receipts already have durable continuation
+            # coordinates. Prefer the complete original when it fits the
+            # existing allowance; otherwise keep the established paging path.
+            if not fresh:
+                return result
+            if all(row in result for row in fresh):
+                return result
             bounded = _bounded_fresh_recall(original, max_tokens, window, fresh)
             if bounded is not None:
                 return bounded
@@ -171,6 +180,38 @@ def _fresh_recall(rows: Sequence[Record]) -> tuple[Record, ...]:
         output = data.get("output") if isinstance(data, dict) else None
         if isinstance(output, dict) and output.get("kind") == "historical_reference" and row.get("message_id"):
             result.append(row)
+    return tuple(result)
+
+
+def _fresh_reading(rows: Sequence[Record]) -> tuple[Record, ...]:
+    """Protect only addressed successful native reading passages in the live batch."""
+    end = len(rows)
+    while end and rows[end - 1]["role"] == "system" and str(rows[end - 1].get("item_id", "")).startswith("turn-advice:"):
+        end -= 1
+    start = end
+    while start and rows[start - 1]["role"] == "tool":
+        start -= 1
+    if not start or start == end or rows[start - 1].get("tool_call_count") != end - start:
+        return ()
+    try:
+        calls = json.loads(rows[start - 1]["content"])["tool_calls"]
+        identities = {(call["tool_call_id"], call["action_request_id"])
+                      for call in calls if call["name"] == "reading"}
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return ()
+    result = []
+    for row in rows[start:end]:
+        try:
+            receipt = json.loads(row["content"])
+            output = receipt["output"]
+            identity = (receipt["tool_call_id"], receipt["action_request_id"])
+            if (row.get("message_id") and identity in identities
+                    and receipt["status"] == "succeeded"
+                    and output.get("kind") == "pulse.reading-passage.v1"
+                    and output.get("receipt_id") == identity[1]):
+                result.append(row)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
     return tuple(result)
 
 
