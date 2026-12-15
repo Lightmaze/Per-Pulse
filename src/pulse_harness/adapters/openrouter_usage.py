@@ -174,19 +174,29 @@ class OpenRouterUsageReconciler:
                 "OpenRouter usage response identity does not match the requested generation",
                 code="provider_usage_lookup_identity_mismatch",
             )
-        if "tokens_prompt" not in data or "tokens_completion" not in data:
-            raise ProviderProtocolError(
-                "OpenRouter usage response is missing token counters",
-                code="provider_usage_lookup_invalid",
-            )
-        input_tokens = _counter(data["tokens_prompt"], "tokens_prompt")
-        output_tokens = _counter(data["tokens_completion"], "tokens_completion")
-        cached_value = data.get("native_tokens_cached", 0)
+        cached_value = data.get("native_tokens_cached")
         cached_tokens = (
-            0
-            if cached_value is None
+            0 if cached_value is None
             else _counter(cached_value, "native_tokens_cached")
         )
+        # The generation endpoint reports both normalized and upstream-native
+        # counts. Native cache reads must be compared with native prompt
+        # tokens, not with a count measured by a different tokenizer.
+        native_prompt = data.get("native_tokens_prompt")
+        native_completion = data.get("native_tokens_completion")
+        if native_prompt is not None and native_completion is not None:
+            input_tokens = _counter(native_prompt, "native_tokens_prompt")
+            output_tokens = _counter(native_completion, "native_tokens_completion")
+        elif native_prompt is None and native_completion is None and cached_tokens == 0:
+            # Preserve the legacy normalized-only response when there is no
+            # positive native cache count to mix with it.
+            input_tokens = _counter(data.get("tokens_prompt"), "tokens_prompt")
+            output_tokens = _counter(data.get("tokens_completion"), "tokens_completion")
+        else:
+            raise ProviderProtocolError(
+                "OpenRouter usage response is missing a coherent native token pair",
+                code="provider_usage_lookup_invalid",
+            )
         try:
             return ProviderUsage(
                 input_tokens=input_tokens,
