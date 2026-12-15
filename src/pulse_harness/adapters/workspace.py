@@ -199,19 +199,22 @@ def _is_reparse(path: Path) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) -> bool:
+def checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str | None:
     """Observe the native inverse receipt without replaying a file effect.
 
     A crash after sealing the restore receipt but before publishing its event
     or updating the page projection must not make an undone source current.
     Only the original successful action's exact sealed checkpoint qualifies.
+    ``None`` means no inverse is recorded on a verified checkpoint (or the
+    action is not a successful mutation). ``unavailable`` means that the
+    checkpoint cannot establish the current origin, not that Undo occurred.
     """
     if action.status is not ActionStatus.SUCCEEDED or action.tool_name != "mutate_file":
-        return False
+        return None
     result = action.result if isinstance(action.result, Mapping) else {}
     output = result.get("output", result)
     if not isinstance(output, Mapping):
-        return False
+        return "unavailable"
     checkpoint_id = output.get("checkpoint_id")
     provenance = output.get("workspace_provenance")
     authority = output.get("authority_digest")
@@ -221,20 +224,19 @@ def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) ->
             or not isinstance(provenance.get("workspace_digest"), str)
             or _HEX_DIGEST.fullmatch(provenance["workspace_digest"]) is None
             or not isinstance(authority, str) or _HEX_DIGEST.fullmatch(authority) is None):
-        return False
+        return "unavailable"
     path = Path(checkpoint_root) / checkpoint_id / "metadata.json"
     try:
         _reject_reparse_ancestors(path)
         if _is_reparse(path) or not path.is_file():
-            return False
+            return "unavailable"
         metadata = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, WorkspaceValidationError):
-        return False
-    return isinstance(metadata, Mapping) and all(
+        return "unavailable"
+    if not isinstance(metadata, Mapping) or not all(
         metadata.get(key) == value for key, value in {
             "format": "pulse-harness-workspace.v1",
             "state": "sealed",
-            "restore_state": "committed",
             "checkpoint_id": checkpoint_id,
             "action_request_id": action.action_request_id,
             "operation_id": action.operation_id,
@@ -245,7 +247,15 @@ def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) ->
             "before_digest": output.get("before_digest"),
             "after_digest": output.get("after_digest"),
         }.items()
-    )
+    ):
+        return "unavailable"
+    state = metadata.get("restore_state")
+    return state if state in (None, "pending", "committed") else "unavailable"
+
+
+def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) -> bool:
+    """Return whether this exact successful action has a sealed inverse receipt."""
+    return checkpoint_restore_state(checkpoint_root, action) == "committed"
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -1213,29 +1223,16 @@ class StructuredWorkspaceToolProvider:
                 raise WorkspaceEffectUncertain("a later workspace effect is unresolved")
             if effect["restored"]:
                 continue
-            later_checkpoint = effect["checkpoint_id"]
-            if isinstance(later_checkpoint, str) and _CHECKPOINT_ID.fullmatch(later_checkpoint):
-                later_path = self.checkpoint_root / later_checkpoint / "metadata.json"
-                try:
-                    if _is_reparse(later_path) or _is_reparse(later_path.parent):
-                        raise OSError("checkpoint alias")
-                    later = json.loads(later_path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, ValueError):
-                    later = {}
-                if isinstance(later, Mapping) and all(
-                    later.get(key) == value for key, value in {
-                        "checkpoint_id": later_checkpoint,
-                        "action_request_id": effect["action_request_id"],
-                        "operation_id": effect["operation_id"],
-                        "workspace_provenance": self._workspace_provenance,
-                        "format": "pulse-harness-workspace.v1",
-                        "state": "sealed",
-                    }.items()
-                ):
-                    if later.get("restore_state") == "committed":
-                        continue
-                    if later.get("restore_state") == "pending":
-                        raise WorkspaceEffectUncertain("a later Undo is unresolved")
+            # The same exact action identity used by the product's provenance
+            # observer must establish the later inverse receipt. A matching
+            # checkpoint ID alone cannot authorize an older physical Undo.
+            later_action = effect["action"]
+            if later_action.operation_id == effect["operation_id"]:
+                restore_state = checkpoint_restore_state(self.checkpoint_root, later_action)
+                if restore_state == "committed":
+                    continue
+                if restore_state == "pending":
+                    raise WorkspaceEffectUncertain("a later Undo is unresolved")
             raise WorkspaceDigestConflict(
                 "a later independent workspace effect is still current",
                 code="restore_conflict",

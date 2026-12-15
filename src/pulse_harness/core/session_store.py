@@ -5692,9 +5692,10 @@ class HarnessStore:
             if anchor is None:
                 raise ScopeConflict("checkpoint operation is missing")
             rows = self._db.execute(
-                """SELECT a.action_request_id, a.world_id, a.arguments_json,
-                          a.args_redacted, a.args_truncated,
-                          o.operation_id, o.status, o.result_json,
+                """SELECT a.*,
+                          o.operation_id AS effect_operation_id,
+                          o.status AS effect_status,
+                          o.result_json AS effect_result_json,
                           aa.authority_json,
                           EXISTS (SELECT 1 FROM events e
                                   WHERE e.action_request_id = a.action_request_id
@@ -5718,7 +5719,7 @@ class HarnessStore:
                     continue
                 if provenance is None and row["world_id"] != scope.world_id:
                     continue
-                result = decode_payload(row["result_json"]) if row["result_json"] else {}
+                result = decode_payload(row["effect_result_json"]) if row["effect_result_json"] else {}
                 output = result.get("output", result) if isinstance(result, Mapping) else {}
                 if not isinstance(output, Mapping):
                     output = {}
@@ -5729,8 +5730,9 @@ class HarnessStore:
                         path = arguments.get("path")
                 effects.append({
                     "action_request_id": row["action_request_id"],
-                    "operation_id": row["operation_id"],
-                    "status": row["status"],
+                    "operation_id": row["effect_operation_id"],
+                    "status": row["effect_status"],
+                    "action": self._action_from_row(row),
                     "path": path,
                     "checkpoint_id": output.get("checkpoint_id"),
                     "restored": bool(row["restored"]),

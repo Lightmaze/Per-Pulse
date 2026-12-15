@@ -27,7 +27,7 @@ from typing import Any
 
 from pulse_harness.adapters.workspace import (
     WorkspaceAuthorityError, WorkspaceDigestConflict, WorkspaceEffectUncertain,
-    checkpoint_restore_committed,
+    checkpoint_restore_state,
 )
 from pulse_harness.core.contracts import ActionRecord, ActionStatus
 from pulse_harness.core.errors import HarnessError, ScopeConflict
@@ -128,14 +128,16 @@ class PageArtifacts:
             "undone": False,
         }
 
-    def _undone(self, action: ActionRecord) -> bool:
+    def _undo_state(self, action: ActionRecord) -> str | None:
         if self._undone_record is not None and self._undone_record.is_undone(action.action_request_id):
-            return True
+            return "committed"
         kernel = self.execution._kernel
-        return kernel.store.has_event(
+        if kernel.store.has_event(
             action.scope.session_scope(), "checkpoint.restored",
             action_request_id=action.action_request_id,
-        ) or checkpoint_restore_committed(kernel.checkpoint_root, action)
+        ):
+            return "committed"
+        return checkpoint_restore_state(kernel.checkpoint_root, action)
 
     def _mark_undone(self, action: ActionRecord) -> None:
         if self._undone_record is not None:
@@ -212,7 +214,7 @@ class PageArtifacts:
                     item = self._item(page_id, action)
                     if item is not None:
                         if len(items) < MAX_ARTIFACTS:
-                            item["undone"] = self._undone(action)
+                            item["undone"] = self._undo_state(action) == "committed"
                             items.append(item)
                         else:
                             truncated = True
@@ -244,7 +246,9 @@ class PageArtifacts:
         """Resolve a confirmed receipt in this page's committed history."""
         return self._resolve_action(page_id, artifact_id)[0]
 
-    def _resolve_action(self, page_id: str, artifact_id: str) -> tuple[dict, ActionRecord]:
+    def _resolve_action(
+        self, page_id: str, artifact_id: str, *, require_resolved_origin: bool = False,
+    ) -> tuple[dict, ActionRecord]:
         scope = self.execution._scope(page_id)
         kernel = self.execution._kernel
         missing = ArtifactError("artifact_not_found", "This file result does not belong to this page.", 404)
@@ -266,9 +270,24 @@ class PageArtifacts:
         if item is None:
             raise missing
         try:
-            item["undone"] = self._undone(action)
+            undo_state = self._undo_state(action)
         except HarnessError as error:
             raise self.execution._translate(error) from error
+        item["undone"] = undo_state == "committed"
+        if require_resolved_origin and undo_state == "pending":
+            # The bytes may still match even after an inverse effect. Keep
+            # the historical receipt, but do not attest to its current origin.
+            raise ArtifactError(
+                "artifact_undo_uncertain",
+                "Undo may not have finished. Inspect the workspace file and choose a current source.",
+                409,
+            )
+        if require_resolved_origin and undo_state == "unavailable":
+            raise ArtifactError(
+                "artifact_origin_unavailable",
+                "The original file receipt cannot be verified. Choose the current workspace file instead.",
+                409,
+            )
         return item, action
 
     def undo(self, page_id: str, artifact_id: str) -> dict:
@@ -313,7 +332,7 @@ class PageArtifacts:
         pre-images and have separate recovery authority. A missing, replaced,
         binary, protected, or oversized file returns no content.
         """
-        item = self._resolve(page_id, artifact_id)
+        item, _ = self._resolve_action(page_id, artifact_id, require_resolved_origin=True)
         response = {
             "pageId": page_id,
             "artifact": item,
@@ -366,7 +385,7 @@ class PageArtifacts:
         The returned bytes have the receipt's digest even if a writer replaces
         the filesystem path after this read. No pathname is reopened by HTTP.
         """
-        item = self._resolve(page_id, artifact_id)
+        item, _ = self._resolve_action(page_id, artifact_id, require_resolved_origin=True)
         if item["undone"]:
             raise ArtifactError(
                 "artifact_undone", "This file result was undone. Choose a current file result.", 409,

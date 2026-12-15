@@ -233,7 +233,7 @@ class PageExecution:
 
         def view(values: dict) -> dict:
             return {"inputTokens": values["input_tokens"], "outputTokens": values["output_tokens"],
-                    "cachedTokens": values["cached_tokens"],
+                    "cachedTokens": values["cached_tokens"], "cacheWriteTokens": values["cache_write_tokens"],
                     "unreportedRounds": values["rounds"] - values["reported_rounds"]}
 
         last = None
