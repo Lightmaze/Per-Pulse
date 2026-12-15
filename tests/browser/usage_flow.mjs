@@ -59,6 +59,30 @@ try {
   checks.push('opening it distinguishes cache reads, cache writes and generated output');
   if (screenshots) await page.screenshot({ path: join(screenshots, 'page-usage-open.png') });
 
+  // An independent Work has a completed model reply but no reported usage.
+  const created = await page.request.post(base + '/api/pages', { data: {
+    title: 'Usage gap Work', instruction: 'Omit usage for this turn.',
+  } });
+  assert.equal(created.status(), 201);
+  const work = (await created.json()).page.id;
+  await page.goto(base + '/page/' + work);
+  await page.locator('.message-assistant').getByText('Synthetic fixture. Usage omitted.').waitFor();
+  const missing = page.locator('.page-usage');
+  await missing.filter({ hasText: '1 model calls did not report usage.' }).waitFor();
+  assert.equal(await missing.locator('dl').count(), 0);
+  await page.reload();
+  await page.locator('.page-usage').filter({ hasText: '1 model calls did not report usage.' }).waitFor();
+  checks.push('a completed Work with only unknown usage exposes the gap, without invented token totals, after reload');
+  await page.getByRole('textbox', { name: /^Message / }).fill('Report usage this time.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await page.getByText('At least 1.5K tokens used on this page', { exact: true }).click();
+  assert.match(await page.locator('.page-usage').innerText(), /1 model calls did not report usage/);
+  await page.reload();
+  await page.getByText('At least 1.5K tokens used on this page', { exact: true }).waitFor();
+  await page.goto(base);
+  await page.getByText('1.5K tokens used on this page', { exact: true }).waitFor();
+  checks.push('later reported usage remains a lower bound and does not contaminate Home accounting');
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'no sideways scroll on a phone');
