@@ -6,6 +6,7 @@ export function PageUsage({ usage }: { usage: Usage | null | undefined }) {
   const { t, locale } = useLanguage();
   if (!hasUsage(usage)) return null;
   const exact = (value: number) => exactTokens(value, locale);
+  if (totalTokens(usage) === 0) return <p className="page-usage">{t('usage.unreported', { count: exact(usage.unreportedRounds) })}</p>;
   return <details className="page-usage">
     <summary>{t(usage.unreportedRounds ? 'usage.summaryAtLeast' : 'usage.summary', { total: compactTokens(totalTokens(usage), locale) })}</summary>
     <dl>

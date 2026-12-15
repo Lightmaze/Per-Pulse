@@ -5,10 +5,12 @@ import { workspaceEnglish, workspaceChinese } from '../src/locales/workspace.ts'
 
 const usage = (input, output, unreportedRounds = 0) => ({ inputTokens: input, outputTokens: output, cachedTokens: 0, unreportedRounds, lastTurn: null });
 
-test('usage appears only after the model service has reported some', () => {
+test('usage is visible for reported tokens or completed calls with missing usage', () => {
   assert.equal(hasUsage(undefined), false);
   assert.equal(hasUsage(null), false);
-  assert.equal(hasUsage(usage(0, 0, 3)), false);
+  assert.equal(hasUsage(usage(0, 0)), false);
+  assert.equal(hasUsage(usage(0, 0, 3)), true);
+  assert.equal(hasUsage(usage(1200, 300, 1)), true);
   assert.equal(hasUsage(usage(1200, 300)), true);
   assert.equal(totalTokens(usage(1200, 300)), 1500);
 });
