@@ -239,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     reconcile.add_argument(
         "--limit", type=int, default=25,
-        help="maximum gaps inspected in this pass (1-100; default: 25)",
+        help="maximum provider lookups in this pass (1-100; default: 25)",
     )
     args = parser.parse_args(argv)
     home = args.home.expanduser().resolve()

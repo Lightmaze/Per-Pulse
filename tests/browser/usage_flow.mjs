@@ -53,9 +53,10 @@ try {
   await summary.click();
   const details = page.locator('.page-usage');
   assert.match(await details.innerText(), /Sent to the model\s+1,200 · 1,000 from cache/);
+  assert.match(await details.innerText(), /Input written to cache\s+150/);
   assert.match(await details.innerText(), /Written by the model\s+300/);
   assert.match(await details.innerText(), /Latest turn\s+1,500/);
-  checks.push('opening it shows exact sent, cached and written tokens');
+  checks.push('opening it distinguishes cache reads, cache writes and generated output');
   if (screenshots) await page.screenshot({ path: join(screenshots, 'page-usage-open.png') });
 
   await page.setViewportSize({ width: 390, height: 844 });

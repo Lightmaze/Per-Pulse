@@ -162,7 +162,9 @@ class PageMaterials:
         if not source_page or not source_action:
             raise invalid
         try:
-            source, _ = self.pages.artifacts._resolve_action(source_page, source_action)
+            source, _ = self.pages.artifacts._resolve_action(
+                source_page, source_action, require_resolved_origin=True,
+            )
         except (ArtifactError, ExecutionError) as error:
             raise invalid from error
         if (source["undone"] or source["path"] != record["path"]
@@ -215,7 +217,9 @@ class PageMaterials:
                     generated = {}
                     if source_page_id is not None:
                         try:
-                            source, _ = pages.artifacts._resolve_action(source_page_id, source_artifact_id)
+                            source, _ = pages.artifacts._resolve_action(
+                                source_page_id, source_artifact_id, require_resolved_origin=True,
+                            )
                         except (ArtifactError, ExecutionError) as error:
                             # Never disclose foreign/unknown action records in
                             # an error response or persist a guessed source.
