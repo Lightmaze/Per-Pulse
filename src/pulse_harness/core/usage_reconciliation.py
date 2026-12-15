@@ -122,9 +122,10 @@ class ProviderUsageReconciliationManager:
         reconciled: list[str] = []
         blockers: list[UsageReconciliationBlocker] = []
         rounds = self.store.unaccounted_provider_usage_rounds()
-        if max_rounds is not None:
-            rounds = rounds[:max_rounds]
+        attempted = 0
         for round_record in rounds:
+            if max_rounds is not None and attempted >= max_rounds:
+                break
             reason_code = self._static_blocker(round_record)
             if reason_code is not None:
                 blockers.append(
@@ -134,6 +135,9 @@ class ProviderUsageReconciliationManager:
                     )
                 )
                 continue
+            # Permanent local blockers cannot consume the provider lookup budget:
+            # an old gap without an identity would otherwise strand later gaps.
+            attempted += 1
             try:
                 self.reconcile_round(round_record)
             except (ProviderProtocolError, ProviderUnavailable) as exc:
