@@ -100,6 +100,10 @@ def test_invalid_or_duplicate_non_null_usage_still_fails(monkeypatch, reports):
     ({"prompt_tokens_details": None}, 0, 0),
     ({"prompt_cache_hit_tokens": None}, 0, 0),
     ({"cache_creation_input_tokens": None}, 0, 0),
+    ({"prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 110}}, 0, 110),
+    ({"prompt_tokens_details": {"cached_tokens": 96, "cache_write_tokens": 12}}, 96, 12),
+    ({"prompt_tokens_details": {"cache_write_tokens": None}, "cache_creation_input_tokens": 12}, 0, 12),
+    ({"prompt_tokens_details": {"cache_write_tokens": 12}, "cache_creation_input_tokens": 12}, 0, 12),
     ({"prompt_tokens_details": {"cached_tokens": None}, "prompt_cache_hit_tokens": 96}, 96, 0),
     ({"prompt_tokens_details": {"cached_tokens": 96}, "prompt_cache_hit_tokens": None,
       "cache_creation_input_tokens": 12}, 96, 12),
@@ -127,6 +131,9 @@ def test_nullable_optional_usage_details_preserve_reported_totals(monkeypatch, e
     {"prompt_tokens_details": {"cached_tokens": 121}},
     {"prompt_cache_hit_tokens": False},
     {"cache_creation_input_tokens": False},
+    *({"prompt_tokens_details": {"cache_write_tokens": value}} for value in (False, -1, 1.5, "2", [], {})),
+    {"prompt_tokens_details": {"cache_write_tokens": 12}, "cache_creation_input_tokens": 13},
+    {"prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 21}},
 ])
 def test_required_or_malformed_usage_counters_still_fail(monkeypatch, extra):
     monkeypatch.setenv("PER_PULSE_COMPAT_KEY", "synthetic-credential")
