@@ -344,6 +344,8 @@ class ChatHTTPConfig:
     # Known official endpoints select their wire conventions automatically.
     # Proxies can explicitly choose a profile without changing destinations.
     provider_profile: str = "auto"
+    # Explicitly requested paid cache writes, only for known supported models.
+    openrouter_prompt_cache: bool = False
 
     def __post_init__(self) -> None:
         url = urlsplit(self.endpoint)
@@ -391,6 +393,14 @@ class ChatHTTPConfig:
             raise ValueError("unsupported reasoning wire field")
         if self.provider_profile not in {"auto", "compatible", "openai", "anthropic", "gemini", "deepseek", "openrouter"}:
             raise ValueError("unsupported Chat Completions provider profile")
+        if type(self.openrouter_prompt_cache) is not bool:
+            raise ValueError("openrouter_prompt_cache must be a boolean")
+        if self.openrouter_prompt_cache and (
+            self.resolved_profile != "openrouter"
+            or self.endpoint.rstrip("/") != "https://openrouter.ai/api/v1/chat/completions"
+            or not self.model.startswith("anthropic/claude-")
+        ):
+            raise ValueError("prompt caching opt-in requires an explicit OpenRouter Claude model at the canonical endpoint")
         if self.provider_namespace not in {None, "openrouter"}:
             raise ValueError("unsupported provider namespace")
         if self.provider_namespace == "openrouter":
@@ -629,6 +639,10 @@ class ChatHTTPModelAdapter:
             # Keep raw local identities out of the provider's routing field.
             identity = _json([*request.scope.session_key, self.config.model])
             body["session_id"] = "per-pulse-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            if self.config.openrouter_prompt_cache:
+                # Let OpenRouter select the last cacheable block; preserve the
+                # exact transcript and do not request a longer paid TTL.
+                body["cache_control"] = {"type": "ephemeral"}
         if request.tools:
             body["tools"] = []
             for tool in request.tools:
@@ -1104,6 +1118,9 @@ def model_factory_from_env():
         return None
     if not endpoint or not model:
         raise ValueError("P_PULSE_CHAT_ENDPOINT and P_PULSE_CHAT_MODEL must be configured together")
+    prompt_cache = os.environ.get("P_PULSE_OPENROUTER_PROMPT_CACHE", "0")
+    if prompt_cache not in {"0", "1"}:
+        raise ValueError("P_PULSE_OPENROUTER_PROMPT_CACHE must be 0 or 1")
     config = ChatHTTPConfig(
         endpoint, model,
         credential_env=os.environ.get("P_PULSE_CREDENTIAL_ENV", "P_PULSE_API_KEY"),
@@ -1119,6 +1136,7 @@ def model_factory_from_env():
         provider_namespace=os.environ.get("P_PULSE_PROVIDER_NAMESPACE") or None,
         no_auth_local=os.environ.get("P_PULSE_LOCAL_NO_AUTH") == "1",
         provider_profile=os.environ.get("P_PULSE_CHAT_PROFILE", "auto"),
+        openrouter_prompt_cache=prompt_cache == "1",
     )
     def factory(_scope):
         return ChatHTTPModelAdapter(config)
