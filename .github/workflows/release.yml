@@ -1,19 +1,31 @@
-name: Package Per Pulse (isolated a45 rehearsal)
+name: Package Per Pulse
 
 on:
-  push:
-    branches: ['integration/a45-package-rehearsal-71520505']
+  workflow_run:
+    workflows: ['Verify Per Pulse']
+    branches: ['main']
+    types: [completed]
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/verify_distribution.py'
+      - 'pyproject.toml'
+      - 'docs/releases/**'
+      - 'tests/release/**'
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-per-pulse-isolated-a45-rehearsal
-  cancel-in-progress: false
+  group: package-per-pulse-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   candidate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/integration/a45-package-rehearsal-71520505'
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -37,7 +49,7 @@ jobs:
             const tag = `v${version}`;
             core.setOutput('tag', tag);
             core.setOutput('sha', context.payload.workflow_run?.head_sha || context.sha);
-            if (context.eventName === 'push') {
+            if (context.eventName === 'pull_request') {
               core.setOutput('build', 'true');
               return;
             }
@@ -224,3 +236,46 @@ jobs:
               node tests/browser/native_activity_flow.mjs
           done
 
+  publish:
+    if: github.event_name == 'workflow_run'
+    needs: [candidate, package, installed]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.candidate.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Require successful full CI on the exact tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$CANDIDATE_SHA&event=push&per_page=100" > "$RUNNER_TEMP/ci-runs.json"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          runs = json.loads((Path(os.environ['RUNNER_TEMP']) / 'ci-runs.json').read_text())['workflow_runs']
+          assert any(r['head_sha'] == os.environ['CANDIDATE_SHA'] and r['head_branch'] == 'main'
+                     and r['status'] == 'completed' and r['conclusion'] == 'success'
+                     for r in runs), 'Wait for successful main CI on the release commit, then rerun this job'
+          PY
+      - name: Publish the verified alpha assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
+          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          if git rev-parse --verify "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$CANDIDATE_SHA"
+          fi
+          gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+            --target "$CANDIDATE_SHA" --prerelease --title "Per Pulse $RELEASE_TAG" \
+            --notes-file "docs/releases/$RELEASE_TAG.md"

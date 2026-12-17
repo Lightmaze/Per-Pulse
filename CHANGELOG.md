@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.0a45
+
+- Organize Works around a shared, revisable direction and return selected sourced results to a Home draft (#509).
+- Keep long sessions continuous through source-addressable chapters and complete tool batches (#508).
+- Recover missing OpenRouter usage using header-only generation identity and support explicit Claude caching (#527, #529).
+- Keep cold Work Undo retryable after a clean conflict and attribute version-pinned targeted source reading (#525, #526, #528).
 
 - Keep ordinary Work and quiet Pulse continuations on the actual user task after context compaction or committed succession; recover original history passages and preserve earlier successful file and tool receipts (#417–419, #437–441, #479–480).
 - Give the foreground user's revision the next available slot while safely retaining quiet Work, and expose retained activity and admission recovery in Activity (#442–446).
