@@ -37,6 +37,7 @@ class UsageReconciliationReport:
     reconciled_round_ids: tuple[str, ...]
     blockers: tuple[UsageReconciliationBlocker, ...]
     remaining_unaccounted_rounds: int
+    next_after_round_id: str | None = None
 
 
 class ProviderUsageReconciliationManager:
@@ -114,18 +115,24 @@ class ProviderUsageReconciliationManager:
             _lookup_capability=capability,
         )
 
-    def reconcile_all(self, *, max_rounds: int | None = None) -> UsageReconciliationReport:
+    def reconcile_all(
+        self, *, max_rounds: int | None = None, after_round_id: str | None = None,
+    ) -> UsageReconciliationReport:
         if max_rounds is not None and (
             type(max_rounds) is not int or max_rounds <= 0
         ):
             raise ValueError("max_rounds must be a positive integer")
         reconciled: list[str] = []
         blockers: list[UsageReconciliationBlocker] = []
-        rounds = self.store.unaccounted_provider_usage_rounds()
+        rounds = self.store.unaccounted_provider_usage_rounds(after_round_id=after_round_id)
         attempted = 0
+        last_scanned_id = after_round_id
+        next_after_round_id = None
         for round_record in rounds:
             if max_rounds is not None and attempted >= max_rounds:
+                next_after_round_id = last_scanned_id
                 break
+            last_scanned_id = round_record.round_id
             reason_code = self._static_blocker(round_record)
             if reason_code is not None:
                 blockers.append(
@@ -155,6 +162,7 @@ class ProviderUsageReconciliationManager:
             remaining_unaccounted_rounds=(
                 self.store.count_unaccounted_provider_usage_rounds()
             ),
+            next_after_round_id=next_after_round_id,
         )
 
     def _static_blocker(self, round_record: ModelRoundRecord) -> str | None:
