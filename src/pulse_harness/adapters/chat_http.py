@@ -961,6 +961,17 @@ class _ChatStream:
                     yield ModelDelta(ModelDeltaKind.TOOL_CALL,
                                      tool_call=ToolCall(call["id"], call["name"], arguments,
                                                         metadata))
+                # OpenRouter documents X-Generation-Id as the fallback when
+                # the response body omits its ID. Only the canonical, explicitly
+                # configured accounting namespace may supply this identity.
+                # Missing or malformed optional metadata must not discard work.
+                if self.response_id is None and self.adapter.config.provider_namespace == "openrouter":
+                    values = response.headers.get_list("x-generation-id")
+                    if len(values) == 1 and "," not in values[0]:
+                        try:
+                            self.response_id = validate_provider_response_id(values[0])
+                        except ValueError:
+                            pass
                 self._done = True
                 yield ModelDelta(
                     ModelDeltaKind.DONE,
