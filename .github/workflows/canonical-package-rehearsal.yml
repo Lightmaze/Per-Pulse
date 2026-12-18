@@ -1,0 +1,250 @@
+name: Rehearse canonical a45 package
+
+# Coordinator-only rehearsal; remove before main handoff.
+# All source checkouts are pinned to the accepted product SHA.
+on:
+  push:
+    branches: ['integration/a45-canonical-release-20261217']
+    paths: ['.github/workflows/canonical-package-rehearsal.yml']
+permissions:
+  contents: read
+concurrency:
+  group: canonical-a45-package-rehearsal
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 13986c2c35125f9b94d8ec1365c9f6ddeefea8fb
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pin the accepted product tree without publishing
+        id: release
+        run: |
+          test "$(git rev-parse HEAD)" = "13986c2c35125f9b94d8ec1365c9f6ddeefea8fb"
+          test "$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "0.1.0a45"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "tag=v0.1.0a45" >> "$GITHUB_OUTPUT"
+          echo "sha=13986c2c35125f9b94d8ec1365c9f6ddeefea8fb" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: candidate
+    if: needs.candidate.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.candidate.outputs.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require the candidate to be on main
+        if: github.event_name == 'workflow_run'
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Check the running source version before building
+        run: PYTHONPATH=src python -c "import runpy; runpy.run_path('tests/per_pulse/test_runtime_version.py')['test_runtime_version_matches_distribution_project_version']()"
+      - name: Build the bundled client and both distributions
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+          python -m pip install 'build>=1,<2' 'hatchling>=1.27'
+          python -m build --no-isolation
+          python scripts/verify_distribution.py
+      - name: Rebuild a wheel from the source distribution without Node
+        run: |
+          mkdir "$RUNNER_TEMP/per-pulse-sdist"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/per-pulse-sdist"
+          python -m build --wheel --no-isolation --outdir "$RUNNER_TEMP/rebuilt-wheel" "$RUNNER_TEMP"/per-pulse-sdist/per_pulse-*
+          python - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+          original, = Path('dist').glob('*.whl')
+          rebuilt, = (Path(os.environ['RUNNER_TEMP']) / 'rebuilt-wheel').glob('*.whl')
+          with zipfile.ZipFile(original) as a, zipfile.ZipFile(rebuilt) as b:
+              assert set(a.namelist()) == set(b.namelist()), 'Rebuilt wheel files differ'
+              for name in a.namelist():
+                  assert a.read(name) == b.read(name), f'Rebuilt content differs: {name}'
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  installed:
+    needs: [candidate, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Install the wheel into an empty virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/per-pulse-installed"
+          if [ "$RUNNER_OS" = Windows ]; then
+            installed_python="$RUNNER_TEMP/per-pulse-installed/Scripts/python.exe"
+          else
+            installed_python="$RUNNER_TEMP/per-pulse-installed/bin/python"
+          fi
+          "$installed_python" -m pip install --disable-pip-version-check dist/*.whl
+          "$installed_python" -m pip check
+          "$installed_python" tests/release/installed_wheel_smoke.py
+          echo "PER_PULSE_INSTALLED_PYTHON=$installed_python" >> "$GITHUB_ENV"
+      - name: Continue Worlds created by the published a43 and a44 wheels
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for seed in 0.1.0a43 0.1.0a44; do
+            case "$seed" in
+              0.1.0a43) digest=16a0529f34ef80094e213e6f946d2163091981caa30371a443fde74f184fb42b ;;
+              0.1.0a44) digest=54ca0b0da29029063e8b9874f4327e378360f430442f01a027d40d0736e4551b ;;
+            esac
+            previous="$RUNNER_TEMP/per-pulse-previous-$seed"
+            mkdir -p "$previous"
+            wheel="per_pulse-$seed-py3-none-any.whl"
+            gh release download "v$seed" --repo "$GITHUB_REPOSITORY" --pattern "$wheel" --dir "$previous"
+            echo "$digest  $previous/$wheel" | sha256sum -c -
+            python -m venv "$previous/venv"
+            # The candidate installation still resolves its own dependencies.
+            "$previous/venv/bin/python" -m pip install --disable-pip-version-check \
+              'opentelemetry-api>=1.45.3,<1.46' "$previous/$wheel"
+            "$previous/venv/bin/python" -m pip check
+            "$previous/venv/bin/python" tests/release/installed_upgrade.py seed "$previous" --seed-version "$seed"
+            "$PER_PULSE_INSTALLED_PYTHON" tests/release/installed_upgrade.py resume "$previous" --seed-version "$seed"
+          done
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '22'
+      - name: Use the installed application in Chromium
+        if: runner.os == 'Linux'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser-tools" playwright@1.62.1 --no-audit --no-fund
+          # Cold-install the wheel in the fresh venv above, then exercise real
+          # Chromium using hosted runner libraries without an apt network step.
+          node "$RUNNER_TEMP/browser-tools/node_modules/playwright/cli.js" install chromium
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" node tests/browser/installed_first_run.mjs
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" node tests/browser/image_materials_flow.mjs
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            node tests/browser/materials_flow.mjs
+          # Run the full sourced-correction -> next Work -> approved file ->
+          # Home return -> restart path against the isolated wheel, not the
+          # editable checkout. Only the HTTP model response is a fixture.
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_INSTALLED_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            node tests/browser/learning_artifact_flow.mjs
+          # Verify the delivered wheel's real native file result can be
+          # returned to Home and downloaded byte-for-byte after restart;
+          # the model responses in this browser journey are synthetic HTTP.
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            PER_PULSE_INSTALLED_WHEEL=1 \
+            node tests/browser/report_source_flow.mjs
+          # The newest file-to-new-Work path must also work from the
+          # isolated release wheel, not the source checkout.
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            node tests/browser/documents_flow.mjs
+          # Exercise saved Pulse answers, passage adoption and real file
+          # delivery from the isolated release wheel, including cold restart.
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            PER_PULSE_INSTALLED_WHEEL=1 \
+            node tests/browser/background_result_flow.mjs
+          # Recover a real killed process from the installed wheel, including
+          # the held sibling's original source and both downloaded files.
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            PER_PULSE_INSTALLED_WHEEL=1 \
+            node tests/browser/active_pulse_crash_flow.mjs
+          "$PER_PULSE_INSTALLED_PYTHON" -m pip install 'pytest>=8,<10'
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" node tests/browser/web_read_flow.mjs
+      - name: Exercise native activity experience from the installed wheel
+        if: runner.os == 'Linux'
+        run: |
+          for mode in 0 1 2 3; do
+            PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+              PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+              PER_PULSE_INSTALLED_WHEEL=1 \
+              PER_PULSE_SHARED_ACTIVITY_EXPERIENCE="$mode" \
+              node tests/browser/native_activity_flow.mjs
+          done
+
+
+  installed-direction:
+    needs: [candidate, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Cold install and verify the import origin
+        run: |
+          python -m venv "$RUNNER_TEMP/per-pulse-direction"
+          installed_python="$RUNNER_TEMP/per-pulse-direction/bin/python"
+          "$installed_python" -m pip install --disable-pip-version-check dist/*.whl
+          "$installed_python" -m pip check
+          "$installed_python" -I -c 'import sys, pathlib, per_pulse; assert pathlib.Path(per_pulse.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())'
+          echo "PER_PULSE_INSTALLED_PYTHON=$installed_python" >> "$GITHUB_ENV"
+      - name: Run the shared direction and Results journey against the isolated wheel
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser-tools" playwright@1.62.1 --no-audit --no-fund
+          node "$RUNNER_TEMP/browser-tools/node_modules/playwright/cli.js" install chromium
+          env -u PYTHONPATH -u PYTHONHOME PYTHONSAFEPATH=1 \
+            PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser-tools/node_modules/playwright" \
+            PER_PULSE_PYTHON="$PER_PULSE_INSTALLED_PYTHON" \
+            PER_PULSE_QA_OUTPUT="$RUNNER_TEMP/per-pulse-installed-direction" \
+            node tests/browser/direction_flow.mjs
+      - name: Keep installed direction browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-direction-browser-screenshots
+          path: ${{ runner.temp }}/per-pulse-installed-direction
+          if-no-files-found: ignore
+          retention-days: 7
