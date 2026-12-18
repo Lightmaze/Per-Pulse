@@ -18,6 +18,7 @@ import httpx
 
 from pulse_harness.core.errors import ProviderProtocolError, ProviderUnavailable
 from pulse_harness.core.provider import ProviderUsage, validate_provider_response_id
+from pulse_harness.core.usage_reconciliation import ProviderUsageLookupPaused
 
 
 OPENROUTER_GENERATION_ENDPOINT = "https://openrouter.ai/api/v1/generation"
@@ -125,6 +126,11 @@ class OpenRouterUsageReconciler:
                     "Accept": "application/json",
                 },
             ) as response:
+                if response.status_code in {401, 402, 429}:
+                    raise ProviderUsageLookupPaused(
+                        f"OpenRouter usage endpoint returned HTTP {response.status_code}",
+                        code=f"provider_usage_lookup_http_{response.status_code}",
+                    )
                 if response.status_code != 200:
                     raise ProviderUnavailable(
                         f"OpenRouter usage endpoint returned HTTP {response.status_code}",

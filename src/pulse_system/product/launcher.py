@@ -178,6 +178,11 @@ def reconcile_usage(
         raise SetupError(
             "usage reconciliation requires setup --provider-namespace openrouter"
         )
+    from .image import INCOMPLETE
+
+    incomplete = home / INCOMPLETE
+    if incomplete.exists() or incomplete.is_symlink():
+        raise SetupError("this home has an incomplete image restore; restore into a new directory")
     database = home / "kernel.db"
     if not database.is_file():
         raise SetupError("Kernel database is unavailable; start P-Pulse before reconciling usage")

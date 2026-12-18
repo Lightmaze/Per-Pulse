@@ -14,6 +14,10 @@ from .errors import (
 from .provider import ProviderEvidence, ProviderUsage
 
 
+class ProviderUsageLookupPaused(ProviderUnavailable):
+    """The provider has paused this reconciliation pass, not just one lookup."""
+
+
 class ProviderUsageReconciler(Protocol):
     """Provider-specific lookup port selected by durable capability evidence."""
 
@@ -132,6 +136,7 @@ class ProviderUsageReconciliationManager:
             if max_rounds is not None and attempted >= max_rounds:
                 next_after_round_id = last_scanned_id
                 break
+            previous_scanned_id = last_scanned_id
             last_scanned_id = round_record.round_id
             reason_code = self._static_blocker(round_record)
             if reason_code is not None:
@@ -147,6 +152,10 @@ class ProviderUsageReconciliationManager:
             attempted += 1
             try:
                 self.reconcile_round(round_record)
+            except ProviderUsageLookupPaused as exc:
+                blockers.append(UsageReconciliationBlocker(round_record.round_id, exc.code))
+                next_after_round_id = previous_scanned_id
+                break
             except (ProviderProtocolError, ProviderUnavailable) as exc:
                 blockers.append(
                     UsageReconciliationBlocker(
