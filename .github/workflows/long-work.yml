@@ -36,6 +36,7 @@ jobs:
         run: |
           npm --prefix web ci
           npm --prefix web run build
+          npm --prefix web run build:intentide
           python -m pip install -e '.[dev]'
       - name: Measure the same workload on the baseline
         env:

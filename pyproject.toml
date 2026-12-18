@@ -32,6 +32,7 @@ Issues = "https://github.com/Lightmaze/Per-Pulse/issues"
 
 [project.scripts]
 per-pulse = "per_pulse.cli:main"
+intentide = "intentide.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2", "build>=1,<2", "hatchling>=1.27"]
@@ -42,10 +43,11 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/per_pulse", "src/pulse_system", "src/pulse_harness"]
+packages = ["src/per_pulse", "src/pulse_system", "src/pulse_harness", "src/intentide"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "web/dist" = "per_pulse/static"
+"web/intentide-dist" = "intentide/static"
 "src/pulse_harness/core/secrets.py" = "pulse_harness/core/secrets.py"
 
 [tool.hatch.build.targets.sdist]
@@ -58,11 +60,12 @@ exclude = [
 
 [tool.hatch.build.targets.sdist.force-include]
 "web/dist" = "web/dist"
+"web/intentide-dist" = "web/intentide-dist"
 "tests/fixtures/web_tls/cert.pem" = "tests/fixtures/web_tls/cert.pem"
 "tests/fixtures/web_tls/key.pem" = "tests/fixtures/web_tls/key.pem"
 
 [tool.pytest.ini_options]
-testpaths = ["tests/per_pulse"]
+testpaths = ["tests/per_pulse", "tests/intentide"]
 pythonpath = ["src", "research"]
 markers = ["real: requires explicit credentials and a real provider (excluded by default)"]
 addopts = "-m 'not real'"

@@ -1,5 +1,9 @@
 # Per Pulse
 
+The [Intentide reconstruction](docs/intentide.md) introduces an independent IDCA
+runtime and living workspace, with continuous activity, revisable intentions,
+asynchronous actions and persistent sleep plans.
+
 **A place to keep going.**
 
 Per Pulse is an open-source workspace for one continuing conversation. Start in
