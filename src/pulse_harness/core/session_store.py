@@ -2024,17 +2024,35 @@ class HarnessStore:
             ).fetchone()
             return int(row["count"])
 
-    def unaccounted_provider_usage_rounds(self) -> tuple[ModelRoundRecord, ...]:
-        """Return completed gaps in a stable global reconciliation order."""
+    def unaccounted_provider_usage_rounds(
+        self, *, after_round_id: str | None = None,
+    ) -> tuple[ModelRoundRecord, ...]:
+        """Return completed gaps after an optional durable round anchor."""
 
         with self._lock:
             self._require_open()
             self._validate_database_locked()
-            rows = self._db.execute(
+            query = (
                 "SELECT * FROM model_rounds "
-                "WHERE status = ? AND provider_usage_json = '' "
-                "ORDER BY created_at ASC, round_id ASC",
-                (ModelRoundStatus.COMPLETED.value,),
+                "WHERE status = ? AND provider_usage_json = ''"
+            )
+            parameters: list[object] = [ModelRoundStatus.COMPLETED.value]
+            if after_round_id is not None:
+                # The anchor can already have usage; it is not a gap offset.
+                anchor = self._db.execute(
+                    "SELECT created_at, round_id FROM model_rounds "
+                    "WHERE round_id = ? AND status = ?",
+                    (after_round_id, ModelRoundStatus.COMPLETED.value),
+                ).fetchone()
+                if anchor is None:
+                    raise InvalidReplayCursor(
+                        "Usage reconciliation cursor is not a completed round",
+                        code="usage_reconciliation_cursor_invalid",
+                    )
+                query += " AND (created_at, round_id) > (?, ?)"
+                parameters.extend((anchor["created_at"], anchor["round_id"]))
+            rows = self._db.execute(
+                query + " ORDER BY created_at ASC, round_id ASC", tuple(parameters),
             ).fetchall()
             return tuple(self._model_round_from_row(row) for row in rows)
 

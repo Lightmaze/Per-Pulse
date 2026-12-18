@@ -55,12 +55,65 @@ def _image_command(argv: list[str]) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def _reconcile_usage_command(argv: list[str]) -> None:
+    """Recover existing usage gaps without starting the model runtime."""
+    import os
+
+    from pulse_harness.adapters.chat_http import model_factory_from_env
+    from pulse_harness.core import HarnessScope
+    from pulse_harness.core.errors import HarnessError
+    from pulse_system.product.launcher import SetupError, reconcile_usage
+
+    parser = argparse.ArgumentParser(
+        prog="per-pulse reconcile-usage",
+        description="Recover reported OpenRouter token usage for completed rounds; no model generation.",
+    )
+    parser.add_argument("--data-dir", type=Path, help="Existing Per Pulse workspace.")
+    parser.add_argument("--limit", type=int, default=25, help="Maximum lookups in this pass (1-100).")
+    parser.add_argument("--after-round", help="Continue after next_after_round_id; omit to retry earlier gaps.")
+    args = parser.parse_args(argv)
+    home = (args.data_dir or Path.home() / ".local" / "share" / "per-pulse").expanduser()
+    try:
+        factory = model_factory_from_env()
+        if factory is None:
+            parser.error("Configure the existing OpenRouter model in your terminal first.")
+        adapter = factory(HarnessScope("per-pulse-usage", "config", "config", 0, "config"))
+        try:
+            config = adapter.config
+        finally:
+            adapter.close()
+    except (ValueError, OverflowError):
+        parser.error("Invalid model configuration. Run per-pulse doctor.")
+    if config.provider_namespace != "openrouter":
+        parser.error("Usage lookup requires P_PULSE_PROVIDER_NAMESPACE=openrouter and the canonical endpoint.")
+    key = os.environ.get(config.credential_env)
+    if not key:
+        parser.error("The configured credential environment variable is missing or empty.")
+    try:
+        report = reconcile_usage(home, {
+            "endpoint": config.endpoint, "model": config.model,
+            "provider_namespace": config.provider_namespace,
+            "allow_local_http": config.allow_local_http,
+            "reasoning_field": config.reasoning_field,
+        }, key, limit=args.limit, after_round_id=args.after_round)
+    except SetupError as exc:
+        parser.error(str(exc))
+    except HarnessError as exc:
+        parser.error("Usage reconciliation failed: " + exc.code)
+    print(json.dumps(report, sort_keys=True))
+    if not report["complete"]:
+        raise SystemExit(3)
+
+
 def main(argv: list[str] | None = None) -> None:
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv[0] == "doctor":
         from .doctor import run as doctor_run
         doctor_run(argv[1:])
+        return
+    if argv and argv[0] == "reconcile-usage":
+        _reconcile_usage_command(argv[1:])
         return
     if argv and argv[0] == "image":
         _image_command(argv[1:])
