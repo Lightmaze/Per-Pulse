@@ -131,10 +131,10 @@ def _stopped(db, *, include_recovered_history=False):
 def _recovered_history(world, kernel, world_id):
     """Verify retained recovery evidence without changing either native store.
 
-    A recovered or timed-out World record remains uncertain after its Kernel
-    turn finishes. It is history, not permission to replay a request or an
-    effect. Native timeouts additionally require accepted input and the exact
-    cancelled Kernel turn; unfinished/uncertain effects are rejected separately.
+    An interrupted World record can remain uncertain after its Kernel turn
+    finishes. It is history, not permission to replay a request or an effect.
+    Native timeouts and lease-fenced cancellations require accepted input
+    and the exact cancelled Kernel turn; unfinished effects are rejected separately.
     """
     rows = world.execute(
         "SELECT t.id, t.engram_id, t.execution_context, t.error_code, "
@@ -146,19 +146,21 @@ def _recovered_history(world, kernel, world_id):
     for turn_id, engram_id, context, code, phase, settled, event_world, event_engram, status, event_settled, accepted in rows:
         recovered = code == 'process_recovered' and phase == 'recovery'
         timed_out = code == 'world_turn_timeout' and phase == 'kernel' and accepted == 1
+        fenced = code == 'lease_fenced' and phase == 'kernel' and accepted == 1
+        cancelled = timed_out or fenced
         _check(isinstance(turn_id, str) and 0 < len(turn_id) <= 256
-               and (recovered or timed_out) and bool(settled)
+               and (recovered or cancelled) and bool(settled)
                and event_world == world_id and event_engram == engram_id
                and status == 'uncertain' and bool(event_settled),
-               'uncertain World history is not a settled process recovery or native timeout')
+               'uncertain World history is not a settled process recovery, native timeout or lease-fenced cancellation')
         matches = kernel.execute(
             "SELECT world_id, engram_id, context_id, status FROM turns WHERE turn_id = ?",
             (turn_id,),
         ).fetchall()
         expected_context = '' if context == 'home' else context
         _check(len(matches) == 1 and matches[0][:3] == (world_id, engram_id, expected_context)
-               and matches[0][3] in (('cancelled',) if timed_out else ('succeeded', 'failed', 'cancelled')),
-               'timed-out World history has no matching cancelled Kernel turn' if timed_out else
+               and matches[0][3] in (('cancelled',) if cancelled else ('succeeded', 'failed', 'cancelled')),
+               'interrupted World history has no matching cancelled Kernel turn' if cancelled else
                'recovered World history has no matching finished Kernel turn')
     return [row[0] for row in rows]
 

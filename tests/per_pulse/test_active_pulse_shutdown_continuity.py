@@ -6,20 +6,28 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sqlite3
 import threading
 import time
+from contextlib import closing
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
 
 from material_fixture import MaterialFixture
 from per_pulse.app import create_app
 from per_pulse.service import PulseSettings
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
+from pulse_system.product import image
 from test_pulse_integration import client_for, connect, eventually, page, view
 
 
-def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cold_migration", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "posix", reason="cold Image requires POSIX"))])
+def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_path, monkeypatch, cold_migration):
     monkeypatch.setenv("PER_PULSE_SHUTDOWN_CONTINUITY_KEY", "explicit-synthetic-credential")
     entered, release, aborted = threading.Event(), threading.Event(), threading.Event()
     calls = []
@@ -207,7 +215,53 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
 
     with lock:
         before = len(calls)
-    # A plain restart restores the original user policy, not fixture defaults.
+    original_home = tmp_path
+    original_file = written
+    original_mtime = mtime
+    if cold_migration:
+        def rows(home, db, query, parameters=()):
+            with closing(sqlite3.connect((home / db).as_uri() + "?mode=ro", uri=True)) as conn:
+                return conn.execute(query, parameters).fetchall()
+        history = rows(tmp_path, "world.db", "SELECT id,error_code,error_phase,prompt_accepted FROM harness_turns WHERE state='uncertain'")
+        assert len(history) == 1
+        turn, code, phase, accepted = history[0]
+        assert (code, phase, accepted) == ("lease_fenced", "kernel", 1)
+        assert rows(tmp_path, "kernel.db", "SELECT status FROM turns WHERE turn_id=?", (turn,)) == [("cancelled",)]
+        assert rows(tmp_path, "world.db", "SELECT state FROM runtime_leases WHERE scope='pulse_world'") == [("released",)]
+        source_bytes = {name: (tmp_path / name).read_bytes() for name in ("world.db", "kernel.db")}
+        with pytest.raises(image.ImageError, match="unsettled native turns"):
+            image.save(tmp_path, tmp_path.parent / (tmp_path.name + "-default.zip"))
+        faults = [
+            ("wrong-phase", "world.db", "UPDATE harness_turns SET error_phase='transport' WHERE state='uncertain'", "settled process recovery"),
+            ("unaccepted", "world.db", "UPDATE harness_turns SET prompt_accepted=0 WHERE state='uncertain'", "settled process recovery"),
+            ("failed-kernel", "kernel.db", "UPDATE turns SET status='failed' WHERE turn_id=?", "matching cancelled Kernel"),
+            ("foreign-context", "kernel.db", "UPDATE turns SET context_id='work:other' WHERE turn_id=?", "matching cancelled Kernel"),
+            ("uncertain-effect", "kernel.db", "UPDATE actions SET status='uncertain'", "unfinished actions"),
+        ]
+        for name, db, statement, reason in faults:
+            broken = tmp_path.parent / (tmp_path.name + "-" + name)
+            shutil.copytree(tmp_path, broken)
+            with closing(sqlite3.connect(broken / db)) as conn, conn:
+                assert conn.execute(statement, (turn,) if "?" in statement else ()).rowcount > 0
+            refused = broken.with_suffix(".zip")
+            with pytest.raises(image.ImageError, match=reason):
+                image.save(broken, refused, include_recovered_history=True)
+            assert not refused.exists()
+        # Preserve the interrupted turn as history; do not replay it.
+        archive = tmp_path.parent / (tmp_path.name + "-cold.zip")
+        migrated = tmp_path.parent / (tmp_path.name + "-restored")
+        saved = image.save(tmp_path, archive, include_recovered_history=True)
+        assert saved["model_calls"] == 0 and saved["retained_uncertain_turns"] == [turn]
+        assert image.inspect(archive)["retained_uncertain_turns"] == [turn]
+        restored = image.restore(archive, migrated)
+        assert restored["world_id"] == world and restored["retained_uncertain_turns"] == [turn]
+        assert all((original_home / name).read_bytes() == data for name, data in source_bytes.items())
+        tmp_path = migrated
+        written = tmp_path / "workspace" / "foreground-checklist.md"
+        assert written.read_bytes() == foreground_bytes.encode()
+        mtime = written.stat().st_mtime_ns
+        assert not (original_home / "workspace" / "resumed-access.md").exists()
+    # A plain restart or cold migration restores the original user policy.
     with TestClient(create_app(tmp_path, **options), base_url="http://localhost") as client:
         runtime = client.app.state.pages.runtime
         assert (runtime.world_id, runtime.continuity_engram_id) == (world, subject)
@@ -251,3 +305,9 @@ def test_paused_shutdown_retains_sibling_influence_and_foreground_delivery(tmp_p
         assert not any(task.startswith("Selected update from Work ") or
                        context == local_contexts["INTERRUPTED_READER"]
                        for context, task, _ in calls[before_final_restart:]), calls[before_final_restart:]
+
+    if cold_migration:
+        assert original_file.stat().st_mtime_ns == original_mtime
+        assert original_file.read_bytes() == foreground_bytes.encode()
+        assert not (original_home / "workspace" / "resumed-access.md").exists()
+        assert all((original_home / name).read_bytes() == data for name, data in source_bytes.items())
