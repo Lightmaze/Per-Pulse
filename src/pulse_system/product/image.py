@@ -194,7 +194,8 @@ def save(home: Path, archive: Path, *, include_recovered_history: bool = False) 
     _check(os.name == 'posix', 'cold Image currently supports POSIX hosts')
     home, archive = home.expanduser().resolve(), archive.expanduser().absolute()
     _check(not archive.resolve().is_relative_to(home), 'save the image outside its source home')
-    _check(not (home/INCOMPLETE).exists(), 'source image restore is incomplete')
+    incomplete = home/INCOMPLETE
+    _check(not incomplete.exists() and not incomplete.is_symlink(), 'source image restore is incomplete')
     _check(not archive.exists() and not archive.is_symlink(), 'image output already exists')
     files, directories = _inventory(home)
     deadline = time.monotonic()+60
