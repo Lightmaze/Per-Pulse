@@ -9,8 +9,22 @@ from importlib.metadata import version
 import json
 from pathlib import Path
 import sys
+import tomllib
 
 from installed_wheel_smoke import run_workspace
+
+
+def require_installed_version(phase: str, installed_version: str, project_file: Path) -> None:
+    # The historical seed is pinned by the release workflow's published checksum.
+    # The resume wheel must match the source checkout being packaged, not the
+    # previous release number or the wheel's own self-reported version.
+    expected = "0.1.0a43"
+    if phase == "resume":
+        with project_file.open("rb") as project:
+            expected = tomllib.load(project)["project"]["version"]
+    assert installed_version == expected, (
+        f"{phase}: expected Per Pulse {expected}, installed {installed_version}"
+    )
 
 
 def main() -> None:
@@ -22,8 +36,10 @@ def main() -> None:
     receipt = args.directory.resolve() / "upgrade-receipt.json"
     installed_version = version("per-pulse")
     assert sys.prefix != sys.base_prefix, "Use the isolated installed wheel"
+    require_installed_version(
+        args.phase, installed_version, Path(__file__).resolve().parents[2] / "pyproject.toml",
+    )
     if args.phase == "seed":
-        assert installed_version == "0.1.0a43", installed_version
         assert not root.exists() and not receipt.exists()
         expected = run_workspace(root, example=False, fake_provider=False, exercise=True)
         assert (root / "world.db").is_file()
@@ -31,7 +47,6 @@ def main() -> None:
         receipt.write_text(json.dumps(expected), encoding="utf-8")
         print("Published a43: created and restarted sourced Home/Work history.")
     else:
-        assert installed_version == "0.1.0a44", installed_version
         assert (root / "world.db").is_file()
         expected = json.loads(receipt.read_text(encoding="utf-8"))
         run_workspace(root, example=False, fake_provider=False, expected=expected)
