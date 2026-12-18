@@ -336,21 +336,63 @@ jobs:
           PER_PULSE_INSTALLED_PYTHON="$RUNNER_TEMP/per-pulse-wheel-venv/bin/python" \
           node tests/browser/image_materials_flow.mjs
 
+      - name: Ensure Chinese labels have a font on the runner
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cjk-evidence"
+          if python tests/release/check_cjk_fonts.py > "$RUNNER_TEMP/cjk-evidence/font-before.json"; then
+            echo "Existing fonts cover the Chinese labels"
+          else
+            timeout 180 sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install --no-install-recommends -y fonts-noto-cjk
+            fc-cache -f
+          fi
+          python tests/release/check_cjk_fonts.py > "$RUNNER_TEMP/cjk-evidence/font-after.json"
+          cat "$RUNNER_TEMP/cjk-evidence/font-after.json"
+          fc-match :lang=zh-cn > "$RUNNER_TEMP/cjk-evidence/font-match.txt"
+      - name: Verify installed Direction and Activity in English and Chinese
+        shell: bash
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/per-pulse-browser-tools/node_modules/playwright"
+          export PER_PULSE_PYTHON="$RUNNER_TEMP/per-pulse-wheel-venv/bin/python"
+          export PYTHONSAFEPATH=1
+          unset PYTHONPATH PYTHONHOME
+          "$PER_PULSE_PYTHON" -I -c 'import sys, pathlib, per_pulse; assert pathlib.Path(per_pulse.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())'
+          PER_PULSE_QA_OUTPUT="$RUNNER_TEMP/cjk-evidence/direction" timeout --kill-after=10s 180s node tests/browser/direction_flow.mjs
+          PER_PULSE_WORK_LEARNING_SCREENSHOTS="$RUNNER_TEMP/cjk-evidence/learning" timeout --kill-after=10s 180s node tests/browser/work_learning_flow.mjs
+          for image in phone-home phone-overview phone-results small-results phone-preview; do
+            test -s "$RUNNER_TEMP/cjk-evidence/direction/$image.png"
+          done
+          test -s "$RUNNER_TEMP/cjk-evidence/learning/work-learning-zh-mobile.png"
+      - name: Keep installed Chinese visual evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-chinese-visual-evidence
+          path: ${{ runner.temp }}/cjk-evidence
+          if-no-files-found: error
+          retention-days: 7
+
   verify:
-    needs: [native-tests, source-browser, installed-wheel]
+    needs: [native-tests, source-browser, installed-wheel, windows, browser-journey, docker-recovery]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require all native and installed checks
+      - name: Require all execution jobs
         env:
           NATIVE: ${{ needs.native-tests.result }}
           BROWSER: ${{ needs.source-browser.result }}
           WHEEL: ${{ needs.installed-wheel.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          JOURNEY: ${{ needs.browser-journey.result }}
+          DOCKER: ${{ needs.docker-recovery.result }}
         run: |
           test "$NATIVE" = success
           test "$BROWSER" = success
           test "$WHEEL" = success
+          test "$WINDOWS" = success
+          test "$JOURNEY" = success
+          test "$DOCKER" = success
 
   windows:
     runs-on: windows-latest
