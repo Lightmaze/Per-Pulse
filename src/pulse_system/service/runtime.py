@@ -3656,11 +3656,18 @@ class _RuntimeShutdownCoordinator:
             engine = getattr(self, "_engine", None)
             engine_task = None
             runtime_tick_task = None
+            terminal_drain_done = (
+                threading.Event() if engine is not None
+                and trigger is RuntimeShutdownTrigger.CLOSE
+                and _is_native_kernel_runtime(active_harness) else None
+            )
             if engine is not None:
                 engine_task = launch(
                     "pulse_engine",
                     lambda: engine.close(
                         deadline=settle_deadline,
+                        **({"terminal_drain_done": terminal_drain_done}
+                           if terminal_drain_done is not None else {}),
                         abort=(
                             None
                             if active_harness is None
@@ -3674,15 +3681,21 @@ class _RuntimeShutdownCoordinator:
                 )
             harness_task = None
             if active_harness is not None:
-                harness_task = launch(
-                    "harness",
-                    lambda: self._close_harness_component(
+                def close_harness():
+                    if terminal_drain_done is not None:
+                        # Do not retire the exact parked Kernel owner before
+                        # its already terminal result has a bounded chance to
+                        # publish. No extension of the shutdown deadline.
+                        terminal_drain_done.wait(timeout=settle_deadline.remaining_seconds())
+                    return self._close_harness_component(
                         active_harness,
                         deadline=deadline,
                         after_publication_revoke=(
                             trigger is not RuntimeShutdownTrigger.CLOSE
                         ),
-                    ),
+                    )
+                harness_task = launch(
+                    "harness", close_harness,
                     (
                         ShutdownProcessTreeState.NOT_APPLICABLE
                         if getattr(self, "_harness_kind", None)
@@ -6134,6 +6147,7 @@ class RuntimeService(_RuntimeShutdownCoordinator):
                 world_storage=self._storage, posture=self._native_posture,
                 background_main_round_limit_for_turn=self._native_kernel_background_main_round_limit_for_turn,
                 retain_round_slice_supersession=self._retain_native_round_slice_supersession,
+                terminal_projection_guard=lambda: self._current_runtime_fence(require_accepting=False),
             )
         self._purpose_governance = PurposeGovernance(
             c.db_path,

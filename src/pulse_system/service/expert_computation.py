@@ -451,8 +451,9 @@ class ExpertRuntime:
                 "omitted_posture_revisions": (packet.get("offered_posture_revisions", [])
                                                + packet.get("omitted_posture_revisions", []))}
 
-    def record_outcome(self, main_store, scope, result):
-        self.guard()
+    def record_outcome(self, main_store, scope, result, *, settlement_guard=None):
+        # Recording an existing result is not a new expert computation.
+        (settlement_guard or self.guard)()
         if result.status.value not in {"succeeded", "failed", "cancelled"}:
             return
         actions = main_store.actions_for_turn(scope, limit=128)

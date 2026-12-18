@@ -531,6 +531,9 @@ class PulseEngine:
         self._parked: dict[
             str, tuple[PulseEvent, CenterReservation | None, PulseParked]
         ] = {}
+        # Track only short projections of already-terminal parked turns.
+        # A queued projection can be reclaimed without resubmitting its input.
+        self._terminal_resumes: dict[Future, PulseParked] = {}
         self._succession_lock = threading.RLock()
         self._succession_pending: dict[str, _SuccessionRequest] = {}
         self._succession_inflight: dict[Future, _SuccessionRequest] = {}
@@ -707,6 +710,7 @@ class PulseEngine:
         *,
         deadline: ShutdownDeadline | None = None,
         abort: Callable[[str], None] | None = None,
+        terminal_drain_done: threading.Event | None = None,
     ) -> tuple[ShutdownComponentReport, ...]:
         """Freeze dispatch and return before one non-extendable deadline.
 
@@ -725,6 +729,8 @@ class PulseEngine:
         with self._shutdown_lock:
             reports = self._shutdown_reports
             if reports is not None:
+                if terminal_drain_done is not None:
+                    terminal_drain_done.set()
                 return reports
             if self._shutdown_started:
                 first_caller = False
@@ -740,14 +746,25 @@ class PulseEngine:
                 succession_executor = self._succession_executor
                 self._pulse_executor = None
                 self._succession_executor = None
-                pulse_entries = list(self._inflight.items())
                 parked_entries = list(self._parked.values())
                 self._parked.clear()
+                terminal_futures = set()
+                if terminal_drain_done is not None:
+                    for future, signal in tuple(self._terminal_resumes.items()):
+                        if future.cancel():
+                            event, reservation = self._inflight.pop(future)
+                            self._terminal_resumes.pop(future)
+                            parked_entries.append((event, reservation, signal))
+                        else:
+                            terminal_futures.add(future)
+                pulse_entries = list(self._inflight.items())
                 with self._succession_lock:
                     self._succession_pending.clear()
                     succession_entries = list(self._succession_inflight.items())
 
         if not first_caller:
+            if terminal_drain_done is not None:
+                terminal_drain_done.set()
             self._shutdown_finished.wait(timeout=deadline.remaining_seconds())
             with self._shutdown_lock:
                 if self._shutdown_reports is not None:
@@ -774,11 +791,26 @@ class PulseEngine:
         cancelled_pulses = 0
         cancelled_successions = 0
         running_engrams: list[str] = []
+        parked_count = len(parked_entries)
+        parked_unresolved = 0
+        if terminal_drain_done is not None:
+            try:
+                remaining = []
+                for entry in parked_entries:
+                    if deadline.expired or not self._shutdown_parked_ready(entry[2]):
+                        remaining.append(entry)
+                        continue
+                    parked_unresolved += self._finish_shutdown_parked(*entry)
+                parked_entries = remaining
+                if terminal_futures and not deadline.expired:
+                    wait(terminal_futures, timeout=deadline.remaining_seconds())
+            finally:
+                terminal_drain_done.set()
 
         for future, (event, _reservation) in pulse_entries:
             if future.cancel():
                 cancelled_pulses += 1
-            elif not future.done():
+            elif not future.done() and future not in terminal_futures:
                 running_engrams.append(event.engram_id)
         running_engrams.extend(
             event.engram_id for event, _reservation, _signal in parked_entries
@@ -831,31 +863,11 @@ class PulseEngine:
         # terminal without creating a new model request or a living activation.
         for thread in abort_threads:
             thread.join(timeout=deadline.remaining_seconds())
-        parked_unresolved = 0
         for event, reservation, signal in parked_entries:
-            terminal = False
-            try:
-                if signal.ready():
-                    try:
-                        signal.resume()
-                    except HarnessError:
-                        # An explicit Stop produces a failed causal turn, not
-                        # a successful assistant or a replayable input.
-                        pass
-                    terminal = True
-            except Exception:  # noqa: BLE001 - recovery owns unknown state
-                pass
-            if reservation is not None and self._scheduler is not None:
-                try:
-                    self._scheduler.settle(
-                        reservation.id,
-                        CenterReservationOutcome.FAILED
-                        if terminal else CenterReservationOutcome.UNCERTAIN,
-                    )
-                except Exception:
-                    parked_unresolved += 1
-            if not terminal:
-                parked_unresolved += 1
+            if not deadline.expired and self._shutdown_parked_ready(signal):
+                parked_unresolved += self._finish_shutdown_parked(event, reservation, signal)
+            else:
+                parked_unresolved += self._finish_shutdown_parked(event, reservation, None)
 
         finalizers = {
             "pulse_workers": self._start_executor_finalizer(
@@ -919,7 +931,7 @@ class PulseEngine:
             component="pulse_workers",
             started_at=started_at,
             started_monotonic=started_monotonic,
-            active_before=len(pulse_entries) + len(parked_entries),
+            active_before=len(pulse_entries) + parked_count,
             unresolved=pulse_unresolved,
             cancelled=cancelled_pulses,
             errors=pulse_errors,
@@ -939,7 +951,7 @@ class PulseEngine:
                         if abort_threads else ShutdownCancelState.UNKNOWN),
                 started_at=started_at,
                 started_monotonic=started_monotonic,
-                active_before=len(pulse_entries) + len(parked_entries),
+                active_before=len(pulse_entries) + parked_count,
                 unresolved=parked_unresolved,
                 error_code=("shutdown_bookkeeping_failed" if pulse_errors
                             else "detached_turn_recovery_required"),
@@ -1059,6 +1071,44 @@ class PulseEngine:
         threading.Thread(target=finalize, name=name, daemon=True).start()
         return done
 
+    @staticmethod
+    def _shutdown_parked_ready(signal: PulseParked) -> bool:
+        try:
+            return signal.ready()
+        except Exception:  # noqa: BLE001 - recovery owns unknown state
+            return False
+
+    def _finish_shutdown_parked(self, event, reservation, signal) -> int:
+        """Settle the original terminal once, without any living activation."""
+        outcome = CenterReservationOutcome.UNCERTAIN
+        unresolved = 0
+        if signal is not None:
+            try:
+                result = signal.resume()
+            except HarnessError:
+                outcome = CenterReservationOutcome.FAILED
+            except Exception:  # noqa: BLE001 - recovery owns unknown state
+                pass
+            else:
+                outcome = CenterReservationOutcome.SUCCEEDED
+                try:
+                    self._runtime.consume_budget(
+                        result.input_tokens, result.output_tokens,
+                        result.cached_tokens, result.cache_write_tokens,
+                    )
+                except Exception:  # noqa: BLE001 - accounting uncertain
+                    unresolved += 1
+                self._record("pulse_shutdown_settled", engram=event.engram_id,
+                             event_id=event.event_id)
+        if outcome is CenterReservationOutcome.UNCERTAIN:
+            unresolved += 1
+        if reservation is not None and self._scheduler is not None:
+            try:
+                self._scheduler.settle(reservation.id, outcome)
+            except Exception:  # noqa: BLE001 - Runtime recovery owns the row
+                unresolved += 1
+        return unresolved
+
     def _reap_shutdown_pulses(
         self,
         entries: list[tuple[Future, tuple[PulseEvent, CenterReservation | None]]],
@@ -1077,6 +1127,7 @@ class PulseEngine:
                 if not future.done():
                     continue
                 self._inflight.pop(future, None)
+                self._terminal_resumes.pop(future, None)
                 claimed.add(future)
                 try:
                     attempt = future.result()
@@ -2582,6 +2633,7 @@ class PulseEngine:
                     return
                 future = executor.submit(self._resume_one, event, parked)
                 self._inflight[future] = (event, reservation)
+                self._terminal_resumes[future] = parked
                 self._parked.pop(turn_id)
             self._record(
                 "approval_turn_resumed",
@@ -2605,6 +2657,7 @@ class PulseEngine:
                         raise RuntimeError("pulse worker did not stop during shutdown")
                     continue
                 self._inflight.pop(future, None)
+                self._terminal_resumes.pop(future, None)
                 try:
                     attempt = future.result()
                 except CancelledError:

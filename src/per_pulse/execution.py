@@ -21,6 +21,7 @@ from pulse_harness.core.errors import HarnessError, ScopeConflict, StoreUnavaila
 from pulse_harness.core.replay import redact_text, stored_payload_flags
 from pulse_harness.adapters import command_output, web_read
 from pulse_system.core.causality import CausalTransitionError
+from pulse_system.core.types.models import HarnessTurnState
 from pulse_system.service import native_replay
 
 
@@ -438,6 +439,17 @@ class PageExecution:
                     TurnStatus.FAILED: "error", TurnStatus.BLOCKED: "needs_attention",
                     TurnStatus.WAITING_APPROVAL: "needs_attention",
                 }.get(turn.status, "working")
+                # A detached approval can finish in the Kernel before its
+                # original World turn publishes the reply and source. Do not
+                # present that delivery as idle until the same turn settles.
+                if turn.status is TurnStatus.SUCCEEDED:
+                    delivery = self.runtime.causal_ledger.get_turn_for_world(
+                        turn.scope.turn_id, turn.scope.world_id,
+                    )
+                    if (delivery is not None and delivery.engram_id == turn.scope.engram_id
+                            and delivery.execution_context == (turn.scope.context_id or "home")
+                            and delivery.state is HarnessTurnState.RUNNING):
+                        status = "working"
             # Old uncertainty remains evidence, not a permanent demand to stop
             # later successful work. Only the current unresolved turn can need
             # an actionable recovery decision in this page's controls.

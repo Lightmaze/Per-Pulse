@@ -660,11 +660,12 @@ class KernelHarnessRuntime:
                    attention=None, notice=None, input_for_turn: Callable[[str, str], str | None] | None = None,
                    world_storage=None, posture=None,
                    background_main_round_limit_for_turn=None,
-                   retain_round_slice_supersession=None) -> None:
+                   retain_round_slice_supersession=None, terminal_projection_guard=None) -> None:
         """Called by RuntimeService after it owns/reconciles the durable world."""
         if self.kernel is not None:
             raise RuntimeError("Kernel runtime is already bound")
         self._world_id, self._guard_callback, self._publication = world_id, guard, publication
+        self._terminal_projection_guard = terminal_projection_guard or guard
         self._history_lineage = history_lineage
         self._context_for_turn = context_for_turn
         self._input_for_turn = input_for_turn
@@ -1299,13 +1300,22 @@ class KernelHarnessRuntime:
                         self._active.pop(active_key, None)
                     self._lock.notify_all()
 
-    def _project_terminal(self, engram_id, scope, runtime, result, expired):
+    def _project_terminal(self, engram_id, scope, runtime, result, expired, *, parked_projection=False):
         """Project a settled original Kernel turn; never rerun a prompt."""
         assert self.kernel is not None
         rounds = self.kernel.store.model_rounds_for_turn(scope)
         if self.expert is not None:
             try:
-                self.expert.record_outcome(self.kernel.store, scope, result)
+                if parked_projection:
+                    # Preserve the exact outcome of already-admitted expert
+                    # decisions, without opening expert/model admission.
+                    with self._publication.transaction_guard():
+                        self.expert.record_outcome(
+                            self.kernel.store, scope, result,
+                            settlement_guard=self._check_terminal_projection,
+                        )
+                else:
+                    self.expert.record_outcome(self.kernel.store, scope, result)
             except (sqlite3.Error, ValueError):
                 # Keep successful work deliverable; an unrecorded outcome
                 # cannot receive training credit and stays visibly pending.
@@ -1393,10 +1403,20 @@ class KernelHarnessRuntime:
         except (KernelError, sqlite3.Error, ValueError, KeyError):
             return False
 
+    def _check_terminal_projection(self):
+        # The admission fence also closes at graceful stop. Only the exact
+        # already-admitted terminal projection may use the still-live permit.
+        if self._closed or self._closing or self.kernel is None:
+            raise LeaseFenced("world Kernel runtime is closed")
+        try:
+            self._terminal_projection_guard()
+        except Exception as exc:
+            raise LeaseFenced("world runtime owner is no longer current") from exc
+
     def resume_parked_turn(self, engram_id: str, turn_id: str) -> HarnessTurnResult:
         """Finalize the same already-executed turn; no second model admission."""
         with self._lock:
-            self._check()
+            self._check_terminal_projection()
             parked = self._parked_turns.get(turn_id)
             if parked is None or parked[0].engram_id != engram_id:
                 raise _error("kernel_parked_turn_unknown",
@@ -1404,14 +1424,14 @@ class KernelHarnessRuntime:
             scope, runtime, expired, timer, active_key = parked
             run_lock = self._runner_locks[scope.session_id]
         with run_lock:
-            self._check()
+            self._check_terminal_projection()
             result = runtime.runner._outcome(scope)
             if result.status not in _TERMINAL:
                 raise _error("kernel_parked_turn_not_terminal",
                              "the original turn is still awaiting completion", accepted=True)
             try:
                 return self._project_terminal(
-                    engram_id, scope, runtime, result, expired,
+                    engram_id, scope, runtime, result, expired, parked_projection=True,
                 )
             except KernelError as exc:
                 raise _error(exc.code, str(exc), accepted=True) from exc
