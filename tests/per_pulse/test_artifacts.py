@@ -589,15 +589,6 @@ def test_undo_receipt_recovery_keeps_native_workspace_boundary(tmp_path, monkeyp
         assert item["actionId"] == action_id
         assert target.read_text(encoding="utf-8") == after
 
-        # The already-restored version is recognized on a genuine workspace
-        # path, including the absence of an originally new file.
-        if preexisting:
-            target.write_text(before, encoding="utf-8", newline="")
-        else:
-            target.unlink()
-        assert pages.artifacts._has_before_image(item)
-        target.write_text(after, encoding="utf-8", newline="")
-
         external = tmp_path / "outside-workspace"
         external.mkdir()
         if preexisting:
@@ -606,7 +597,6 @@ def test_undo_receipt_recovery_keeps_native_workspace_boundary(tmp_path, monkeyp
         workspace.rename(displaced)
         try:
             workspace.symlink_to(external, target_is_directory=True)
-            assert not pages.artifacts._has_before_image(item)
             with monkeypatch.context() as injected:
                 def digest_conflict(*_args, **_kwargs):
                     raise WorkspaceDigestConflict("Simulated lost Undo receipt")
@@ -1335,3 +1325,451 @@ def test_file_changed_during_new_work_preparation_does_not_leave_empty_front(tmp
         ) == []
     with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
         assert {row["id"] for row in client.app.state.pages.runtime.list_task_fronts()} == before
+
+
+@pytest.mark.parametrize("initial,later_versions", [
+    (None, ("Later report.\n", "Original report.\n")),
+    (None, ("Original report.\n",)),
+    ("User draft.\n", ("Later report.\n", "Original report.\n")),
+    ("User draft.\n", ("User draft.\n",)),
+])
+def test_undo_cannot_remove_a_later_independent_same_digest_effect(
+        tmp_path, monkeypatch, initial, later_versions):
+    """The original Work is not the owner of a later independent write.
+
+    Real native approvals, checkpoint effects, API, files and cold restarts;
+    model tool choices are explicitly synthetic.
+    """
+    original = "Original report.\n"
+    versions = (original, *later_versions)
+    requests = []
+    plans = {}
+    previous = initial
+    for index, content in enumerate(versions):
+        plans[f"IDENTITY_WRITE_{index}"] = {
+            "path": "shared-result.txt",
+            "expected_digest": _sha(previous) if previous is not None else None,
+            "content": content,
+        }
+        previous = content
+    factory = _factory(monkeypatch, plans, requests)
+    target = tmp_path / "workspace" / "shared-result.txt"
+    actions = []
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        if initial is not None:
+            target.write_bytes(initial.encode("utf-8"))
+        pages = client.app.state.pages
+        for index, content in enumerate(versions):
+            work = _page(client, f"IDENTITY_WRITE_{index}")
+            action = _approve(pages.execution, work)
+            receipt, = pages.artifacts.snapshot(work)["artifacts"]
+            assert receipt["actionId"] == action
+            assert receipt["sha256"] == _sha(content)
+            assert target.read_bytes() == content.encode("utf-8")
+            actions.append((work, action))
+        assert len({action for _, action in actions}) == len(versions)
+
+    request_count = len(requests)
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        work, action = actions[0]
+        blocked = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+        # Check bytes first: a 200 or an error response must not destroy B's file.
+        assert target.is_file(), blocked.text
+        assert target.read_bytes() == versions[-1].encode("utf-8"), blocked.text
+        assert blocked.status_code == 409, blocked.text
+        assert not client.app.state.pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
+        later_work, later_action = actions[-1]
+        assert client.get(f"/api/pages/{later_work}/artifacts/{later_action}/download").content == versions[-1].encode("utf-8")
+
+    # A legitimate reverse-order Undo remains possible across each restart.
+    for index in reversed(range(len(actions))):
+        work, action = actions[index]
+        with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+            restored = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["artifact"]["undone"]
+            previous = versions[index - 1] if index else initial
+            if previous is None:
+                assert not target.exists()
+            else:
+                assert target.read_bytes() == previous.encode("utf-8")
+    assert len(requests) == request_count
+
+
+def test_interrupted_same_content_undo_does_not_release_an_older_effect(tmp_path, monkeypatch):
+    """An inverse effect without its commit receipt never authorizes another Undo."""
+    from pulse_harness.adapters import workspace as adapter
+
+    content = "Independent report.\n"
+    requests = []
+    factory = _factory(monkeypatch, {
+        "FIRST_WRITE": {"path": "shared.txt", "expected_digest": None, "content": content},
+        "LATER_WRITE": {"path": "shared.txt", "expected_digest": _sha(content), "content": content},
+    }, requests)
+    target = tmp_path / "workspace" / "shared.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        first = _page(client, "FIRST_WRITE")
+        first_action = _approve(pages.execution, first)
+        later = _page(client, "LATER_WRITE")
+        later_action = _approve(pages.execution, later)
+        atomic_write = adapter._atomic_write_bytes
+
+        def lose_commit(path, data):
+            if path.name == "metadata.json" and json.loads(data).get("restore_state") == "committed":
+                raise OSError("injected interruption before inverse receipt")
+            return atomic_write(path, data)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(adapter, "_atomic_write_bytes", lose_commit)
+            interrupted = client.post(f"/api/pages/{later}/artifacts/{later_action}/undo", json={})
+        assert interrupted.status_code == 500, interrupted.text
+        assert interrupted.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert target.read_bytes() == content.encode("utf-8")
+
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        for work, action in ((later, later_action), (first, first_action)):
+            refused = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+            assert refused.status_code == 500, refused.text
+            assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
+            assert not client.app.state.pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
+            assert target.read_bytes() == content.encode("utf-8")
+
+@pytest.mark.parametrize("receipt", ["pending", "missing", "invalid_json", "foreign_identity", "invalid_state"])
+def test_pending_inverse_cannot_supply_current_work_source(tmp_path, monkeypatch, receipt):
+    """Unconfirmed inverse effects preserve history, not current file attribution."""
+    from pulse_harness.adapters import workspace as adapter
+
+    content = "A source report.\n"
+    requests = []
+    factory = _factory(monkeypatch, {
+        "FIRST_WRITE": {"path": "shared.txt", "expected_digest": None, "content": content},
+        "LATER_WRITE": {"path": "shared.txt", "expected_digest": _sha(content), "content": content},
+    }, requests)
+    target = tmp_path / "workspace" / "shared.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        first = _page(client, "FIRST_WRITE")
+        _approve(pages.execution, first)
+        later = _page(client, "LATER_WRITE")
+        action = _approve(pages.execution, later)
+        receiver = _page(client, "Use the later report.")
+        # Creating a Work starts its initial turn asynchronously. Settle that
+        # legitimate turn before closing the World, so a restart does not
+        # race the negative source checks with unrelated pending work.
+        receiver_turn = _wait(pages.execution, receiver, lambda view:
+            view["turnId"] is not None and view["status"] == "idle")["turnId"]
+        artifact, = pages.artifacts.snapshot(later)["artifacts"]
+        identity = {
+            "X-Per-Pulse-World": pages.runtime.world_id,
+            "X-Per-Pulse-Service-Instance": pages.service_instance_id,
+        }
+        source = {"path": artifact["path"], "sha256": artifact["sha256"],
+                  "sourcePageId": later, "sourceArtifactId": action}
+        linked = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json=source)
+        assert linked.status_code == 201, linked.text
+        linked_id = linked.json()["material"]["id"]
+        assert client.get(f"/api/pages/{later}/artifacts/{action}").json()["content"] == content
+        preview = client.get(f"/api/pages/{receiver}/materials/{linked_id}")
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["content"] == content
+        downloaded = client.get(f"/api/pages/{receiver}/materials/{linked_id}/download",
+                                headers=identity)
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == content.encode()
+        atomic_write = adapter._atomic_write_bytes
+
+        def lose_commit(path, data):
+            if path.name == "metadata.json" and json.loads(data).get("restore_state") == "committed":
+                raise OSError("injected interruption before inverse receipt")
+            return atomic_write(path, data)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(adapter, "_atomic_write_bytes", lose_commit)
+            refused = client.post(f"/api/pages/{later}/artifacts/{action}/undo", json={})
+        assert refused.status_code == 500, refused.text
+        assert refused.json()["error"]["code"] == "artifact_undo_uncertain"
+        checkpoint = pages.execution._kernel.checkpoint_root / artifact["checkpointId"] / "metadata.json"
+        assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "pending"
+        assert target.read_bytes() == content.encode()
+
+    settled_requests = len(requests)
+
+    # Losing or damaging the only inverse receipt must not turn uncertainty
+    # into a verified current origin. The original file bytes are unchanged.
+    if receipt == "missing":
+        checkpoint.unlink()
+    elif receipt == "invalid_json":
+        checkpoint.write_bytes(b"{")
+    elif receipt != "pending":
+        metadata = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if receipt == "foreign_identity":
+            metadata["authority_digest"] = "0" * 64
+        else:
+            metadata["restore_state"] = "unknown"
+        checkpoint.write_text(json.dumps(metadata), encoding="utf-8")
+    saved_receipt = checkpoint.read_bytes() if checkpoint.exists() else None
+
+    # The inverse may have run although the same bytes are still present.
+    # Do not mark the historical action undone or reapply the physical effect.
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        assert pages.execution.snapshot(receiver)["turnId"] == receiver_turn
+        assert pages.execution.snapshot(receiver)["status"] == "idle"
+        assert len(requests) == settled_requests
+        assert not pages.runtime.kernel_service._runtimes
+        original, = pages.artifacts.snapshot(later)["artifacts"]
+        assert original["id"] == action and not original["undone"]
+        identity = {
+            "X-Per-Pulse-World": pages.runtime.world_id,
+            "X-Per-Pulse-Service-Instance": pages.service_instance_id,
+        }
+        for suffix in ("", "/download"):
+            refused = client.get(f"/api/pages/{later}/artifacts/{action}{suffix}")
+            assert refused.status_code == 409, refused.text
+            expected = "artifact_undo_uncertain" if receipt == "pending" else "artifact_origin_unavailable"
+            assert refused.json()["error"]["code"] == expected
+            assert content not in refused.text
+            material = client.get(f"/api/pages/{receiver}/materials/{linked_id}{suffix}",
+                                  headers=identity)
+            assert material.status_code == 409, material.text
+            assert material.json()["error"]["code"] == "material_unavailable"
+            assert content not in material.text
+        new_ref = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json=source)
+        assert new_ref.status_code == 409, new_ref.text
+        assert new_ref.json()["error"]["code"] == "material_artifact_unavailable"
+        before_requests = len(requests)
+        refused_send = client.post(f"/api/pages/{receiver}/messages", headers=identity, json={
+            "content": "Continue with the unverified source.", "materials": [linked_id],
+        })
+        assert refused_send.status_code == 409, refused_send.text
+        assert refused_send.json()["error"]["code"] == "material_unavailable"
+        before_fronts = {row["id"] for row in pages.runtime.list_task_fronts()}
+        refused_work = client.post("/api/pages", json={
+            "title": "Continue the unverified result", "instruction": "Inspect this source.",
+            "sourcePageId": later,
+            "sourceArtifact": {"id": action, "pageId": later,
+                               "path": artifact["path"], "sha256": artifact["sha256"]},
+        })
+        assert refused_work.status_code == 409, refused_work.text
+        assert {row["id"] for row in pages.runtime.list_task_fronts()} == before_fronts
+        assert len(requests) == before_requests
+
+        # The owner may still explicitly use the current workspace bytes
+        # without making the unconfirmed producing-action claim.
+        plain = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json={
+            "path": artifact["path"], "sha256": artifact["sha256"],
+        })
+        assert plain.status_code == 201, plain.text
+        plain_material = plain.json()["material"]
+        assert not plain_material.get("originArtifactId")
+        downloaded = client.get(
+            f"/api/pages/{receiver}/materials/{plain_material['id']}/download",
+            headers=identity,
+        )
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == content.encode()
+        retry = client.post(f"/api/pages/{later}/artifacts/{action}/undo", json={})
+        assert retry.status_code == (500 if receipt == "pending" else 409), retry.text
+        assert retry.json()["error"]["code"] == (
+            "artifact_undo_uncertain" if receipt == "pending" else "artifact_undo_unavailable"
+        )
+        assert target.read_bytes() == content.encode()
+        assert (checkpoint.read_bytes() if checkpoint.exists() else None) == saved_receipt
+        assert len(requests) == settled_requests
+        assert not pages.runtime.kernel_service._runtimes
+
+        # The rejected source must not prevent the owner from continuing the
+        # same Work with an explicitly selected current file.
+        sent = client.post(f"/api/pages/{receiver}/messages", headers=identity, json={
+            "content": "Continue using the current workspace file.",
+            "materials": [plain_material["id"]],
+        })
+        assert sent.status_code == 202, sent.text
+        assert sent.json()["view"]["messages"][-1]["materials"] == [plain_material]
+        _wait(pages.execution, receiver, lambda view:
+            view["turnId"] != receiver_turn and view["turnId"] is not None
+            and view["status"] == "idle")
+        assert len(requests) > settled_requests
+        assert "Continue using the current workspace file." in json.dumps(requests[-1]["messages"])
+        assert target.read_bytes() == content.encode()
+        assert (checkpoint.read_bytes() if checkpoint.exists() else None) == saved_receipt
+
+
+@pytest.mark.parametrize("initial", [None, "Owner's draft.\n"])
+@pytest.mark.parametrize("same_bytes", [False, True])
+def test_undo_preserves_an_external_replacement_during_pending_receipt(
+        tmp_path, monkeypatch, initial, same_bytes):
+    """The write lane does not lock out the owner's external editor."""
+    from pulse_harness.adapters import workspace as adapter
+
+    content = "Completed report.\n"
+    replacement = content if same_bytes else "Owner's newer revision.\n"
+    requests = []
+    factory = _factory(monkeypatch, {
+        "RACE_WRITE": {
+            "path": "report.txt",
+            "expected_digest": _sha(initial) if initial is not None else None,
+            "content": content,
+        },
+    }, requests)
+    target = tmp_path / "workspace" / "report.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        if initial is not None:
+            target.write_bytes(initial.encode("utf-8"))
+        pages = client.app.state.pages
+        work = _page(client, "RACE_WRITE")
+        action = _approve(pages.execution, work)
+        atomic_write = adapter._atomic_write_bytes
+        injected = []
+
+        def external_edit_after_pending(path, data):
+            atomic_write(path, data)
+            if path.name == "metadata.json" and json.loads(data).get("restore_state") == "pending":
+                editor_file = target.with_name("editor-save.tmp")
+                editor_file.write_bytes(replacement.encode("utf-8"))
+                os.replace(editor_file, target)
+                injected.append(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(adapter, "_atomic_write_bytes", external_edit_after_pending)
+            rejected = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+        assert len(injected) == 1
+        assert target.is_file(), rejected.text
+        assert target.read_bytes() == replacement.encode("utf-8"), rejected.text
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["error"]["code"] == "artifact_version_changed"
+        assert not pages.artifacts.snapshot(work)["artifacts"][0]["undone"]
+        assert json.loads(injected[0].read_bytes()).get("restore_state") is None
+
+    # A clean pre-effect rejection is not an uncertain physical effect. The
+    # owner can restore the expected version and explicitly request Undo again.
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        assert target.read_bytes() == replacement.encode("utf-8")
+        if not same_bytes:
+            still_changed = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+            assert still_changed.status_code == 409, still_changed.text
+            assert target.read_bytes() == replacement.encode("utf-8")
+            target.write_bytes(content.encode("utf-8"))
+        restored = client.post(f"/api/pages/{work}/artifacts/{action}/undo", json={})
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["artifact"]["undone"]
+        if initial is None:
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == initial.encode("utf-8")
+
+
+def test_committed_undo_with_lost_event_cannot_revive_a_work_source(tmp_path, monkeypatch):
+    """The sealed inverse receipt remains authoritative after interrupted delivery."""
+    content = "A report with its original Work source.\n"
+    factory = _factory(monkeypatch, {
+        "WRITE_REPORT": {"path": "report.md", "expected_digest": None, "content": content},
+    }, [])
+    target = tmp_path / "workspace" / "report.md"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        producer = _page(client, "WRITE_REPORT")
+        action_id = _approve(pages.execution, producer)
+        artifact, = pages.artifacts.snapshot(producer)["artifacts"]
+        receiver = _page(client, "Continue using the report.")
+        identity = {
+            "X-Per-Pulse-World": pages.runtime.world_id,
+            "X-Per-Pulse-Service-Instance": pages.service_instance_id,
+        }
+        linked = client.post(f"/api/pages/{receiver}/materials/reference", headers=identity, json={
+            "path": artifact["path"], "sha256": artifact["sha256"],
+            "sourcePageId": producer, "sourceArtifactId": action_id,
+        })
+        assert linked.status_code == 201, linked.text
+        linked_id = linked.json()["material"]["id"]
+        assert target.read_text(encoding="utf-8") == content
+        kernel = pages.execution._kernel
+        store = kernel.store
+        original_append = store.append_event
+
+        def lose_restore_event(draft, *args, **kwargs):
+            if draft.event_type == "checkpoint.restored":
+                raise OSError("Injected interruption after sealing the inverse receipt")
+            return original_append(draft, *args, **kwargs)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(store, "append_event", lose_restore_event)
+            result = client.post(f"/api/pages/{producer}/artifacts/{action_id}/undo", json={})
+        assert result.status_code == 500, result.text
+        assert result.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert not target.exists()
+        checkpoint = kernel.checkpoint_root / artifact["checkpointId"] / "metadata.json"
+        assert json.loads(checkpoint.read_text(encoding="utf-8"))["restore_state"] == "committed"
+
+    # A new, independent file contains identical bytes, but it cannot revive
+    # the withdrawn Work attribution or a material that relied on it.
+    target.write_text(content, encoding="utf-8", newline="")
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        listed, = pages.artifacts.snapshot(producer)["artifacts"]
+        assert listed["undone"]
+        preview = client.get(f"/api/pages/{producer}/artifacts/{action_id}")
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["reason"] == "artifact_undone"
+        assert client.get(f"/api/pages/{producer}/artifacts/{action_id}/download").status_code == 409
+        assert client.get(f"/api/pages/{receiver}/materials/{linked_id}").status_code == 409
+        assert client.get(f"/api/pages/{receiver}/materials/{linked_id}/download").status_code == 409
+        retry = client.post(f"/api/pages/{producer}/artifacts/{action_id}/undo", json={})
+        assert retry.status_code == 409, retry.text
+        assert retry.json()["error"]["code"] == "artifact_already_undone"
+        assert target.read_text(encoding="utf-8") == content
+        assert not pages.runtime.kernel_service._runtimes
+
+@pytest.mark.parametrize("corrupt_key", [None, "path", "scope_digest", "authority_digest", "before_digest", "after_digest"])
+def test_older_undo_requires_exact_later_inverse_receipt(tmp_path, monkeypatch, corrupt_key):
+    """A lost event may be recovered from exact evidence, never a damaged receipt."""
+    content = "Independent report.\n"
+    factory = _factory(monkeypatch, {
+        "FIRST_WRITE": {"path": "shared.txt", "expected_digest": None, "content": content},
+        "LATER_WRITE": {"path": "shared.txt", "expected_digest": _sha(content), "content": content},
+    }, [])
+    target = tmp_path / "workspace" / "shared.txt"
+    with _client(tmp_path, model_factory=factory, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        first = _page(client, "FIRST_WRITE")
+        first_action = _approve(pages.execution, first)
+        later = _page(client, "LATER_WRITE")
+        later_action = _approve(pages.execution, later)
+        artifact, = pages.artifacts.snapshot(later)["artifacts"]
+        kernel = pages.execution._kernel
+        store = kernel.store
+        original_append = store.append_event
+
+        def lose_restore_event(draft, *args, **kwargs):
+            if draft.event_type == "checkpoint.restored":
+                raise OSError("Injected interruption after the inverse receipt")
+            return original_append(draft, *args, **kwargs)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(store, "append_event", lose_restore_event)
+            interrupted = client.post(f"/api/pages/{later}/artifacts/{later_action}/undo", json={})
+        assert interrupted.status_code == 500, interrupted.text
+        assert interrupted.json()["error"]["code"] == "artifact_undo_uncertain"
+        assert target.read_bytes() == content.encode("utf-8")
+        checkpoint = kernel.checkpoint_root / artifact["checkpointId"] / "metadata.json"
+        metadata = json.loads(checkpoint.read_text(encoding="utf-8"))
+        assert metadata["restore_state"] == "committed"
+
+    if corrupt_key is not None:
+        metadata[corrupt_key] = "another.txt" if corrupt_key == "path" else "0" * 64
+        checkpoint.write_text(json.dumps(metadata), encoding="utf-8")
+    receipt_bytes = checkpoint.read_bytes()
+    with _client(tmp_path, model_factory=None, allow_workspace_actions=True) as client:
+        pages = client.app.state.pages
+        restored = client.post(f"/api/pages/{first}/artifacts/{first_action}/undo", json={})
+        if corrupt_key is None:
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["artifact"]["undone"]
+            assert not target.exists()
+        else:
+            assert restored.status_code == 409, restored.text
+            assert restored.json()["error"]["code"] == "artifact_version_changed"
+            assert target.read_bytes() == content.encode("utf-8")
+            assert not pages.artifacts.snapshot(first)["artifacts"][0]["undone"]
+        assert checkpoint.read_bytes() == receipt_bytes

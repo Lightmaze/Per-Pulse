@@ -100,6 +100,10 @@ def test_invalid_or_duplicate_non_null_usage_still_fails(monkeypatch, reports):
     ({"prompt_tokens_details": None}, 0, 0),
     ({"prompt_cache_hit_tokens": None}, 0, 0),
     ({"cache_creation_input_tokens": None}, 0, 0),
+    ({"prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 110}}, 0, 110),
+    ({"prompt_tokens_details": {"cached_tokens": 96, "cache_write_tokens": 12}}, 96, 12),
+    ({"prompt_tokens_details": {"cache_write_tokens": None}, "cache_creation_input_tokens": 12}, 0, 12),
+    ({"prompt_tokens_details": {"cache_write_tokens": 12}, "cache_creation_input_tokens": 12}, 0, 12),
     ({"prompt_tokens_details": {"cached_tokens": None}, "prompt_cache_hit_tokens": 96}, 96, 0),
     ({"prompt_tokens_details": {"cached_tokens": 96}, "prompt_cache_hit_tokens": None,
       "cache_creation_input_tokens": 12}, 96, 12),
@@ -127,6 +131,9 @@ def test_nullable_optional_usage_details_preserve_reported_totals(monkeypatch, e
     {"prompt_tokens_details": {"cached_tokens": 121}},
     {"prompt_cache_hit_tokens": False},
     {"cache_creation_input_tokens": False},
+    *({"prompt_tokens_details": {"cache_write_tokens": value}} for value in (False, -1, 1.5, "2", [], {})),
+    {"prompt_tokens_details": {"cache_write_tokens": 12}, "cache_creation_input_tokens": 13},
+    {"prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 21}},
 ])
 def test_required_or_malformed_usage_counters_still_fail(monkeypatch, extra):
     monkeypatch.setenv("PER_PULSE_COMPAT_KEY", "synthetic-credential")
@@ -371,6 +378,12 @@ def test_provider_signature_survives_native_approval_and_sqlite_restart(tmp_path
         _wait(PageExecution(client.app.state.pages.runtime), page,
               lambda view: view["status"] == "idle" and len(requests) == 3)
         assert (tmp_path / "workspace" / "signed.txt").stat().st_mtime_ns == modified
+        if profile == "openrouter":
+            # The same Work, approved effect, continuation and cold reopen
+            # must reach the router with one durable affinity identity.
+            assert len({body["session_id"] for body in requests}) == 1
+        else:
+            assert all("session_id" not in body for body in requests)
 
 
 @pytest.mark.parametrize("blocked", [False, True])
@@ -499,3 +512,82 @@ def test_configured_provider_writes_a_file_and_continues(tmp_path, monkeypatch):
         print(json.dumps({"profile": config.resolved_profile, "model": config.model,
             "requests": calls, "file_sha256": hashlib.sha256(expected).hexdigest(),
             "usage": execution["usage"]}))
+
+
+def test_openrouter_affinity_survives_changing_prompt_and_runtime_fence():
+    from dataclasses import replace
+
+    config = ChatHTTPConfig("https://openrouter.ai/api/v1/chat/completions", "fixture-model")
+    initial = _request()
+    adapter = ChatHTTPModelAdapter(config)
+    reopened = ChatHTTPModelAdapter(config)
+    other_model = ChatHTTPModelAdapter(replace(config, model="another-model"))
+    try:
+        first = adapter.request_body(initial)
+        identity = first["session_id"]
+        assert identity.startswith("per-pulse-") and len(identity) == 74
+        changed = replace(initial,
+            scope=replace(initial.scope, epoch=9, owner_id="new-owner", turn_id="new-turn"),
+            messages=({"role": "system", "content": "A new checkpoint."},
+                      {"role": "user", "content": "Return to the original Work."}), cursor=14)
+        assert reopened.request_body(changed)["session_id"] == identity
+        assert reopened.request_body(changed)["messages"] != first["messages"]
+        for scope in (replace(initial.scope, world_id="other-world"),
+                      replace(initial.scope, engram_id="other-subject"),
+                      replace(initial.scope, context_id="other-context"),
+                      replace(initial.scope, session_id="other-session")):
+            assert adapter.request_body(replace(initial, scope=scope))["session_id"] != identity
+        assert other_model.request_body(initial)["session_id"] != identity
+    finally:
+        adapter.close()
+        reopened.close()
+        other_model.close()
+
+
+@pytest.mark.parametrize("endpoint,profile", [
+    ("https://proxy.example/v1/chat/completions", "openrouter"),
+    ("https://openrouter.ai.proxy.example/api/v1/chat/completions", "auto"),
+    ("https://api.openai.com/v1/chat/completions", "auto"),
+    ("https://openrouter.ai/api/v1/chat/completions", "compatible"),
+])
+def test_router_affinity_is_not_forwarded_to_other_wire_contracts(endpoint, profile):
+    adapter = ChatHTTPModelAdapter(ChatHTTPConfig(endpoint, "fixture-model", provider_profile=profile))
+    try:
+        assert "session_id" not in adapter.request_body(_request())
+    finally:
+        adapter.close()
+
+
+def test_openrouter_routes_home_and_independent_works_across_restart(tmp_path, monkeypatch):
+    from per_pulse.execution import PageExecution
+    from test_execution import _client, _new_page, _send, _wait
+
+    monkeypatch.setenv("PER_PULSE_COMPAT_KEY", "synthetic-credential")
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return _sse([_chunk({"content": "Ready."}), _chunk({}, "stop"),
+                     {"choices": [], "usage": USAGE}])
+
+    def factory(_scope):
+        return ChatHTTPModelAdapter(ChatHTTPConfig(
+            "https://openrouter.ai/api/v1/chat/completions", "fixture-model",
+            credential_env="PER_PULSE_COMPAT_KEY"), transport=httpx.MockTransport(respond))
+
+    with _client(tmp_path, model_factory=factory, posture=False) as client:
+        execution = PageExecution(client.app.state.pages.runtime)
+        _send(client, "home", "Plan a field report.")
+        _wait(execution, "home", lambda v: v["status"] == "idle" and len(requests) == 1)
+        first = _new_page(client, "Prepare field notes.")
+        _wait(execution, first, lambda v: v["status"] == "idle" and len(requests) == 2)
+        second = _new_page(client, "Review the report.")
+        _wait(execution, second, lambda v: v["status"] == "idle" and len(requests) == 3)
+        original = [body["session_id"] for body in requests]
+        assert len(set(original)) == 3
+    with _client(tmp_path, model_factory=factory, posture=False) as client:
+        execution = PageExecution(client.app.state.pages.runtime)
+        for i, page in enumerate((first, second, "home"), start=4):
+            _send(client, page, "Continue from the saved conversation.")
+            _wait(execution, page, lambda v: v["status"] == "idle" and len(requests) == i)
+        assert [body["session_id"] for body in requests[3:]] == [original[1], original[2], original[0]]

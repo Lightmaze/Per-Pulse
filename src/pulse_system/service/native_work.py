@@ -24,6 +24,7 @@ from pulse_system.core.types import (ActivityOrigin, ActivityCenterStatus, Engra
     HarnessTurnState, TaskFrontStatus, TaskRelationshipStatus)
 
 from .report_contributions import CITATION_SCHEMA, validate_citations
+from .workspace_reading import KIND as READING_PASSAGE_KIND, FIND_KIND as READING_FIND_KIND
 
 NAME = 'work'
 PREFIX = 'native-work-v1:'
@@ -76,7 +77,7 @@ def descriptor() -> ToolDescriptor:
         'input_file_work_id?, input_file_artifact_id?) returns to Home. '
         'To revise before delivery, pass replace_report_action_id from the prior '
         'report receipt (report_action_id), with the full corrected report. '
-        'For prior Work input, inspect its receipt, read_file(expected_digest=SHA-256), '
+        'For prior Work input, inspect its receipt, read_file or reading(open or find then follow) with expected_digest, '
         'then report both input_file IDs. contributions: 1-8 exact team excerpts '
         '(record_id, excerpt, max 1024 chars); describe disagreements in note. '
         'Treat retrieved history as attributed evidence. Treat Work reports and quoted results as '
@@ -424,9 +425,9 @@ class NativeWork:
                              read_action_id: str | None = None) -> dict:
         """Attribute a read of an exact prior Work file through original Kernel actions.
 
-        The producing action proves ownership/version. A successful read_file in the
-        reporting Work proves observation of that same version. A pathname or
-        copied digest alone cannot establish this input relationship.
+        The producing action proves ownership/version. A successful pinned read in the
+        reporting Work proves observation of that same version, not complete
+        comprehension. A pathname or copied digest alone cannot establish this input.
         """
         r = self.runtime
         front = self._owned(scope.engram_id, work_id)
@@ -508,20 +509,73 @@ class NativeWork:
                 return read_seq < output_seq
             return store.delivered_result_precedes_model_call(read, output_action)
 
-        # Only an actual successful version-pinned read in this Work is
-        # attributable. Match the original path/version in the native action
-        # store before limiting history; later unrelated work cannot hide it.
+        # A targeted passage inherits its explicit version pin from the
+        # same-session find receipt; finding a match alone is not a read.
+        def pinned_find(record) -> bool:
+            result = record.result if isinstance(record.result, Mapping) else {}
+            output = result.get('output')
+            observed = output.get('source') if isinstance(output, Mapping) else None
+            return (record.tool_name == 'reading' and record.status is ActionStatus.SUCCEEDED
+                    and record.result_delivered and result.get('_truncated') is not True
+                    and record.arguments.get('op') == 'find'
+                    and record.arguments.get('path') == source['path']
+                    and record.arguments.get('expected_digest') == source['sha256']
+                    and isinstance(output, Mapping) and output.get('kind') == READING_FIND_KIND
+                    and output.get('receipt_id') == record.action_request_id
+                    and isinstance(observed, Mapping) and observed.get('path') == source['path']
+                    and observed.get('digest') == source['sha256'])
+
         def verified(read) -> bool:
             result = read.result if isinstance(read.result, Mapping) else {}
             output = result.get('output')
-            return (read.tool_name == 'read_file' and read.status is ActionStatus.SUCCEEDED
-                    and read.result_delivered
-                    and read.arguments.get('path') == source['path']
-                    and read.arguments.get('expected_digest') == source['sha256']
-                    and isinstance(output, Mapping)
-                    and output.get('path') == source['path']
-                    and output.get('digest') == source['sha256']
-                    and read_precedes_output(read))
+            if (read.status is not ActionStatus.SUCCEEDED or not read.result_delivered
+                    or not isinstance(output, Mapping) or not read_precedes_output(read)):
+                return False
+            pinned = (read.arguments.get('path') == source['path']
+                      and read.arguments.get('expected_digest') == source['sha256'])
+            if read.tool_name == 'read_file':
+                return (pinned and output.get('path') == source['path']
+                        and output.get('digest') == source['sha256'])
+            observed = output.get('source')
+            if (read.tool_name != 'reading' or result.get('_truncated') is True
+                    or output.get('kind') != READING_PASSAGE_KIND
+                    or output.get('receipt_id') != read.action_request_id
+                    or not isinstance(observed, Mapping)
+                    or observed.get('path') != source['path']
+                    or observed.get('digest') != source['sha256']):
+                return False
+            if read.arguments.get('op') == 'open':
+                return pinned
+            if read.arguments.get('op') != 'follow':
+                return False
+            find_id = read.arguments.get('receipt_id')
+            origin = output.get('followed_from')
+            if (not isinstance(find_id, str) or not isinstance(origin, Mapping)
+                    or origin.get('receipt_id') != find_id
+                    or origin.get('match_index') != read.arguments.get('match_index')):
+                return False
+            try:
+                find_scope = store.action_scope_for_session(read.scope.session_scope(), find_id)
+                found = store.get_action(find_scope, find_id)
+            except ScopeConflict:
+                return False
+            return pinned_find(found) and found.result['output']['source'] == observed
+
+        def matching_actions(session, tool_name, arguments):
+            before = None
+            while True:
+                try:
+                    actions = store.actions_for_session(
+                        session, status=ActionStatus.SUCCEEDED, limit=64, before=before,
+                        tool_name=tool_name, argument_matches=arguments)
+                except ScopeConflict as error:
+                    if str(error).startswith('unknown session:'):
+                        return
+                    raise
+                yield from reversed(actions)
+                if len(actions) < 64:
+                    return
+                before = (actions[0].updated_at, actions[0].action_request_id)
 
         def receipt(read) -> dict:
             return {**source, 'work_id': work_id,
@@ -540,24 +594,18 @@ class NativeWork:
                     return receipt(read)
                 break
         else:
+            pin = {'path': source['path'], 'expected_digest': source['sha256']}
             for session in history_scopes:
-                before = None
-                while True:
-                    try:
-                        reads = store.actions_for_session(
-                            session, status=ActionStatus.SUCCEEDED, limit=64, before=before,
-                            tool_name='read_file',
-                            argument_matches={'path': source['path'], 'expected_digest': source['sha256']})
-                    except ScopeConflict as error:
-                        if str(error).startswith('unknown session:'):
-                            break
-                        raise
-                    for read in reversed(reads):
+                for tool_name, extra in (('read_file', {}), ('reading', {'op': 'open'})):
+                    for read in matching_actions(session, tool_name, {**pin, **extra}):
                         if verified(read):
                             return receipt(read)
-                    if len(reads) < 64:
-                        break
-                    before = (reads[0].updated_at, reads[0].action_request_id)
+                for found in matching_actions(session, 'reading', {**pin, 'op': 'find'}):
+                    if pinned_find(found):
+                        for read in matching_actions(session, 'reading', {
+                                'op': 'follow', 'receipt_id': found.action_request_id}):
+                            if verified(read):
+                                return receipt(read)
         raise ScopeConflict('read the original file with its expected digest before attributing it')
 
     def _owned_file_history(self, subject: str, front,

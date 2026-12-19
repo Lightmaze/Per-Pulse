@@ -50,6 +50,7 @@ from .document_text import MAX_PDF_BYTES, DocumentTextError, is_pdf_path, read_p
 from .resources import workspace_write_resource
 from ..core.changes import ChangePreview
 from ..core.contracts import (
+    ActionRecord,
     ActionStatus,
     ChangeRecord,
     CheckpointRecord,
@@ -196,6 +197,65 @@ def _is_reparse(path: Path) -> bool:
     if stat.S_ISLNK(info.st_mode):
         return True
     return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def checkpoint_restore_state(checkpoint_root: Path, action: ActionRecord) -> str | None:
+    """Observe the native inverse receipt without replaying a file effect.
+
+    A crash after sealing the restore receipt but before publishing its event
+    or updating the page projection must not make an undone source current.
+    Only the original successful action's exact sealed checkpoint qualifies.
+    ``None`` means no inverse is recorded on a verified checkpoint (or the
+    action is not a successful mutation). ``unavailable`` means that the
+    checkpoint cannot establish the current origin, not that Undo occurred.
+    """
+    if action.status is not ActionStatus.SUCCEEDED or action.tool_name != "mutate_file":
+        return None
+    result = action.result if isinstance(action.result, Mapping) else {}
+    output = result.get("output", result)
+    if not isinstance(output, Mapping):
+        return "unavailable"
+    checkpoint_id = output.get("checkpoint_id")
+    provenance = output.get("workspace_provenance")
+    authority = output.get("authority_digest")
+    if (not isinstance(checkpoint_id, str) or _CHECKPOINT_ID.fullmatch(checkpoint_id) is None
+            or not isinstance(provenance, Mapping)
+            or provenance.get("adapter") != "pulse_harness.workspace.v1"
+            or not isinstance(provenance.get("workspace_digest"), str)
+            or _HEX_DIGEST.fullmatch(provenance["workspace_digest"]) is None
+            or not isinstance(authority, str) or _HEX_DIGEST.fullmatch(authority) is None):
+        return "unavailable"
+    path = Path(checkpoint_root) / checkpoint_id / "metadata.json"
+    try:
+        _reject_reparse_ancestors(path)
+        if _is_reparse(path) or not path.is_file():
+            return "unavailable"
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, WorkspaceValidationError):
+        return "unavailable"
+    if not isinstance(metadata, Mapping) or not all(
+        metadata.get(key) == value for key, value in {
+            "format": "pulse-harness-workspace.v1",
+            "state": "sealed",
+            "checkpoint_id": checkpoint_id,
+            "action_request_id": action.action_request_id,
+            "operation_id": action.operation_id,
+            "scope_digest": action.scope.digest,
+            "authority_digest": authority,
+            "workspace_provenance": provenance["workspace_digest"],
+            "path": output.get("path"),
+            "before_digest": output.get("before_digest"),
+            "after_digest": output.get("after_digest"),
+        }.items()
+    ):
+        return "unavailable"
+    state = metadata.get("restore_state")
+    return state if state in (None, "pending", "committed") else "unavailable"
+
+
+def checkpoint_restore_committed(checkpoint_root: Path, action: ActionRecord) -> bool:
+    """Return whether this exact successful action has a sealed inverse receipt."""
+    return checkpoint_restore_state(checkpoint_root, action) == "committed"
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -1135,6 +1195,49 @@ class StructuredWorkspaceToolProvider:
         with self._write_resource.write():
             return self._restore_locked(scope, checkpoint_id)
 
+    def _require_latest_effect(
+        self, scope: HarnessScope, action_request_id: str, relative_path: str,
+        target: Path,
+    ) -> None:
+        """A matching digest is not ownership of a later independent effect."""
+        for effect in self.store.workspace_mutations_after(
+            scope, action_request_id, self._workspace_provenance,
+        ):
+            try:
+                path = _normalize_relative_path(effect["path"])
+            except WorkspaceValidationError as exc:
+                raise WorkspaceEffectUncertain(
+                    "a later workspace effect has no verified path"
+                ) from exc
+            if path != relative_path and os.path.normcase(path) != os.path.normcase(relative_path):
+                # On case-insensitive POSIX volumes the spelling may differ.
+                # Compare the existing file identity, using the same safe path
+                # validation as ordinary mutations.
+                try:
+                    other = self._safe_target(path, allow_missing=True)
+                    if not target.samefile(other):
+                        continue
+                except (OSError, WorkspaceValidationError):
+                    continue
+            if effect["status"] != OperationStatus.SUCCEEDED.value:
+                raise WorkspaceEffectUncertain("a later workspace effect is unresolved")
+            if effect["restored"]:
+                continue
+            # The same exact action identity used by the product's provenance
+            # observer must establish the later inverse receipt. A matching
+            # checkpoint ID alone cannot authorize an older physical Undo.
+            later_action = effect["action"]
+            if later_action.operation_id == effect["operation_id"]:
+                restore_state = checkpoint_restore_state(self.checkpoint_root, later_action)
+                if restore_state == "committed":
+                    continue
+                if restore_state == "pending":
+                    raise WorkspaceEffectUncertain("a later Undo is unresolved")
+            raise WorkspaceDigestConflict(
+                "a later independent workspace effect is still current",
+                code="restore_conflict",
+            )
+
     def _restore_locked(self, scope: HarnessScope, checkpoint_id: str) -> Mapping[str, Any]:
         if not isinstance(checkpoint_id, str) or _CHECKPOINT_ID.fullmatch(checkpoint_id) is None:
             raise WorkspaceValidationError("checkpoint id is invalid", code="checkpoint_id_invalid")
@@ -1174,16 +1277,36 @@ class StructuredWorkspaceToolProvider:
                 "checkpoint is not backed by a successful mutation",
                 code="checkpoint_action_invalid",
             )
-        self._require_action_authority(
-            scope,
-            ToolCall(
-                tool_call_id=f"restore:{checkpoint_id}",
-                name=action.tool_name,
-                arguments=action.arguments,
-            ),
-            action_request_id,
-            allow_recovery_rebind=True,
-        )
+        authority_key = self._authority_key(scope, action_request_id)
+        already_bound = self._bound_authorities.get(authority_key) is self._authority_token
+        try:
+            self._require_action_authority(
+                scope,
+                ToolCall(
+                    tool_call_id=f"restore:{checkpoint_id}",
+                    name=action.tool_name,
+                    arguments=action.arguments,
+                ),
+                action_request_id,
+                allow_recovery_rebind=True,
+            )
+            return self._restore_authorized(scope, checkpoint_id, metadata_path, metadata, action)
+        finally:
+            # A cold restore may use a short-lived provider. Keep any existing
+            # runner binding, but release this restore's temporary binding when
+            # the synchronous effect settles (or rejects before an effect).
+            # A pending/committed inverse receipt remains the durable replay fence.
+            if not already_bound and self._bound_authorities.get(authority_key) is self._authority_token:
+                owner = _ACTIVE_ACTION_OWNERS.get(authority_key)
+                if owner is not None and owner() is self:
+                    _ACTIVE_ACTION_OWNERS.pop(authority_key, None)
+                self._bound_authorities.pop(authority_key, None)
+
+    def _restore_authorized(self, scope: HarnessScope, checkpoint_id: str,
+                            metadata_path: Path, metadata: Mapping[str, Any],
+                            action: ActionRecord) -> Mapping[str, Any]:
+        action_request_id = action.action_request_id
+        operation_id = action.operation_id
         expected_authority_digest = digest_json(
             dict(self._authority_payload(scope, action_request_id))
         )
@@ -1220,29 +1343,75 @@ class StructuredWorkspaceToolProvider:
                 "checkpoint metadata does not match durable mutation result",
                 code="checkpoint_metadata_invalid",
             )
+        restore_state = metadata.get("restore_state")
+        if restore_state == "pending":
+            raise WorkspaceEffectUncertain("a previous Undo crossed an unconfirmed boundary")
+        if restore_state not in (None, "committed"):
+            raise WorkspaceAdapterError("checkpoint restore state is invalid", code="checkpoint_metadata_invalid")
+        if restore_state == "committed" or self.store.has_event(
+            scope.session_scope(), "checkpoint.restored", action_request_id=action_request_id,
+        ):
+            # Return the original confirmed receipt, without replaying the effect.
+            return {
+                "status": "restored", "checkpoint_id": checkpoint_id,
+                "path": relative_path, "digest": before_digest,
+            }
         target = self._safe_target(relative_path, allow_missing=True)
         parent_identity = _parent_identity(target.parent)
+        self._require_latest_effect(scope, action_request_id, relative_path, target)
         current = self._snapshot(target)
-        if current.digest != after_digest:
+        # An explicit Undo of the latest effect may acknowledge a file the
+        # owner already restored by hand. This is a new, no-op receipt, not
+        # evidence that a previous inverse effect completed. In particular,
+        # the pending-state and later-effect checks above must run first.
+        already_at_preimage = (
+            current.digest != after_digest
+            and current.exists == before_exists
+            and current.digest == before_digest
+        )
+        if current.digest != after_digest and not already_at_preimage:
             raise WorkspaceDigestConflict("workspace no longer has the checkpoint post-image", code="restore_conflict")
         before_path = self.checkpoint_root / checkpoint_id / "before.bin"
+        # Extend the existing sealed checkpoint with the inverse effect's
+        # receipt. Unlike the bounded event stream this survives long sessions.
+        restore_mode = "already_at_preimage" if already_at_preimage else "inverse_effect"
+        pending = {**metadata, "restore_state": "pending", "restore_mode": restore_mode}
         try:
-            if before_exists:
+            if not already_at_preimage and before_exists:
                 if not before_path.is_file() or _is_reparse(before_path):
                     raise WorkspaceAdapterError("checkpoint pre-image is missing", code="checkpoint_metadata_invalid")
                 before_snapshot = self._snapshot(before_path)
                 before_data = before_snapshot.data
                 if not before_snapshot.exists or before_snapshot.digest != before_digest:
                     raise WorkspaceAdapterError("checkpoint pre-image digest is corrupt", code="checkpoint_metadata_invalid")
+            if _parent_identity(target.parent) != parent_identity:
+                raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
+            if not already_at_preimage:
+                _atomic_write_bytes(metadata_path, _canonical_json(pending).encode("utf-8"))
+
+            # Persisting the pending receipt can take time. The workspace lane
+            # excludes our other mutations, not the owner's editor. Check the
+            # path and exact file identity again before the inverse effect.
+            try:
+                target = self._safe_target(relative_path, allow_missing=True)
                 if _parent_identity(target.parent) != parent_identity:
                     raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
-                _atomic_write_bytes(target, before_data)
-            else:
-                if _parent_identity(target.parent) != parent_identity:
-                    raise WorkspaceValidationError("workspace parent changed", code="workspace_boundary_lost")
-                if target.exists() or os.path.lexists(target):
-                    if _is_reparse(target):
-                        raise WorkspaceValidationError("restore target is a reparse point", code="reparse_path_denied")
+                latest = self._snapshot(target)
+                if latest.digest != current.digest or latest.identity != current.identity or latest.exists != current.exists:
+                    raise WorkspaceDigestConflict("workspace changed before Undo", code="restore_conflict")
+            except (WorkspaceAdapterError, WorkspaceValidationError):
+                # No inverse effect has been attempted. A confirmed pre-effect
+                # rejection must not strand the checkpoint in pending state.
+                # If resetting the receipt fails, the outer uncertainty fence
+                # still prevents replay.
+                if not already_at_preimage:
+                    _atomic_write_bytes(metadata_path, _canonical_json(metadata).encode("utf-8"))
+                raise
+
+            if not already_at_preimage:
+                if before_exists:
+                    _atomic_write_bytes(target, before_data)
+                else:
                     target.unlink()
             restored = self._snapshot(target)
         except WorkspaceAdapterError:
@@ -1253,6 +1422,8 @@ class StructuredWorkspaceToolProvider:
         if restored.digest != expected:
             raise WorkspaceEffectUncertain("checkpoint restore did not reach the recorded pre-image")
         try:
+            committed = {**pending, "restore_state": "committed"}
+            _atomic_write_bytes(metadata_path, _canonical_json(committed).encode("utf-8"))
             self.store.append_event(
                 EventDraft(
                     scope=scope,
@@ -1264,6 +1435,7 @@ class StructuredWorkspaceToolProvider:
                         "checkpoint_id": checkpoint_id,
                         "path": relative_path,
                         "restored_digest": restored.digest,
+                        "restore_mode": restore_mode,
                     },
                     action_request_id=action_request_id,
                     operation_id=operation_id,

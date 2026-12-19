@@ -5670,6 +5670,75 @@ class HarnessStore:
                     )
                 return self._action_from_row(self._action_row(action_request_id))
 
+    def workspace_mutations_after(
+        self, scope: HarnessScope, action_request_id: str, workspace_provenance: str,
+    ) -> tuple[dict[str, Any], ...]:
+        """Return later admitted file effects, across all Works in this workspace.
+
+        The native workspace lane admits operations in physical effect order,
+        not action creation or delivery order. The operations table is retained
+        independently of the bounded event stream. Failed/cancelled operations
+        have not crossed the effect boundary; uncertain ones must remain visible.
+        """
+        with self._lock:
+            self._require_open()
+            self._validate_database_locked()
+            action = self._action_row(action_request_id)
+            self._assert_action_scope(action, scope)
+            anchor = self._db.execute(
+                "SELECT rowid FROM operations WHERE action_request_id = ?",
+                (action_request_id,),
+            ).fetchone()
+            if anchor is None:
+                raise ScopeConflict("checkpoint operation is missing")
+            rows = self._db.execute(
+                """SELECT a.*,
+                          o.operation_id AS effect_operation_id,
+                          o.status AS effect_status,
+                          o.result_json AS effect_result_json,
+                          aa.authority_json,
+                          EXISTS (SELECT 1 FROM events e
+                                  WHERE e.action_request_id = a.action_request_id
+                                  AND e.session_id = a.session_id
+                                  AND e.event_type = 'checkpoint.restored') AS restored
+                   FROM operations o JOIN actions a
+                        ON a.action_request_id = o.action_request_id
+                   LEFT JOIN action_authorities aa
+                        ON aa.action_request_id = a.action_request_id
+                   WHERE o.rowid > ? AND a.tool_name = 'mutate_file'
+                     AND o.status NOT IN (?, ?)
+                   ORDER BY o.rowid""",
+                (anchor[0], OperationStatus.FAILED.value, OperationStatus.CANCELLED.value),
+            ).fetchall()
+            effects = []
+            for row in rows:
+                authority = decode_payload(row["authority_json"]) if row["authority_json"] else {}
+                identity = authority.get("identity") if isinstance(authority, Mapping) else None
+                provenance = identity.get("workspace_provenance") if isinstance(identity, Mapping) else None
+                if provenance is not None and provenance != workspace_provenance:
+                    continue
+                if provenance is None and row["world_id"] != scope.world_id:
+                    continue
+                result = decode_payload(row["effect_result_json"]) if row["effect_result_json"] else {}
+                output = result.get("output", result) if isinstance(result, Mapping) else {}
+                if not isinstance(output, Mapping):
+                    output = {}
+                path = output.get("path")
+                if not isinstance(path, str) and not row["args_redacted"] and not row["args_truncated"]:
+                    arguments = decode_payload(row["arguments_json"])
+                    if isinstance(arguments, Mapping):
+                        path = arguments.get("path")
+                effects.append({
+                    "action_request_id": row["action_request_id"],
+                    "operation_id": row["effect_operation_id"],
+                    "status": row["effect_status"],
+                    "action": self._action_from_row(row),
+                    "path": path,
+                    "checkpoint_id": output.get("checkpoint_id"),
+                    "restored": bool(row["restored"]),
+                })
+            return tuple(effects)
+
     def get_action(self, scope: HarnessScope, action_request_id: str) -> ActionRecord:
         with self._lock:
             self._require_open()

@@ -14,20 +14,20 @@ artifacts. Preview bounds the current text. Downloads verify the complete
 current file against its recorded version and preserve its UTF-8 bytes.
 
 Undo restores the change's own checkpoint through the Kernel workspace
-provider. It applies only while the file still has that change's content.
+provider. It applies only to the latest outstanding effect on that file.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 import base64
 import binascii
-import hashlib
 import json
 import re
 from typing import Any
 
 from pulse_harness.adapters.workspace import (
     WorkspaceAuthorityError, WorkspaceDigestConflict, WorkspaceEffectUncertain,
+    checkpoint_restore_state,
 )
 from pulse_harness.core.contracts import ActionRecord, ActionStatus
 from pulse_harness.core.errors import HarnessError, ScopeConflict
@@ -128,33 +128,20 @@ class PageArtifacts:
             "undone": False,
         }
 
-    def _undone(self, action: ActionRecord) -> bool:
+    def _undo_state(self, action: ActionRecord) -> str | None:
         if self._undone_record is not None and self._undone_record.is_undone(action.action_request_id):
-            return True
-        return self.execution._kernel.store.has_event(
+            return "committed"
+        kernel = self.execution._kernel
+        if kernel.store.has_event(
             action.scope.session_scope(), "checkpoint.restored",
             action_request_id=action.action_request_id,
-        )
+        ):
+            return "committed"
+        return checkpoint_restore_state(kernel.checkpoint_root, action)
 
     def _mark_undone(self, action: ActionRecord) -> None:
         if self._undone_record is not None:
             self._undone_record.mark_undone(action.action_request_id)
-
-    def _has_before_image(self, item: dict) -> bool:
-        """Recognize a previously restored version without following external paths.
-
-        Only the same anchored workspace file reader used for artifact previews
-        may establish the prior bytes. A missing file counts as a restored
-        create-only action only when its parent is still a trusted directory.
-        """
-        files = WorkspaceFiles(self.execution._kernel.workspace_root)
-        try:
-            if item["beforeSha256"] is None:
-                return files.is_absent(item["path"])
-            data = files.read_bytes(item["path"])
-        except FileAccessError:
-            return False
-        return hashlib.sha256(data).hexdigest() == item["beforeSha256"]
 
     @staticmethod
     def _limits() -> dict:
@@ -227,7 +214,7 @@ class PageArtifacts:
                     item = self._item(page_id, action)
                     if item is not None:
                         if len(items) < MAX_ARTIFACTS:
-                            item["undone"] = self._undone(action)
+                            item["undone"] = self._undo_state(action) == "committed"
                             items.append(item)
                         else:
                             truncated = True
@@ -259,7 +246,9 @@ class PageArtifacts:
         """Resolve a confirmed receipt in this page's committed history."""
         return self._resolve_action(page_id, artifact_id)[0]
 
-    def _resolve_action(self, page_id: str, artifact_id: str) -> tuple[dict, ActionRecord]:
+    def _resolve_action(
+        self, page_id: str, artifact_id: str, *, require_resolved_origin: bool = False,
+    ) -> tuple[dict, ActionRecord]:
         scope = self.execution._scope(page_id)
         kernel = self.execution._kernel
         missing = ArtifactError("artifact_not_found", "This file result does not belong to this page.", 404)
@@ -281,9 +270,24 @@ class PageArtifacts:
         if item is None:
             raise missing
         try:
-            item["undone"] = self._undone(action)
+            undo_state = self._undo_state(action)
         except HarnessError as error:
             raise self.execution._translate(error) from error
+        item["undone"] = undo_state == "committed"
+        if require_resolved_origin and undo_state == "pending":
+            # The bytes may still match even after an inverse effect. Keep
+            # the historical receipt, but do not attest to its current origin.
+            raise ArtifactError(
+                "artifact_undo_uncertain",
+                "Undo may not have finished. Inspect the workspace file and choose a current source.",
+                409,
+            )
+        if require_resolved_origin and undo_state == "unavailable":
+            raise ArtifactError(
+                "artifact_origin_unavailable",
+                "The original file receipt cannot be verified. Choose the current workspace file instead.",
+                409,
+            )
         return item, action
 
     def undo(self, page_id: str, artifact_id: str) -> dict:
@@ -298,11 +302,8 @@ class PageArtifacts:
         try:
             self.execution._kernel.restore_checkpoint(action.scope, item["checkpointId"])
         except WorkspaceDigestConflict as error:
-            if self._has_before_image(item):
-                # Already back to its earlier content (for example, an undo
-                # that finished before its record was saved).
-                self._mark_undone(action)
-                return {"pageId": page_id, "artifact": {**item, "undone": True, "state": "unchecked"}}
+            # A before-image match is not a durable inverse-effect receipt.
+            # The native checkpoint owns retry and interrupted-effect recovery.
             raise ArtifactError(
                 "artifact_version_changed",
                 "This file has changed since this change. Undo the later change first.", 409,
@@ -331,7 +332,7 @@ class PageArtifacts:
         pre-images and have separate recovery authority. A missing, replaced,
         binary, protected, or oversized file returns no content.
         """
-        item = self._resolve(page_id, artifact_id)
+        item, _ = self._resolve_action(page_id, artifact_id, require_resolved_origin=True)
         response = {
             "pageId": page_id,
             "artifact": item,
@@ -384,7 +385,7 @@ class PageArtifacts:
         The returned bytes have the receipt's digest even if a writer replaces
         the filesystem path after this read. No pathname is reopened by HTTP.
         """
-        item = self._resolve(page_id, artifact_id)
+        item, _ = self._resolve_action(page_id, artifact_id, require_resolved_origin=True)
         if item["undone"]:
             raise ArtifactError(
                 "artifact_undone", "This file result was undone. Choose a current file result.", 409,

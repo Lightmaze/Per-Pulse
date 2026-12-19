@@ -14,6 +14,7 @@ import httpx
 import uvicorn
 
 from per_pulse.app import create_app
+from per_pulse.service import PulseSettings
 from pulse_harness.adapters.chat_http import ChatHTTPConfig, ChatHTTPModelAdapter
 
 os.environ['PER_PULSE_USAGE_QA_KEY'] = 'synthetic-test-credential'
@@ -27,11 +28,16 @@ def event(delta, finish=None):
 
 
 def handler(request):
+    messages = json.loads(request.content)['messages']
+    latest = next((m['content'] for m in reversed(messages) if m['role'] == 'user'), '')
+    if 'Omit usage for this turn.' in str(latest):
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+            content=event({'content': 'Synthetic fixture. Usage omitted.'}) + event({}, 'stop') + b'data: [DONE]\n\n')
     body = (event({'content': 'Synthetic fixture. The plan has two steps.'})
             + event({}, 'stop')
             + ('data: ' + json.dumps({'choices': [], 'usage': {
                 'prompt_tokens': 1200, 'completion_tokens': 300, 'total_tokens': 1500,
-                'prompt_tokens_details': {'cached_tokens': None}, 'prompt_cache_hit_tokens': 1000}}) + '\n\n').encode()
+                'prompt_tokens_details': {'cached_tokens': 1000, 'cache_write_tokens': 150}}}) + '\n\n').encode()
             + b'data: [DONE]\n\n')
     return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
 
@@ -44,7 +50,7 @@ def factory(scope):
     )
 
 
-app = create_app(state, model_factory=factory)
+app = create_app(state, model_factory=factory, pulse=PulseSettings(enabled=False), posture=False)
 
 
 if __name__ == '__main__':

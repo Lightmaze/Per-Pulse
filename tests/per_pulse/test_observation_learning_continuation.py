@@ -21,6 +21,7 @@ from pulse_harness.core.provider import ProviderEvidence
 from pulse_harness.core.scope import HarnessScope
 from test_native_activity_policy import local_plan, rest, work
 from test_pulse_integration import eventually
+from test_web_examples import prepare_web
 
 PLAN = "SET_OBSERVATION_PLAN"
 ACTIVITY = "ACTIVITY_OBSERVE_CALIBRATION"
@@ -29,6 +30,7 @@ PASSAGE = "Calibration summaries must use the measured input, not the draft."
 NOTE = "For calibration summaries select measured-input.txt."
 ADVICE = "Read measured-input.txt for this calibration summary."
 SOURCE = "Calibration handbook\n" + PASSAGE + "\nOther handbook content.\n"
+WEB_URL = "https://research.example/calibration-handbook"
 MEASURED = "Observed calibration: 42 units.\n"
 DRAFT = "Draft estimate: 80 units.\n"
 RESULT = "# Calibration summary\n" + MEASURED
@@ -72,6 +74,7 @@ class ObservationFixture(MaterialFixture):
         self.before_action = []
         self.multi_slice = False
         self.prior_example = False
+        self.web_source = False
         self.example_source = None
         self.continuation_reads = 0
         self.model = "explicit-material-fixture"
@@ -122,6 +125,8 @@ class ObservationFixture(MaterialFixture):
             if not results:
                 if self.prior_example:
                     return self.response(tool="posture", arguments={"op": "list"})
+                if self.web_source:
+                    return self.response(tool="read_web", arguments={"url": WEB_URL})
                 return self.response(tool="reading", arguments={"op": "open", "path": "handbook.txt"})
             assert results[0]["status"] == "succeeded", results
             if len(results) == 1:
@@ -134,7 +139,8 @@ class ObservationFixture(MaterialFixture):
                 self.reading = results[0]["output"]
                 assert PASSAGE in self.reading["content"]
                 return self.response(tool="posture", sequence=1, arguments={
-                    "op": "remember_reading", "receipt_id": self.reading["receipt_id"],
+                    "op": "remember_web" if self.web_source else "remember_reading",
+                    "receipt_id": self.reading["receipt_id"],
                     "title": "Calibration handbook", "excerpt": PASSAGE, "note": NOTE})
             self.prepared = results[1]["output"]
             return self.response("Selected the handbook passage. [Explicit synthetic fixture]")
@@ -180,19 +186,27 @@ class ObservationFixture(MaterialFixture):
         return self.response("Completed this fixture step.")
 
 
-@pytest.mark.parametrize("retire,multi_slice,prior_example,mixed_models,stop_after_settlement", [
-    (None, False, False, False, False), ("CANCEL_OBSERVATION", False, False, False, False),
-    ("REPLACE_OBSERVATION", False, False, False, False), (None, True, False, False, False),
-    (None, False, True, False, False), ("REPLACE_OBSERVATION", False, True, False, False),
-    (None, False, True, True, False), (None, False, False, False, True),
+@pytest.mark.parametrize("retire,multi_slice,prior_example,mixed_models,stop_after_settlement,web_source", [
+    (None, False, False, False, False, False), ("CANCEL_OBSERVATION", False, False, False, False, False),
+    ("REPLACE_OBSERVATION", False, False, False, False, False), (None, True, False, False, False, False),
+    (None, False, True, False, False, False), ("REPLACE_OBSERVATION", False, True, False, False, False),
+    (None, False, True, True, False, False), (None, False, False, False, True, False),
+    (None, False, False, False, False, True), (None, True, False, False, False, True),
+    ("REPLACE_OBSERVATION", False, False, False, False, True),
 ], ids=["continue", "clear", "replace", "two-holds", "prior-result",
-        "prior-result-replaced", "different-settlement-model", "stop-after-settlement"])
+        "prior-result-replaced", "different-settlement-model", "stop-after-settlement",
+        "web-continue", "web-two-holds", "web-replaced"])
 def test_observation_selected_before_weekly_hold_changes_later_work_after_restart(
-        tmp_path, monkeypatch, retire, multi_slice, prior_example, mixed_models, stop_after_settlement):
+        tmp_path, monkeypatch, retire, multi_slice, prior_example, mixed_models,
+        stop_after_settlement, web_source):
     monkeypatch.setenv("P_PULSE_EXPERT_COMPUTATION", "0")
     fixture = ObservationFixture(monkeypatch.setenv)
     fixture.multi_slice = multi_slice
     fixture.prior_example = prior_example
+    fixture.web_source = web_source
+    if web_source:
+        web_requests, page_text = prepare_web(monkeypatch)
+        page_text["text"] = SOURCE
     if mixed_models:
         fixture.select_model("explicit-selection-fixture")
 
@@ -207,8 +221,10 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         return runtime.harness.posture_memory.list_experiences(subject_id=runtime.continuity_engram_id)
 
     def source_records(runtime):
+        operation = ("remember_example" if prior_example else
+                     "remember_web" if web_source else "remember_reading")
         return [r for r in runtime._native_posture._requests()
-                if r["arguments"]["op"] == ("remember_example" if prior_example else "remember_reading")]
+                if r["arguments"]["op"] == operation]
 
     workspace = tmp_path / "workspace"
     with TestClient(app(), base_url="http://localhost") as client:
@@ -241,6 +257,17 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         else:
             assert record["arguments"]["receipt_id"] == fixture.reading["receipt_id"]
         assert record["arguments"]["excerpt"] == PASSAGE
+        if web_source:
+            assert len(web_requests) == 1
+            original_web_receipt = client.get(
+                f"/api/pages/{target}/execution/web/{fixture.reading['receipt_id']}")
+            assert original_web_receipt.status_code == 200
+            original_web_receipt = original_web_receipt.json()
+            assert original_web_receipt["content"] == fixture.reading["content"]
+            assert original_web_receipt["source"]["url"] == WEB_URL
+            # The remote source changes while the original selection is held.
+            # Recovery must use the original receipt, never silently refetch.
+            page_text["text"] = "Revised handbook: select the draft instead."
         assert journal(runtime) == []
         assert record["status"] == "prepared"
         if mixed_models:
@@ -344,6 +371,10 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
         assert journal(runtime) == retained
         assert (workspace / "handbook.txt").stat().st_mtime_ns == mtime
         assert client.get("/api/pulse/weekly-usage").json()["usage"]["consumed"] == (2 if retire else 4 if multi_slice else 3)
+        if web_source:
+            restored = client.get(f"/api/pages/{target}/execution/web/{fixture.reading['receipt_id']}")
+            assert restored.status_code == 200 and restored.json() == original_web_receipt
+            assert len(web_requests) == 1
         if retire:
             assert runtime.causal_ledger.get_event(child.id).status.value == "cancelled"
             assert records[0]["status"] == "cancelled" and retained == []
@@ -363,6 +394,12 @@ def test_observation_selected_before_weekly_hold_changes_later_work_after_restar
             assert saved["source"]["source_message_id"] == fixture.example_source["message_id"]
             assert saved["source"]["provider_evidence_class"] == "TEST_DOUBLE"
             assert saved["source"]["original_turn_id"] != saved["source"]["learning_turn_id"]
+        elif web_source:
+            assert saved["source"]["kind"] == "native_web_example"
+            assert saved["source"]["web_receipt_id"] == fixture.reading["receipt_id"]
+            assert saved["source"]["web_source"]["url"] == WEB_URL
+            assert saved["source"]["web_source"]["text_sha256"] == fixture.reading["source"]["text_sha256"]
+            assert saved["source"]["current_webpage_checked"] is False
         else:
             assert saved["source"]["reading_receipt_id"] == fixture.reading["receipt_id"]
         assert saved["source"]["selected_excerpt"]["sha256"] == hashlib.sha256(PASSAGE.encode()).hexdigest()

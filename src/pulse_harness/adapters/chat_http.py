@@ -6,6 +6,7 @@ capability evidence describes this implementation, not a tested remote model.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
@@ -176,6 +177,7 @@ def _provider_usage(value: Mapping[str, Any]) -> ProviderUsage:
             code="provider_usage_invalid",
         )
     cached_candidates: list[int] = []
+    write_candidates: list[int] = []
     details = value.get("prompt_tokens_details")
     if details is not None:
         if not isinstance(details, Mapping):
@@ -187,6 +189,10 @@ def _provider_usage(value: Mapping[str, Any]) -> ProviderUsage:
             cached_candidates.append(
                 _usage_count(details["cached_tokens"], "prompt_tokens_details.cached_tokens")
             )
+        if details.get("cache_write_tokens") is not None:
+            write_candidates.append(
+                _usage_count(details["cache_write_tokens"], "prompt_tokens_details.cache_write_tokens")
+            )
     if value.get("prompt_cache_hit_tokens") is not None:
         cached_candidates.append(
             _usage_count(value["prompt_cache_hit_tokens"], "prompt_cache_hit_tokens")
@@ -197,11 +203,18 @@ def _provider_usage(value: Mapping[str, Any]) -> ProviderUsage:
             code="provider_usage_invalid",
         )
     cached_tokens = cached_candidates[0] if cached_candidates else 0
-    cache_write_tokens = (
-        _usage_count(value["cache_creation_input_tokens"], "cache_creation_input_tokens")
-        if value.get("cache_creation_input_tokens") is not None
-        else 0
-    )
+    # OpenRouter reports writes in prompt_tokens_details; some compatible
+    # providers report the same counter at the top level. Never sum aliases.
+    if value.get("cache_creation_input_tokens") is not None:
+        write_candidates.append(
+            _usage_count(value["cache_creation_input_tokens"], "cache_creation_input_tokens")
+        )
+    if len(set(write_candidates)) > 1:
+        raise ProviderProtocolError(
+            "model usage reports conflicting cache write token counts",
+            code="provider_usage_invalid",
+        )
+    cache_write_tokens = write_candidates[0] if write_candidates else 0
     try:
         return ProviderUsage(
             input_tokens=input_tokens,
@@ -331,6 +344,8 @@ class ChatHTTPConfig:
     # Known official endpoints select their wire conventions automatically.
     # Proxies can explicitly choose a profile without changing destinations.
     provider_profile: str = "auto"
+    # Explicitly requested paid cache writes, only for known supported models.
+    openrouter_prompt_cache: bool = False
 
     def __post_init__(self) -> None:
         url = urlsplit(self.endpoint)
@@ -378,6 +393,14 @@ class ChatHTTPConfig:
             raise ValueError("unsupported reasoning wire field")
         if self.provider_profile not in {"auto", "compatible", "openai", "anthropic", "gemini", "deepseek", "openrouter"}:
             raise ValueError("unsupported Chat Completions provider profile")
+        if type(self.openrouter_prompt_cache) is not bool:
+            raise ValueError("openrouter_prompt_cache must be a boolean")
+        if self.openrouter_prompt_cache and (
+            self.resolved_profile != "openrouter"
+            or self.endpoint.rstrip("/") != "https://openrouter.ai/api/v1/chat/completions"
+            or not self.model.startswith("anthropic/claude-")
+        ):
+            raise ValueError("prompt caching opt-in requires an explicit OpenRouter Claude model at the canonical endpoint")
         if self.provider_namespace not in {None, "openrouter"}:
             raise ValueError("unsupported provider namespace")
         if self.provider_namespace == "openrouter":
@@ -608,6 +631,18 @@ class ChatHTTPModelAdapter:
         body: dict[str, Any] = {"model": self.config.model, "messages": messages,
             "stream": True, token_field: self.config.max_output_tokens,
             "stream_options": {"include_usage": True}}
+        if (profile == "openrouter"
+                and self.config.endpoint.rstrip("/") == "https://openrouter.ai/api/v1/chat/completions"):
+            # OpenRouter's explicit session key preserves provider affinity
+            # even when a checkpoint changes the opening messages. Use the
+            # durable conversation, not its current turn, owner or epoch.
+            # Keep raw local identities out of the provider's routing field.
+            identity = _json([*request.scope.session_key, self.config.model])
+            body["session_id"] = "per-pulse-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            if self.config.openrouter_prompt_cache:
+                # Let OpenRouter select the last cacheable block; preserve the
+                # exact transcript and do not request a longer paid TTL.
+                body["cache_control"] = {"type": "ephemeral"}
         if request.tools:
             body["tools"] = []
             for tool in request.tools:
@@ -926,6 +961,17 @@ class _ChatStream:
                     yield ModelDelta(ModelDeltaKind.TOOL_CALL,
                                      tool_call=ToolCall(call["id"], call["name"], arguments,
                                                         metadata))
+                # OpenRouter documents X-Generation-Id as the fallback when
+                # the response body omits its ID. Only the canonical, explicitly
+                # configured accounting namespace may supply this identity.
+                # Missing or malformed optional metadata must not discard work.
+                if self.response_id is None and self.adapter.config.provider_namespace == "openrouter":
+                    values = response.headers.get_list("x-generation-id")
+                    if len(values) == 1 and "," not in values[0]:
+                        try:
+                            self.response_id = validate_provider_response_id(values[0])
+                        except ValueError:
+                            pass
                 self._done = True
                 yield ModelDelta(
                     ModelDeltaKind.DONE,
@@ -1083,6 +1129,9 @@ def model_factory_from_env():
         return None
     if not endpoint or not model:
         raise ValueError("P_PULSE_CHAT_ENDPOINT and P_PULSE_CHAT_MODEL must be configured together")
+    prompt_cache = os.environ.get("P_PULSE_OPENROUTER_PROMPT_CACHE", "0")
+    if prompt_cache not in {"0", "1"}:
+        raise ValueError("P_PULSE_OPENROUTER_PROMPT_CACHE must be 0 or 1")
     config = ChatHTTPConfig(
         endpoint, model,
         credential_env=os.environ.get("P_PULSE_CREDENTIAL_ENV", "P_PULSE_API_KEY"),
@@ -1098,6 +1147,7 @@ def model_factory_from_env():
         provider_namespace=os.environ.get("P_PULSE_PROVIDER_NAMESPACE") or None,
         no_auth_local=os.environ.get("P_PULSE_LOCAL_NO_AUTH") == "1",
         provider_profile=os.environ.get("P_PULSE_CHAT_PROFILE", "auto"),
+        openrouter_prompt_cache=prompt_cache == "1",
     )
     def factory(_scope):
         return ChatHTTPModelAdapter(config)
