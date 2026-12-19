@@ -7244,11 +7244,33 @@ class Storage:
         ).fetchall()
         return [json.loads(row[0]) for row in rows]
 
+    @staticmethod
+    def _page_upload_key(world_id: str, material_id: str) -> str:
+        return f"per-pulse.upload-intent:{world_id}:{material_id}"
+
+    @_locked
+    def get_page_upload_intent(self, world_id: str, material_id: str) -> dict | None:
+        row = self._conn.execute("SELECT state FROM component_state WHERE component = ?",
+                                 (self._page_upload_key(world_id, material_id),)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @_locked
+    def prepare_page_upload(self, world_id: str, record: dict) -> None:
+        """Bind a validated upload destination before its create-only effect."""
+        self._assert_runtime_publication()
+        with self._immediate_transaction() as conn:
+            conn.execute("INSERT INTO component_state (component, state, updated_at) VALUES (?, ?, ?)",
+                         (self._page_upload_key(world_id, record["id"]), json.dumps(record), _ts(_now())))
+
     @_locked
     def save_page_material(self, world_id: str, record: dict) -> None:
         """Publish one immutable receipt; conflicting identities never overwrite."""
         self._assert_runtime_publication()
         with self._immediate_transaction() as conn:
+            key = self._page_upload_key(world_id, record["id"])
+            pending = conn.execute("SELECT state FROM component_state WHERE component = ?", (key,)).fetchone()
+            if pending is not None and json.loads(pending[0]) != record:
+                raise ValueError("material receipt conflicts with prepared upload")
             conn.execute(
                 "INSERT INTO per_pulse_materials "
                 "(world_id, id, page_id, path, sha256, bytes, created_at, record) "
@@ -7257,6 +7279,8 @@ class Storage:
                  record["sha256"], record["bytes"], record["createdAt"],
                  json.dumps(record)),
             )
+            if pending is not None:
+                conn.execute("DELETE FROM component_state WHERE component = ?", (key,))
 
     @_locked
     def migrate_page_materials(self, component: str, world_id: str) -> dict:

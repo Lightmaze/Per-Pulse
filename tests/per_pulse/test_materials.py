@@ -432,3 +432,76 @@ def test_old_world_material_receipts_migrate_without_a_lifetime_limit(tmp_path):
     with client_for(tmp_path, model_factory=None) as client:
         assert client.get(f"/api/pages/home/materials/{old_id}").status_code == 200
         assert client.get(f"/api/pages/home/materials/{next_upload.json()['material']['id']}").status_code == 200
+
+
+@pytest.mark.parametrize("failure", ["prepare", "publish", "receipt", "changed", "deleted"])
+def test_uncertain_upload_recovery_in_original_work(tmp_path, monkeypatch, failure):
+    data = b"Quarterly report\n"
+    identity = uuid4().hex
+    with client_for(tmp_path, model_factory=None) as client:
+        work = new_page(client)["page"]["id"]
+        pages = client.app.state.pages
+        world = pages.runtime.world_id
+        storage = pages.runtime.storage
+        def fail(*args, **kwargs):
+            raise OSError("injected upload interruption")
+        with monkeypatch.context() as patch:
+            if failure == "prepare":
+                patch.setattr(storage, "prepare_page_upload", fail)
+            elif failure == "publish":
+                # Failure after binding the destination but before any bytes.
+                from pulse_system.product.files import FileAccessError
+                original = pages.materials.files.upload
+                def interrupt(name, content, *, prepare):
+                    def prepared(receipt):
+                        prepare(receipt)
+                        raise FileAccessError("upload_failed_or_unconfirmed", 503)
+                    return original(name, content, prepare=prepared)
+                patch.setattr(pages.materials.files, "upload", interrupt)
+            else:
+                patch.setattr(storage, "save_page_material", fail)
+            assert upload(client, work, "report.txt", data, identity=identity).status_code == 503
+        pending = storage.get_page_upload_intent(world, identity)
+        assert client.get(f"/api/pages/{work}/materials").json()["materials"] == []
+        if failure in ("prepare", "publish"):
+            assert not (tmp_path / "workspace" / "uploads").exists()
+        else:
+            path = tmp_path / "workspace" / pending["path"]
+            assert path.read_bytes() == data
+            stamp = path.stat().st_mtime_ns
+            if failure == "changed":
+                path.write_bytes(b"replacement")
+            if failure == "deleted":
+                path.unlink()
+    with client_for(tmp_path, model_factory=None) as client:
+        storage = client.app.state.pages.runtime.storage
+        if failure != "prepare":
+            for page, name, content in (("home", "report.txt", data), (work, "renamed.txt", data),
+                                        (work, "report.txt", b"different")):
+                assert upload(client, page, name, content, identity=identity).status_code == 409
+        retry = upload(client, work, "report.txt", data, identity=identity)
+        if failure in ("prepare", "receipt"):
+            assert retry.status_code == 201, retry.text
+            record = retry.json()["material"]
+            if failure == "receipt":
+                assert record == pending and retry.json()["repeated"]
+                assert path.stat().st_mtime_ns == stamp
+            assert storage.get_page_upload_intent(world, identity) is None
+            assert len(list((tmp_path / "workspace" / "uploads").iterdir())) == 1
+            sent = client.post(f"/api/pages/{work}/messages", json={"content": "Use the original.", "materials": [identity]})
+            assert sent.status_code == 202
+        else:
+            assert retry.status_code == 409
+            assert storage.get_page_upload_intent(world, identity) == pending
+            assert storage.get_page_material(world, identity) is None
+            if failure == "changed":
+                assert path.read_bytes() == b"replacement"
+                assert len(list(path.parent.iterdir())) == 1
+            elif failure == "deleted":
+                assert list(path.parent.iterdir()) == []
+            else:
+                assert not (tmp_path / "workspace" / "uploads").exists()
+    if failure in ("prepare", "receipt"):
+        with client_for(tmp_path, model_factory=None) as client:
+            assert client.get(f"/api/pages/{work}/materials").json()["materials"] == [record]
+            assert client.get(f"/api/pages/{work}/materials/{identity}").json()["content"].encode() == data
