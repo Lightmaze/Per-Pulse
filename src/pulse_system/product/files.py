@@ -382,8 +382,12 @@ class WorkspaceFiles:
         if len(suffix.encode("utf-8")) > 16:
             suffix = ""
         stem = safe_name[:-len(suffix)] if suffix else safe_name
-        safe_name = stem.encode("utf-8")[:160 - len(suffix.encode("utf-8"))].decode("utf-8", errors="ignore") + suffix
-        target = f"{uuid4().hex}-{safe_name}"
+        prefix = f"{uuid4().hex}-"
+        # Preserve the existing 173-byte destination limit, including the
+        # full random identity used by durable upload recovery.
+        stem_budget = 173 - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8"))
+        safe_name = stem.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore") + suffix
+        target = prefix + safe_name
         receipt = {"path": "uploads/" + target, "name": name, "bytes": len(data),
                    "sha256": hashlib.sha256(data).hexdigest(), "source": "user_upload"}
         # The caller may durably bind the validated destination before any
