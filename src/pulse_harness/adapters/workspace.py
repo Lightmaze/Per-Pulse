@@ -1277,16 +1277,36 @@ class StructuredWorkspaceToolProvider:
                 "checkpoint is not backed by a successful mutation",
                 code="checkpoint_action_invalid",
             )
-        self._require_action_authority(
-            scope,
-            ToolCall(
-                tool_call_id=f"restore:{checkpoint_id}",
-                name=action.tool_name,
-                arguments=action.arguments,
-            ),
-            action_request_id,
-            allow_recovery_rebind=True,
-        )
+        authority_key = self._authority_key(scope, action_request_id)
+        already_bound = self._bound_authorities.get(authority_key) is self._authority_token
+        try:
+            self._require_action_authority(
+                scope,
+                ToolCall(
+                    tool_call_id=f"restore:{checkpoint_id}",
+                    name=action.tool_name,
+                    arguments=action.arguments,
+                ),
+                action_request_id,
+                allow_recovery_rebind=True,
+            )
+            return self._restore_authorized(scope, checkpoint_id, metadata_path, metadata, action)
+        finally:
+            # A cold restore may use a short-lived provider. Keep any existing
+            # runner binding, but release this restore's temporary binding when
+            # the synchronous effect settles (or rejects before an effect).
+            # A pending/committed inverse receipt remains the durable replay fence.
+            if not already_bound and self._bound_authorities.get(authority_key) is self._authority_token:
+                owner = _ACTIVE_ACTION_OWNERS.get(authority_key)
+                if owner is not None and owner() is self:
+                    _ACTIVE_ACTION_OWNERS.pop(authority_key, None)
+                self._bound_authorities.pop(authority_key, None)
+
+    def _restore_authorized(self, scope: HarnessScope, checkpoint_id: str,
+                            metadata_path: Path, metadata: Mapping[str, Any],
+                            action: ActionRecord) -> Mapping[str, Any]:
+        action_request_id = action.action_request_id
+        operation_id = action.operation_id
         expected_authority_digest = digest_json(
             dict(self._authority_payload(scope, action_request_id))
         )

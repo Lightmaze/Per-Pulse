@@ -240,3 +240,59 @@ def test_incomplete_cold_image_refuses_product_start(tmp_path, marker_kind):
     assert marker.is_symlink() or marker.exists()
     assert not (home / "world.db").exists()
     assert not (home / "kernel.db").exists()
+
+
+@pytest.mark.parametrize("marker_kind", ["regular_file", "dangling_symlink"])
+def test_interrupted_restore_cannot_be_reexported_as_a_complete_world(
+    tmp_path, monkeypatch, capsys, marker_kind,
+):
+    home = tmp_path / "original"
+    world, work, source_message, returned = _seed_stopped_home(home)
+    archive = tmp_path / "original.zip"
+    main(["image", "save", str(archive), "--data-dir", str(home)])
+    capsys.readouterr()
+    partial = tmp_path / "partial"
+
+    def fail_identity(*args):
+        raise image.ImageError("interrupted identity acceptance")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(image, "_identity", fail_identity)
+        with pytest.raises(SystemExit) as stopped:
+            main(["image", "restore", str(archive), "--data-dir", str(partial)])
+        assert stopped.value.code == 2
+    assert "interrupted identity acceptance" in capsys.readouterr().err
+    marker = partial / image.INCOMPLETE
+    assert marker.is_file()
+    assert (partial / "world.db").is_file() and (partial / "kernel.db").is_file()
+    if marker_kind == "dangling_symlink":
+        marker.unlink()
+        marker.symlink_to("missing-marker-target")
+    before = {name: (partial / name).read_bytes() for name in ("world.db", "kernel.db")}
+    export = tmp_path / "laundered.zip"
+    with pytest.raises(SystemExit) as stopped:
+        main(["image", "save", str(export), "--data-dir", str(partial)])
+    assert stopped.value.code == 2
+    assert "source image restore is incomplete" in capsys.readouterr().err
+    assert not export.exists()
+    assert marker.is_symlink() if marker_kind == "dangling_symlink" else marker.is_file()
+    assert all((partial / name).read_bytes() == data for name, data in before.items())
+
+    # The original archive is still usable; a fully accepted restore can be
+    # exported again and reopened with its original Work and return source.
+    accepted = tmp_path / "accepted"
+    main(["image", "restore", str(archive), "--data-dir", str(accepted)])
+    capsys.readouterr()
+    main(["image", "save", str(export), "--data-dir", str(accepted)])
+    assert json.loads(capsys.readouterr().out)["model_calls"] == 0
+    final = tmp_path / "final"
+    main(["image", "restore", str(export), "--data-dir", str(final)])
+    assert json.loads(capsys.readouterr().out)["world_id"] == world
+    with TestClient(create_app(final, model_factory=None), base_url="http://localhost") as client:
+        assert client.get("/api/bootstrap").json()["workspaceId"] == world
+        page = client.get(f"/api/pages/{work}").json()
+        assert any(row["id"] == source_message for row in page["messages"])
+        linked = next(row for row in client.get("/api/pages/home").json()["messages"]
+                      if row["id"] == returned)
+        assert linked["sourcePageId"] == work
+        assert linked["sourceMessageId"] == source_message
