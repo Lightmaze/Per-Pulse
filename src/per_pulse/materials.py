@@ -125,14 +125,33 @@ class PageMaterials:
                 # receipt publication. A stale owner cannot begin an upload.
                 with self.writer.write(timeout=5), pages.runtime._publication_permit.transaction_guard():
                     pages.runtime._require_runtime_owner()
-                    receipt = self.files.upload(name, data)
-                    record = {**receipt, "id": upload_id, "pageId": page_id,
-                              "createdAt": datetime.now(timezone.utc).isoformat()}
+                    storage = pages.runtime.storage
+                    pending = storage.get_page_upload_intent(world_id, upload_id)
+                    if pending is not None:
+                        if (pending["pageId"], pending["name"], pending["sha256"], pending["bytes"]) != (page_id, name, digest, len(data)):
+                            raise MaterialError("material_upload_conflict", "This upload identity belongs to another file.")
+                        # Only the exact reserved destination may be recovered.
+                        # A missing or changed file is never a reason to replay.
+                        self._verify(pending)
+                        record = pending
+                    else:
+                        def prepare(receipt):
+                            nonlocal record
+                            record = {**receipt, "id": upload_id, "pageId": page_id,
+                                      "createdAt": datetime.now(timezone.utc).isoformat()}
+                            try:
+                                storage.prepare_page_upload(world_id, record)
+                            except Exception as error:
+                                raise MaterialError("material_upload_unconfirmed",
+                                    "The upload could not be prepared. Check source files before trying again.", 503) from error
+
+                        record = None
+                        self.files.upload(name, data, prepare=prepare)
                     try:
-                        pages.runtime.storage.save_page_material(pages.runtime.world_id, record)
+                        storage.save_page_material(world_id, record)
                     except Exception as error:
-                        # The file may already exist. Do not invent a receipt,
-                        # delete it, or silently retry a physical upload.
+                        # The file may already exist. Retain its prepared identity
+                        # for a verified retry without another physical write.
                         raise MaterialError("material_upload_unconfirmed",
                             "The upload receipt was not saved. Check source files before trying again.", 503) from error
             except FileAccessError as error:
@@ -140,7 +159,7 @@ class PageMaterials:
                     UPLOAD_PROBLEMS.get(error.code, "The source file could not be uploaded."), error.status) from error
             except HarnessError as error:
                 raise pages.execution._translate(error) from error
-            return {"material": dict(record), "repeated": False}
+            return {"material": dict(record), "repeated": pending is not None}
 
     def _verify_generated_origin(self, record):
         """An Undo remains authoritative even if identical bytes reappear.
