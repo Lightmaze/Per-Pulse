@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Iterator
+from typing import Callable, Iterator
 from uuid import uuid4
 
 from pulse_harness.adapters.image_input import (
@@ -362,7 +362,7 @@ class WorkspaceFiles:
         pdf = _pdf_text(data)
         return {**result, "content": pdf.text, "format": "pdf_text", "complete": pdf.complete}, data
 
-    def upload(self, name: str, data: bytes) -> dict:
+    def upload(self, name: str, data: bytes, *, prepare: Callable[[dict], None] | None = None) -> dict:
         parts = _parts(name)
         if len(parts) != 1:
             raise FileAccessError("filename_only")
@@ -383,7 +383,13 @@ class WorkspaceFiles:
             suffix = ""
         stem = safe_name[:-len(suffix)] if suffix else safe_name
         safe_name = stem.encode("utf-8")[:160 - len(suffix.encode("utf-8"))].decode("utf-8", errors="ignore") + suffix
-        target = f"{uuid4().hex[:12]}-{safe_name}"
+        target = f"{uuid4().hex}-{safe_name}"
+        receipt = {"path": "uploads/" + target, "name": name, "bytes": len(data),
+                   "sha256": hashlib.sha256(data).hexdigest(), "source": "user_upload"}
+        # The caller may durably bind the validated destination before any
+        # physical publication. A failed preparation must not write bytes.
+        if prepare is not None:
+            prepare(receipt)
         if _WINDOWS:
             return self._upload_windows(name, data, target)
         with self.directory() as root:
