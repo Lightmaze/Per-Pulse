@@ -744,3 +744,115 @@ def test_return_to_old_work_after_other_consultations_and_restart(tmp_path, monk
         assert len(reopened.storage.list_delegations(caller_id=owner)) == 3
     finally:
         reopened.close()
+
+def test_guidance_journal_outlives_the_current_read_window(tmp_path, monkeypatch):
+    """Saving a new result must not depend on how many old results were reviewed."""
+    monkeypatch.setenv("P_PULSE_RIM_POLICY", "1")
+    monkeypatch.setenv("PER_PULSE_RIM_TEST_KEY", "EXPLICIT_TEST_ONLY")
+    monkeypatch.setattr(random.SystemRandom, "random", lambda self: 0.8)
+    # Shrink only the existing bound to reach the same capacity boundary
+    # with actual completed consultations instead of fabricated journal rows.
+    monkeypatch.setattr("pulse_system.service.collaborator_feedback.MAX_RECORDS", 2)
+    state, seen = {}, []
+    factory = _model_factory(state, seen)
+
+    def page_service(runtime):
+        pages = object.__new__(PageService)
+        pages.runtime = runtime
+        pages._lock = threading.RLock()
+        return pages
+
+    def completed(runtime, work_id, operation):
+        for row in runtime.storage.native_team_requests(
+            work_id=work_id, delivered_only=True, limit=8,
+        ):
+            if row["arguments"]["op"] != operation:
+                continue
+            record = runtime.storage.get_delegation(row["record_id"])
+            if (record is not None and record["result_summary"] is not None
+                    and runtime.causal_ledger.find_delegation_result_by_record_id(
+                        runtime.world_id, record["id"]) is not None
+                    and not runtime.harness._active):
+                return row
+        return None
+
+    def save(pages, work_id, record_id, content, revision=0, withdrawn=False):
+        return pages.update_collaborator_feedback(work_id, record_id, {
+            "expected_revision": revision, "content": content,
+            "scope": "collaborator", "withdrawn": withdrawn,
+        })
+
+    sources = []
+    notes = [
+        "Retired startup assumption.",
+        "Separate warm and cold startup.",
+        "Verify the original measurement before reporting.",
+    ]
+    runtime = _world(tmp_path, factory)
+    try:
+        owner = runtime.continuity_engram_id
+        state["bad"], state["good"] = sorted(
+            runtime.engrams.create(auto_name=False).id for _ in range(2)
+        )
+        pages = page_service(runtime)
+        for i, note in enumerate(notes):
+            front = runtime.world.create_task_bundle_for_existing_engram(
+                f"Reviewed startup Work {i}", owner,
+            ).front
+            if i == 0:
+                for expert in (state["bad"], state["good"]):
+                    runtime.storage.add_center_membership(front.center_id, expert)
+            runtime.send_task_front_message(front.id, START)
+            _tick(runtime, lambda: completed(runtime, front.id, "consult_adaptive"))
+            row = completed(runtime, front.id, "consult_adaptive")
+            source = pages.adaptive_choices(front.id)["choices"][0]
+            assert source["recordId"] == row["record_id"]
+            assert source["selectedExpertId"] == state["good"]
+            assert source["resultMessageId"]
+            saved = save(pages, front.id, row["record_id"], note)
+            assert saved["revision"] == 1
+            sources.append((front.id, row["record_id"], source["resultMessageId"]))
+            if i == 0:
+                # The retained withdrawn journal must not occupy a lifetime
+                # write slot for unrelated later feedback.
+                assert save(pages, front.id, row["record_id"], note, 1, True)["revision"] == 2
+        first_work, first_record, _ = sources[0]
+        # The journal can hold more active sources than the bounded model read.
+        assert save(pages, first_work, first_record, notes[0], 2)["revision"] == 3
+        read = runtime._native_team.feedback.applicable(owner, None, state["good"])
+        assert len(read["feedback"]) == 2 and read["more"]
+        assert save(pages, first_work, first_record, notes[0], 3, True)["revision"] == 4
+    finally:
+        runtime.close()
+
+    reopened = _world(tmp_path, factory)
+    try:
+        assert reopened.continuity_engram_id == owner
+        pages = page_service(reopened)
+        for i, (work_id, record_id, message_id) in enumerate(sources):
+            saved = pages.collaborator_feedback(work_id, record_id)
+            assert saved["source"]["result_event_id"] == message_id
+            assert saved["current"]["content"] == notes[i]
+            assert saved["current"]["withdrawn"] is (i == 0)
+            assert saved["revision"] == (4 if i == 0 else 1)
+        read = reopened._native_team.feedback.applicable(owner, None, state["good"])
+        assert not read["more"]
+        assert {item["content"] for item in read["feedback"]} == set(notes[1:])
+
+        receiving = reopened.world.create_task_bundle_for_existing_engram(
+            "Later Work applying current guidance", owner,
+        ).front
+        reopened.send_task_front_message(receiving.id, DIRECT)
+        _tick(reopened, lambda: completed(reopened, receiving.id, "consult"))
+        row = completed(reopened, receiving.id, "consult")
+        result = reopened.storage.get_delegation(row["record_id"])
+        assert all(note in result["task"] for note in notes[1:])
+        assert notes[0] not in result["task"]
+        guided = pages.adaptive_choices(receiving.id)["guidedConsultations"][0]
+        assert guided["resultMessageId"]
+        assert {(item["sourceWorkId"], item["sourceRecordId"], item["sourceMessageId"])
+                for item in guided["guidance"]} == set(sources[1:])
+        assert len(reopened.storage.list_delegations(caller_id=owner)) == 4
+    finally:
+        reopened.close()
+
