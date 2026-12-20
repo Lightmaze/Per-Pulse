@@ -1,0 +1,79 @@
+name: Continue published Worlds on Windows and macOS
+
+# Isolated acceptance only; never merge this workflow.
+on:
+  push:
+    branches: ['rehearsal/a45-package-a209d912']
+    paths: ['.github/workflows/a45-desktop-migration-rehearsal.yml']
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  desktop-migration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a209d9123d7007734381afbc4e3bc722e86830e8
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          run-id: 50653703208
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify exact wheel and continue two published Worlds
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tomllib
+
+          def run(*args):
+              subprocess.run([str(x) for x in args], check=True)
+
+          def verify(path, digest):
+              actual = hashlib.sha256(path.read_bytes()).hexdigest()
+              assert actual == digest, (path, actual, digest)
+              print(f"{path.name}: SHA256 {actual}", flush=True)
+
+          def isolated_python(directory):
+              run(sys.executable, "-m", "venv", directory)
+              return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+          assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == "a209d9123d7007734381afbc4e3bc722e86830e8"
+          assert tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == "0.1.0a45"
+          candidate = Path("dist/per_pulse-0.1.0a45-py3-none-any.whl").resolve()
+          verify(candidate, "f41e8fdbf623512d41b124d58063dc176e8d818a7ba0186755bad2ae15ef5e81")
+          root = Path(os.environ["RUNNER_TEMP"]) / "desktop-migration"
+          root.mkdir()
+          new_python = isolated_python(root / "a45-venv")
+          run(new_python, "-m", "pip", "install", "--disable-pip-version-check", candidate)
+          run(new_python, "-m", "pip", "check")
+          for seed, digest in (
+              ("0.1.0a43", "16a0529f34ef80094e213e6f946d2163091981caa30371a443fde74f184fb42b"),
+              ("0.1.0a44", "54ca0b0da29029063e8b9874f4327e378360f430442f01a027d40d0736e4551b"),
+          ):
+              previous = root / seed
+              previous.mkdir()
+              wheel = f"per_pulse-{seed}-py3-none-any.whl"
+              run("gh", "release", "download", f"v{seed}", "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern", wheel, "--dir", previous)
+              verify(previous / wheel, digest)
+              old_python = isolated_python(previous / "venv")
+              run(old_python, "-m", "pip", "install", "--disable-pip-version-check", "opentelemetry-api>=1.45.3,<1.46", previous / wheel)
+              run(old_python, "-m", "pip", "check")
+              run(old_python, "tests/release/installed_upgrade.py", "seed", previous, "--seed-version", seed)
+              run(new_python, "tests/release/installed_upgrade.py", "resume", previous, "--seed-version", seed)

@@ -2,6 +2,7 @@ name: Verify Per Pulse
 
 on:
   push:
+    branches-ignore: ['rehearsal/a45-package-a209d912']
   pull_request:
 
 permissions:
