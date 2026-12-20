@@ -275,7 +275,10 @@ class NativeTeam:
         """
         r = self.runtime
         with self._lock:
-            rows = r.storage.native_team_requests(subject=subject, limit=128)
+            # Bound the history of the Work the person opened, not the
+            # subject's unrelated or undelivered requests.
+            rows = r.storage.native_team_requests(
+                subject=subject, work_id=work_id, delivered_only=True, limit=128)
             choices = []
             guided = []
             for saved in rows:
