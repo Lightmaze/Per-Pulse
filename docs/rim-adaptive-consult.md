@@ -143,7 +143,7 @@ The projection rechecks delegation ownership, Work, matched request, delivery,
 and saved preference identity before display. It excludes raw correction
 transcripts and private feedback text, does not recalculate the old choice
 from later feedback, and never schedules a new collaborator, model turn or
-physical action. The read is bounded to 128 recent native requests and
+physical action. The read is bounded to 128 delivered native requests in the opened Work and
 16 decisions; absence is **not** evidence that RIM was never active.
 This offers human source inspection of a decision, **not** proof that choosing
 that collaborator improved a delivered work artifact.

@@ -7649,7 +7649,9 @@ class Storage:
 
     @_locked
     def native_team_requests(self, *, subject: str | None = None,
-                             delegation_event_id: str | None = None, pending: bool = False, limit: int = 16) -> list[dict]:
+                             delegation_event_id: str | None = None, pending: bool = False,
+                             work_id: str | None = None, delivered_only: bool = False,
+                             limit: int = 16) -> list[dict]:
         """Native consultation outbox, separate from Work create/report records."""
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("native team request limit must be 1..128")
@@ -7668,6 +7670,11 @@ class Storage:
             args.append(delegation_event_id)
         if pending:
             clauses.append("json_extract(state, '$.status') = 'prepared'")
+        if work_id is not None:
+            clauses.append("json_extract(state, '$.work_id') = ?")
+            args.append(work_id)
+        if delivered_only:
+            clauses.append("json_extract(state, '$.status') = 'delivered'")
         args.append(limit)
         return [json.loads(row[0]) for row in self._conn.execute(
             "SELECT state FROM component_state WHERE " + " AND ".join(clauses) +

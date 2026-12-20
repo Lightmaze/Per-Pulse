@@ -629,3 +629,118 @@ def test_offline_runtime_never_invents_an_adaptive_team_action(tmp_path, monkeyp
         assert runtime.storage.list_delegations() == []
     finally:
         runtime.close()
+
+def test_return_to_old_work_after_other_consultations_and_restart(tmp_path, monkeypatch):
+    """Unrelated or undelivered outbox history must not hide completed work."""
+    monkeypatch.setenv("P_PULSE_RIM_POLICY", "1")
+    monkeypatch.setenv("PER_PULSE_RIM_TEST_KEY", "EXPLICIT_TEST_ONLY")
+    monkeypatch.setattr(random.SystemRandom, "random", lambda self: 0.8)
+    state, seen = {}, []
+    factory = _model_factory(state, seen)
+
+    def pages_for(runtime):
+        pages = object.__new__(PageService)
+        pages.runtime = runtime
+        pages._lock = threading.RLock()
+        return pages
+
+    def completed(runtime, work_id, op):
+        # Query the real outbox during dispatch; the history padding is added
+        # only after these original native consultations have completed.
+        for row in runtime.storage.native_team_requests(limit=128):
+            if (row.get("work_id") == work_id and row.get("status") == "delivered"
+                    and row.get("arguments", {}).get("op") == op):
+                record = runtime.storage.get_delegation(row["record_id"])
+                result = runtime.causal_ledger.find_delegation_result_by_record_id(
+                    runtime.world_id, row["record_id"])
+                if record and record["result_summary"] is not None and result is not None:
+                    return row
+        return None
+
+    world = _world(tmp_path, factory)
+    try:
+        owner = world.continuity_engram_id
+        first = world.world.create_task_bundle_for_existing_engram("Original source review", owner).front
+        second = world.world.create_task_bundle_for_existing_engram("Later guided review", owner).front
+        noise = world.world.create_task_bundle_for_existing_engram("Other Work", owner).front
+        state["bad"], state["good"] = sorted(world.engrams.create(auto_name=False).id for _ in range(2))
+        for expert in (state["bad"], state["good"]):
+            world.storage.add_center_membership(first.center_id, expert)
+        world.send_task_front_message(first.id, START)
+        _tick(world, lambda: completed(world, first.id, "consult_adaptive") and not world.harness._active)
+        original = completed(world, first.id, "consult_adaptive")
+        assert original["preference"]["selected_expert_id"] == state["good"]
+        pages = pages_for(world)
+        source = pages.adaptive_choices(first.id)["choices"][0]
+        assert source["resultMessageId"]
+        pages.update_collaborator_feedback(first.id, original["record_id"], {
+            "expected_revision": 0, "content": "Check actual cache evidence.",
+            "scope": "collaborator", "withdrawn": False,
+        })
+        world.send_task_front_message(second.id, DIRECT)
+        _tick(world, lambda: completed(world, second.id, "consult") and not world.harness._active)
+        guided = completed(world, second.id, "consult")
+        before = pages.adaptive_choices(second.id)["guidedConsultations"][0]
+        assert before["recordId"] == guided["record_id"]
+        assert before["resultMessageId"] and before["outcome"] is None
+        assert before["guidance"][0]["sourceMessageId"] == source["resultMessageId"]
+        # Explicit history-padding fixtures: a delivered status alone has
+        # no original delegation/result ID and cannot establish source
+        # authority. These outbox rows occupy the history window only.
+        # The World is closed and reopened below.
+        for index in range(130):
+            key = f"native-team-v1:history-padding-{index}"
+            world.storage.save_component_state(key, {
+                "request_id": key, "world_id": world.world_id, "subject": owner,
+                "work_id": noise.id, "center_id": noise.center_id, "status": "delivered",
+                "record_id": None, "arguments": {"op": "consult"},
+            })
+        # Even other undelivered requests within the receiving Work must not
+        # consume the completed-result history window.
+        for index in range(130):
+            key = f"native-team-v1:blocked-receiving-{index}"
+            world.storage.save_component_state(key, {
+                "request_id": key, "world_id": world.world_id, "subject": owner,
+                "work_id": second.id, "center_id": second.center_id, "status": "blocked",
+                "record_id": None, "arguments": {"op": "consult"},
+            })
+        assert len(world.storage.native_team_requests(subject=owner, limit=128)) == 128
+        assert guided["request_id"] not in {r["request_id"] for r in world.storage.native_team_requests(subject=owner, limit=128)}
+    finally:
+        world.close()
+
+    reopened = _world(tmp_path, factory)
+    try:
+        assert reopened.continuity_engram_id == owner
+        pages = pages_for(reopened)
+        assert pages.adaptive_choices(first.id)["choices"] == [source]
+        projection = pages.adaptive_choices(second.id)
+        assert projection["guidedConsultations"] == [before]
+        assert not projection["historyMayBeIncomplete"]
+        assert pages.adaptive_choices(noise.id)["guidedConsultations"] == []
+        with pytest.raises(PageError) as foreign:
+            pages.rate_adaptive_choice(noise.id, guided["record_id"], "adopted")
+        assert foreign.value.code == "collaboration_outcome_unavailable"
+        rated = pages.rate_adaptive_choice(second.id, guided["record_id"], "adopted")
+        assert rated["changed"] and rated["outcome"] == "adopted"
+        assert not pages.rate_adaptive_choice(second.id, guided["record_id"], "adopted")["changed"]
+        saved = pages.update_collaborator_feedback(second.id, guided["record_id"], {
+            "expected_revision": 0, "content": "Separate cold and warm startup measurements.",
+            "scope": "collaborator", "withdrawn": False,
+        })
+        assert saved["revision"] == 1
+        third = reopened.world.create_task_bundle_for_existing_engram("New startup review", owner).front
+        reopened.send_task_front_message(third.id, DIRECT)
+        _tick(reopened, lambda: completed(reopened, third.id, "consult") and not reopened.harness._active)
+        next_request = completed(reopened, third.id, "consult")
+        next_record = reopened.storage.get_delegation(next_request["record_id"])
+        assert "Separate cold and warm startup measurements." in next_record["task"]
+        next_projection = pages.adaptive_choices(third.id)["guidedConsultations"][0]
+        assert next_projection["resultMessageId"]
+        assert any(note["sourceRecordId"] == guided["record_id"]
+                   and note["sourceMessageId"] == before["resultMessageId"]
+                   for note in next_projection["guidance"])
+        assert reopened.storage.get_delegation(guided["record_id"])["outcome"] == "adopted"
+        assert len(reopened.storage.list_delegations(caller_id=owner)) == 3
+    finally:
+        reopened.close()
