@@ -783,6 +783,7 @@ def test_guidance_journal_outlives_the_current_read_window(tmp_path, monkeypatch
         })
 
     sources = []
+    journal_sources = []
     notes = [
         "Retired startup assumption.",
         "Separate warm and cold startup.",
@@ -812,6 +813,15 @@ def test_guidance_journal_outlives_the_current_read_window(tmp_path, monkeypatch
             saved = save(pages, front.id, row["record_id"], note)
             assert saved["revision"] == 1
             sources.append((front.id, row["record_id"], source["resultMessageId"]))
+            # The journal binds the expert-side causal result; the Work link
+            # addresses the separate delivered result in the owner\'s history.
+            journal_source = saved["source"]
+            assert journal_source["work_id"] == front.id
+            assert journal_source["record_id"] == row["record_id"]
+            event = runtime.causal_ledger.get_event(journal_source["result_event_id"])
+            assert event is not None and event.parent_event_id == journal_source["request_event_id"]
+            assert event.content == runtime.storage.get_delegation(row["record_id"])["result_summary"]
+            journal_sources.append(journal_source)
             if i == 0:
                 # The retained withdrawn journal must not occupy a lifetime
                 # write slot for unrelated later feedback.
@@ -831,7 +841,8 @@ def test_guidance_journal_outlives_the_current_read_window(tmp_path, monkeypatch
         pages = page_service(reopened)
         for i, (work_id, record_id, message_id) in enumerate(sources):
             saved = pages.collaborator_feedback(work_id, record_id)
-            assert saved["source"]["result_event_id"] == message_id
+            assert saved["source"] == journal_sources[i]
+            assert pages.adaptive_choices(work_id)["choices"][0]["resultMessageId"] == message_id
             assert saved["current"]["content"] == notes[i]
             assert saved["current"]["withdrawn"] is (i == 0)
             assert saved["revision"] == (4 if i == 0 else 1)
