@@ -16,6 +16,7 @@ from pulse_harness.core.errors import ScopeConflict
 from pulse_system.core.types import CausalEventStatus
 
 PREFIX = 'collaborator-feedback-v1:'
+# Limit the current model-facing read, not the lifetime of the journal.
 MAX_RECORDS = 128
 MAX_REVISIONS = 32
 
@@ -105,11 +106,6 @@ class CollaboratorFeedback:
                 raise _fault('feedback_not_active', 'there is no active feedback to withdraw')
             if withdrawn and (content != current['content'] or extent != current['scope']):
                 raise _fault('feedback_invalid', 'withdraw the saved version without rewriting its content or range', 400)
-            if entry is None:
-                count = conn.execute("SELECT COUNT(*) FROM component_state WHERE component GLOB ? "
-                    "AND json_extract(state,'$.source.owner_id')=?", (PREFIX+'*',source['owner_id'])).fetchone()[0]
-                if count >= MAX_RECORDS:
-                    raise _fault('feedback_capacity', 'retained collaboration feedback capacity reached')
             change = {**desired, 'revision': revision+1, 'recorded_at': now.isoformat(), 'recorded_by': 'operator'}
             result = {'version':1, 'source':source, 'revision':revision+1,
                       'current': change, 'history': [*(entry['history'] if entry else []), change]}
@@ -130,7 +126,7 @@ class CollaboratorFeedback:
         params.append(work_id)
         with r.storage._lock:
             rows = r.storage._conn.execute('SELECT state FROM component_state WHERE '+ ' AND '.join(clauses)
-                +' ORDER BY updated_at DESC,component LIMIT 129', params).fetchall()
+                +' ORDER BY updated_at DESC,component LIMIT ?', [*params, MAX_RECORDS + 1]).fetchall()
         notes = []
         for row in rows[:MAX_RECORDS]:
             entry = json.loads(row[0]); source = entry['source']
