@@ -41,6 +41,12 @@ def seed(data_dir: Path, model_factory, state):
     withdrawn = world.world.create_task_bundle_for_existing_engram(
         "After withdrawal", owner
     ).front
+    plain = world.world.create_task_bundle_for_existing_engram(
+        "First ordinary consultation", owner
+    ).front
+    receiving = world.world.create_task_bundle_for_existing_engram(
+        "Later ordinary consultation", owner
+    ).front
     first = world.engrams.create(auto_name=False).id
     second = world.engrams.create(auto_name=False).id
     bad, good = sorted([first, second])
@@ -92,7 +98,8 @@ def seed(data_dir: Path, model_factory, state):
         assert rated["outcome"] == "adopted"
         return {"source": source.id, "baseline": baseline.id,
                 "shared": shared.id, "withdrawn": withdrawn.id,
-                "record": choice[0]["recordId"], "good": good, "bad": bad}
+                "record": choice[0]["recordId"], "good": good, "bad": bad,
+                "plain": plain.id, "receiving": receiving.id}
     finally:
         # Release the ownership lease before the real HTTP host opens the same
         # World. A second in-process World must never become authoritative.

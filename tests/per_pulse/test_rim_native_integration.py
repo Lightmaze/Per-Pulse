@@ -612,7 +612,13 @@ def test_real_rated_outcomes_change_native_team_choice_then_recovery_delivers_on
         assert "operator_guidance" not in plain
         assert reopened.storage.get_delegation(plain["record_id"])["task"] == INSTRUCTION
         assert fresh_has_collaborator()
-        assert page_projection.adaptive_choices(fresh_other.id)["guidedConsultations"] == []
+        _tick(reopened, lambda: reopened.causal_ledger.find_delegation_result_by_record_id(
+            reopened.world_id, plain["record_id"]) is not None and not reopened.harness._active)
+        plain_history = page_projection.adaptive_choices(fresh_other.id)["guidedConsultations"]
+        assert len(plain_history) == 1
+        assert plain_history[0]["recordId"] == plain["record_id"]
+        assert plain_history[0]["guidance"] == []
+        assert plain_history[0]["resultMessageId"]
         assert reopened.storage.get_delegation(first_direct["record_id"])["task"] == delivered_with_note["task"]
         assert len(reopened.storage.list_engrams()) == 3
     finally:
@@ -979,5 +985,88 @@ def test_ordinary_consultation_validates_only_guidance_it_can_use(tmp_path, monk
         assert {(entry["sourceWorkId"], entry["sourceRecordId"])
                 for entry in guided["guidance"]} == set(expected)
         assert len(reopened.storage.list_delegations(caller_id=owner)) == 8
+    finally:
+        reopened.close()
+
+
+def test_first_ordinary_result_can_teach_next_work_after_restart(tmp_path, monkeypatch):
+    """A person can correct a completed direct consult without bootstrapping RIM."""
+    monkeypatch.setenv("P_PULSE_RIM_POLICY", "1")
+    monkeypatch.setenv("PER_PULSE_RIM_TEST_KEY", "EXPLICIT_TEST_ONLY")
+    state, seen = {}, []
+    factory = _model_factory(state, seen)
+
+    def pages_for(runtime):
+        pages = object.__new__(PageService)
+        pages.runtime = runtime
+        pages._lock = threading.RLock()
+        return pages
+
+    def completed(runtime, work_id):
+        for row in runtime.storage.native_team_requests(
+                subject=runtime.continuity_engram_id, work_id=work_id,
+                delivered_only=True, limit=16):
+            if row["arguments"]["op"] != "consult":
+                continue
+            record = runtime.storage.get_delegation(row["record_id"])
+            result = runtime.causal_ledger.find_delegation_result_by_record_id(
+                runtime.world_id, row["record_id"])
+            if record and record["result_summary"] is not None and result is not None:
+                return row
+        return None
+
+    note = "Distinguish observed cold-start timing from an estimate."
+    world = _world(tmp_path, factory)
+    try:
+        owner = world.continuity_engram_id
+        first = world.world.create_task_bundle_for_existing_engram(
+            "First ordinary source review", owner).front
+        other = world.world.create_task_bundle_for_existing_engram(
+            "Next ordinary review", owner).front
+        state["good"] = world.engrams.create(auto_name=False).id
+        world.storage.add_center_membership(first.center_id, state["good"])
+        world.send_task_front_message(first.id, DIRECT)
+        _tick(world, lambda: completed(world, first.id) and not world.harness._active)
+        row = completed(world, first.id)
+        assert "operator_guidance" not in row
+        record_id = row["record_id"]
+        pages = pages_for(world)
+        assert pages.adaptive_choices(first.id)["choices"] == []
+        shown = pages.adaptive_choices(first.id)["guidedConsultations"]
+        assert len(shown) == 1 and shown[0]["recordId"] == record_id
+        assert shown[0]["guidance"] == [] and shown[0]["resultMessageId"]
+        source_message = shown[0]["resultMessageId"]
+        assert shown[0]["outcome"] is None
+        assert pages.collaborator_feedback(first.id, record_id)["revision"] == 0
+        with pytest.raises(PageError) as foreign:
+            pages.rate_adaptive_choice(other.id, record_id, "revised")
+        assert foreign.value.code == "collaboration_outcome_unavailable"
+        assert pages.rate_adaptive_choice(first.id, record_id, "revised")["changed"]
+        saved = pages.update_collaborator_feedback(first.id, record_id, {
+            "expected_revision": 0, "content": note, "scope": "collaborator",
+            "withdrawn": False,
+        })
+        assert saved["revision"] == 1
+    finally:
+        world.close()
+
+    reopened = _world(tmp_path, factory)
+    try:
+        assert reopened.continuity_engram_id == owner
+        pages = pages_for(reopened)
+        original = pages.adaptive_choices(first.id)["guidedConsultations"][0]
+        assert original["resultMessageId"] == source_message
+        assert original["guidance"] == [] and original["outcome"] == "revised"
+        reopened.send_task_front_message(other.id, DIRECT)
+        _tick(reopened, lambda: completed(reopened, other.id) and not reopened.harness._active)
+        row = completed(reopened, other.id)
+        assert note in reopened.storage.get_delegation(row["record_id"])["task"]
+        next_result = pages.adaptive_choices(other.id)["guidedConsultations"]
+        assert len(next_result) == 1 and next_result[0]["resultMessageId"]
+        assert next_result[0]["guidance"] == [{
+            "sourceWorkId": first.id, "sourceRecordId": record_id,
+            "sourceMessageId": source_message, "revision": 1, "content": note,
+        }]
+        assert len(reopened.storage.list_delegations(caller_id=owner)) == 2
     finally:
         reopened.close()
