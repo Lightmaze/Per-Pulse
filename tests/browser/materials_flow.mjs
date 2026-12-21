@@ -2,7 +2,7 @@
  * Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
  */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -567,6 +567,106 @@ try {
   assert.equal(await page.locator('.composer-materials li').count(), 5, 'Confirmed sources survive a partial batch and reload');
   assert.equal(await page.locator('.composer textarea').inputValue(), 'Keep five source files in this draft.');
   checks.push('Partial picker batch: five-file bound, no sixth upload, all confirmed unsent attachments survive reload');
+
+  // Interrupt only the native receipt INSERT, after a real uploaded file
+  // has been published. This fault lives in the disposable test World;
+  // production code has no test hooks or replay switches.
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+  const recoveryId = await create('Recover an interrupted upload');
+  const recoveryFile = { name: 'Recovery source.txt', mimeType: 'text/plain',
+    buffer: Buffer.from('Keep the original published bytes.\n') };
+  const beforeRecovery = await files();
+  const sql = statement => {
+    const child = spawnSync(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'),
+      ['-c', 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]); db.close()',
+        join(directory, 'world.db'), statement], { encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+  };
+  sql("CREATE TRIGGER test_interrupt_material_receipt BEFORE INSERT ON per_pulse_materials BEGIN SELECT RAISE(ABORT, 'test receipt interruption'); END;");
+  let identity;
+  try {
+    await open();
+    await page.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFile);
+    const request = page.waitForRequest(request => request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/pages/' + recoveryId + '/materials');
+    await page.getByRole('button', { name: 'Upload file', exact: true }).click();
+    identity = (await request).headers()['x-per-pulse-upload-id'];
+    assert.match(identity, /^[a-f0-9]{32}$/);
+    await page.getByRole('alert').waitFor();
+    await wait(async () => (await files()).length === beforeRecovery.length + 1, 'published file without receipt');
+    const originalList = await fetch(base + '/api/pages/' + recoveryId + '/materials').then(r => r.json());
+    assert.equal(originalList.materials.length, 0);
+  } finally {
+    sql('DROP TRIGGER test_interrupt_material_receipt;');
+  }
+  const publishedName = (await files()).find(name => !beforeRecovery.includes(name));
+  assert.ok(publishedName);
+  assert.ok(!publishedName.includes(identity), 'The filename must not expose the original upload ID');
+  await stop(server);
+  server = start();
+  await ready();
+  await page.reload();
+  await composer.waitFor();
+  // A different Work can use the available bytes before the original
+  // upload is confirmed, but must not claim a source it has not resolved.
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+  const reuseId = await create('Use the recovered source later');
+  await open();
+  await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+  await page.locator('.material-list button').filter({ hasText: publishedName }).click();
+  await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect ' + publishedName + ' before sending' }).waitFor();
+  const early = (await fetch(base + '/api/pages/' + reuseId + '/materials').then(r => r.json())).materials[0];
+  assert.ok(!early.originMaterialId);
+  await composer.fill('Use the available file.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await fetch(base + '/api/pages/' + reuseId).then(r => r.json())).messages.some(
+    message => message.materials?.some(item => item.id === early.id)), 'initial unsourced receipt reaches Work');
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Recover an interrupted upload', exact: true }).click();
+  await open();
+  await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+  await page.locator('.material-list button').filter({ hasText: publishedName }).click();
+  await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect ' + recoveryFile.name + ' before sending' }).waitFor();
+  const recovered = await fetch(base + '/api/pages/' + recoveryId + '/materials').then(r => r.json());
+  assert.equal(recovered.materials.length, 1);
+  assert.equal(recovered.materials[0].id, identity);
+  assert.equal(recovered.materials[0].source, 'user_upload');
+  assert.equal(recovered.materials[0].name, recoveryFile.name);
+  assert.equal(recovered.materials[0].sha256, createHash('sha256').update(recoveryFile.buffer).digest('hex'));
+  assert.deepEqual(await readFile(join(directory, 'workspace/uploads', publishedName)), recoveryFile.buffer);
+  assert.equal((await files()).length, beforeRecovery.length + 1);
+  await composer.fill('Keep this recovered source.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await fetch(base + '/api/pages/' + recoveryId).then(r => r.json())).messages.some(
+    message => message.materials?.some(item => item.id === identity)), 'recovered original receipt reaches Work');
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Use the recovered source later', exact: true }).click();
+  await open();
+  await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+  await page.locator('.material-list button').filter({ hasText: publishedName }).click();
+  await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect ' + recoveryFile.name + ' before sending' }).waitFor();
+  const reuseList = await fetch(base + '/api/pages/' + reuseId + '/materials').then(r => r.json());
+  assert.equal(reuseList.materials.length, 2);
+  const sourced = reuseList.materials.find(item => item.originMaterialId === identity);
+  assert.ok(sourced);
+  assert.equal(sourced.originPageId, recoveryId);
+  assert.notEqual(sourced.id, early.id);
+  assert.deepEqual(reuseList.materials.find(item => item.id === early.id), early);
+  await composer.fill('Use the now-confirmed original.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await fetch(base + '/api/pages/' + reuseId).then(r => r.json())).messages.some(
+    message => message.materials?.some(item => item.id === sourced.id)), 'reselected sourced receipt reaches Work');
+  await stop(server);
+  server = start();
+  await ready();
+  await page.reload();
+  await composer.waitFor();
+  const history = (await fetch(base + '/api/pages/' + reuseId).then(r => r.json())).messages;
+  assert.deepEqual(history.find(message => message.materials?.some(item => item.id === early.id)).materials, [early]);
+  assert.deepEqual(history.find(message => message.materials?.some(item => item.id === sourced.id)).materials, [sourced]);
+  assert.equal((await files()).length, beforeRecovery.length + 1);
+  checks.push('Interrupted receipt: restart, original Work recovers upload, earlier receiving Work reselects verified origin; both historical receipts survive another restart without a new upload');
 
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ ok: true, checks, browserErrors: errors, provider: 'disconnected', source: 'synthetic authored material' }, null, 2));
