@@ -13,13 +13,14 @@ the existing `RuntimeService.record_delegation_outcome`:
 is recorded once; subsequent adaptive decisions may consult eligible rated
 source outcomes. Ratings are not completion status, generated model
 confidence, or evidence of a better model. This interface also supports
-completed ordinary consultations that carried operator guidance. It does not
-rate incomplete delegation requests or another Work's result.
+completed ordinary consultations, including a first direct consultation that
+has never received guidance. It does not rate incomplete delegation requests
+or another Work's result.
 
 The explicit operator confirmation precedes the write. Re-submitting the
 same rating is idempotent; changing it is a 409 conflict. The Work-scoped
-endpoint verifies the original Work, persisted adaptive choice or delivered
-ordinary guidance, native durable result, and source message visibility
+endpoint verifies the original Work, persisted adaptive choice or completed native ordinary consultation,
+native durable result, and source message visibility
 before calling the existing native outcome API. Home, unrelated Works,
 unverified records, and unfinished results cannot record an outcome through
 this endpoint. Original source text, private transcripts, and credentials
@@ -55,7 +56,7 @@ a later choice—not merely inspect another statistics panel.
 
 ## Revisable guidance and cross-Work learning
 
-A completed adaptive result or ordinary consultation that carried operator guidance can receive an **operator-authored, revisable annotation** distinct from the immutable used/reworked/not-used outcome. Open the original Work's saved decision and its finished result; expand **Guidance from this result**. The note's text stays in its Work unless the person explicitly selects **This collaborator across my Works**, reviews a second confirmation and saves. Changing the scope or note creates a versioned revision. **Withdraw guidance** stops future delivery of its text; it never rewrites older decisions or erases already-seen model messages.
+A completed adaptive result or ordinary consultation can receive an **operator-authored, revisable annotation** distinct from the immutable used/reworked/not-used outcome. Open the original Work's saved decision and its finished result; expand **Guidance from this result**. The note's text stays in its Work unless the person explicitly selects **This collaborator across my Works**, reviews a second confirmation and saves. Changing the scope or note creates a versioned revision. **Withdraw guidance** stops future delivery of its text; it never rewrites older decisions or erases already-seen model messages.
 
 The product uses the existing native World/Kernel/SQLite `CollaboratorFeedback` journal, no new reward engine or session identity. The local single-user API is:
 
@@ -76,6 +77,14 @@ With `P_PULSE_RIM_POLICY=1`, a verified immutable rating is eligible for adaptiv
 Rating eligibility still uses the existing native source, candidate and task checks in [`execution_preference.py`](../src/pulse_system/service/execution_preference.py). A rating alone does not create guidance text, and model-produced `propose_feedback` remains a proposal until the operator saves it. Ordinary [lessons and examples](experience.md) are separate: normal `per-pulse` enables experience by default, capture is optional, and saved experience is subject-shared unless kept to its page. These paths retain the surrounding source conversation and private feedback history at the source; selected experience material and guidance text can travel with their references.
 
 The real-World regression `tests/per_pulse/test_rim_native_integration.py` exercises default subject-wide ratings, Work-only exclusion, explicitly shared guidance, next-choice effect, revision and withdrawal over synthetic HTTP transport. The HTTP contract is separately checked by `tests/per_pulse/test_collaborator_feedback_api.py`. The UI includes English and Simplified Chinese. Current Work draft navigation, source message anchors and future candidate sampling remain controlled by existing contracts.
+
+The original Work shows ordinary consultations with and without previously
+delivered notes. A first direct consultation needs no adaptive choice or
+existing note before its result can receive feedback. The existing
+`guidedConsultations` response includes both: an empty `guidance` list is a
+completed direct consultation with no note sent. The UI labels it accordingly.
+The most recent 16 guided and 16 unguided consultations have independent
+display bounds; historical note evidence is never invented for the latter.
 
 The retained guidance journal has no subject-wide lifetime record quota.
 An old or withdrawn annotation stays source-addressable and does not prevent

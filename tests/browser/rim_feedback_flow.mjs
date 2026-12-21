@@ -237,6 +237,54 @@ try {
   assert.deepEqual((await choices(works.withdrawn)).choices[0].evidence, []);
   checks.push('single World SQLite restart retains withdrawal and prior historical choice');
 
+  // A direct consultation with no previously delivered guidance must
+  // expose its own result and editor without first asking for adaptive choice.
+  const sendOrdinary = async id => {
+    await page.goto(base + '/page/' + id);
+    await page.locator('.composer textarea').fill('Consult this already-known collaborator on the new Work.');
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await wait(async () => {
+      const result = (await choices(id)).guidedConsultations;
+      return result.length === 1 && Boolean(result[0].resultMessageId);
+    }, 'ordinary result delivered for ' + id);
+    return (await choices(id)).guidedConsultations[0];
+  };
+  const plain = await sendOrdinary(works.plain);
+  assert.deepEqual(plain.guidance, []);
+  assert.deepEqual((await choices(works.plain)).choices, []);
+  await openDecisions();
+  await page.getByText(/^Consultation with /).waitFor();
+  assert.equal(await page.getByText(/^Original guidance \(/).count(), 0);
+  await openFeedback();
+  await editor().getByText('No guidance saved.', { exact: false }).waitFor();
+  const correction = 'Distinguish observed cold-start timing from an estimate.';
+  await editor().locator('textarea').fill(correction);
+  await editor().locator('select').selectOption('collaborator');
+  await editor().getByRole('button', { name: 'Review and save guidance', exact: true }).click();
+  await editor().getByText('Share this note with the same collaborator in other pages?', { exact: false }).waitFor();
+  assert.equal((await feedback(works.plain, plain.recordId)).revision, 0);
+  await editor().getByRole('button', { name: 'Confirm', exact: true }).click();
+  await editor().getByText('Saved for this collaborator across pages.').waitFor();
+
+  await stop(server);
+  server = start();
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'restart after ordinary guidance');
+  assert.equal((await feedback(works.plain, plain.recordId)).current.content, correction);
+  const receiving = await sendOrdinary(works.receiving);
+  assert.deepEqual(receiving.guidance, [{
+    sourceWorkId: works.plain, sourceRecordId: plain.recordId,
+    sourceMessageId: plain.resultMessageId, revision: 1, content: correction,
+  }]);
+  await openDecisions();
+  await page.locator('.collaborator-choice details summary').click();
+  await page.getByText(correction, { exact: true }).waitFor();
+  const ordinarySource = page.locator('.collaborator-choice details a.session-link').first();
+  await ordinarySource.waitFor();
+  await ordinarySource.click();
+  await page.getByRole('heading', { name: 'First ordinary consultation', exact: true }).waitFor();
+  assert.ok(new URL(page.url()).pathname.endsWith('/' + works.plain));
+  checks.push('first ordinary result can receive explicit guidance in its Work, survive restart and guide a later ordinary consultation with a returnable source');
+
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ passed: checks.length, checks, works,
     provider: 'explicit synthetic HTTP; actual World/Kernel/SQLite and rendered browser' }));

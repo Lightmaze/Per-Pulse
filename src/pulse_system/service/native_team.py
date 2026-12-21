@@ -281,6 +281,7 @@ class NativeTeam:
                 subject=subject, work_id=work_id, delivered_only=True, limit=128)
             choices = []
             guided = []
+            ordinary = []
             for saved in rows:
                 if (saved.get('world_id') != r.world_id
                         or saved.get('work_id') != work_id
@@ -293,19 +294,25 @@ class NativeTeam:
                     continue
                 if front.id != work_id:
                     continue
-                # A delivered ordinary consultation may have carried an
-                # operator-approved note from a different Work. Show the
-                # original note used at dispatch, not its later revision or
-                # withdrawal. This read cannot schedule any further action.
-                if (len(guided) < 16 and saved.get('arguments', {}).get('op') == 'consult'
-                        and isinstance(saved.get('operator_guidance'), list)
+                # Completed ordinary consultations are editable at their
+                # source even before they have received any operator note.
+                # Keep the previous guided history window independent of
+                # plain consultations; the existing wire field carries both.
+                notes = saved.get('operator_guidance', [])
+                bucket = guided if notes else ordinary
+                if (len(bucket) < 16 and saved.get('arguments', {}).get('op') == 'consult'
+                        and isinstance(notes, list)
+                        and saved.get('subject') == subject
+                        and saved.get('center_id') == front.center_id
+                        and saved.get('delegation_event_id') == request.id
+                        and saved['arguments'].get('expert_id') == record['target_id']
                         and request.content == consultation_content(saved)):
                     result = r.causal_ledger.find_delegation_result_by_record_id(
                         r.world_id, record['id'])
                     if result is not None and record.get('result_summary') is not None:
                         from .runtime import ServiceError
                         sources = []
-                        for note in saved['operator_guidance'][:4]:
+                        for note in notes[:4]:
                             if not isinstance(note, dict):
                                 continue
                             source = note.get('source')
@@ -333,9 +340,14 @@ class NativeTeam:
                                 'revision': note['revision'],
                                 'content': note['content'],
                             })
-                        if sources:
+                        if not notes:
+                            try:
+                                self.feedback._source(work_id, record['id'])
+                            except ServiceError:
+                                continue
+                        if sources or not notes:
                             recipient = r.storage.get_engram(record['target_id'])
-                            guided.append({
+                            bucket.append({
                                 'recordId': record['id'], 'workId': work_id,
                                 'selectedName': (recipient.name or recipient.id) if recipient else record['target_id'],
                                 'resultMessageId': result.id,
@@ -391,8 +403,11 @@ class NativeTeam:
                 })
             return {
                 'workId': work_id, 'choices': choices,
-                'guidedConsultations': guided,
-                'historyMayBeIncomplete': len(rows) == 128,
+                # Compatibility name: an empty guidance list is an
+                # ordinary consultation that carried no operator note.
+                'guidedConsultations': guided + ordinary,
+                'historyMayBeIncomplete': (len(rows) == 128 or len(choices) == 16
+                                           or len(guided) == 16 or len(ordinary) == 16),
             }
 
     def _authorize(self, scope, action_id, call, *, allow_consulted=False):

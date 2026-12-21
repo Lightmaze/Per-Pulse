@@ -92,7 +92,8 @@ export function CollaboratorChoices({ pageId, pages, navigate }: { pageId: strin
       {choices?.guidedConsultations.length ? <h4>{t('collaboration.guidedTitle')}</h4> : null}
       {choices?.guidedConsultations.map(consultation => <article key={consultation.recordId}
         className="collaborator-choice">
-        <p><strong>{t('collaboration.guidedConsult', { expert: consultation.selectedName })}</strong></p>
+        <p><strong>{t(consultation.guidance.length ? 'collaboration.guidedConsult' : 'collaboration.ordinaryConsult',
+          { expert: consultation.selectedName })}</strong></p>
         {consultation.resultMessageId ? <SessionLink pageId={pageId}
           label={t('collaboration.result')} origin={{ pageId }} navigate={navigate}
           targetMessageId={consultation.resultMessageId} /> : null}
@@ -100,7 +101,7 @@ export function CollaboratorChoices({ pageId, pages, navigate }: { pageId: strin
         {consultation.resultMessageId ? <CollaboratorFeedbackEditor
           key={`${pageId}/${consultation.recordId}`}
           pageId={pageId} recordId={consultation.recordId} /> : null}
-        <details><summary>{t('collaboration.guidedEvidence', { count: consultation.guidance.length })}</summary>
+        {consultation.guidance.length ? <details><summary>{t('collaboration.guidedEvidence', { count: consultation.guidance.length })}</summary>
           <ul>{consultation.guidance.map((note, index) => {
             const originalWork = visibleRatedSourceWork(pages, note.sourceWorkId, note.sourceMessageId);
             return <li key={note.sourceRecordId}>
@@ -111,7 +112,7 @@ export function CollaboratorChoices({ pageId, pages, navigate }: { pageId: strin
               <p className="artifact-intro">{note.content}</p>
             </li>;
           })}</ul>
-        </details>
+        </details> : null}
       </article>)}
       {choices?.choices.map(choice => {
         const selected = choice.candidates.find(candidate => candidate.expertId === choice.selectedExpertId);
