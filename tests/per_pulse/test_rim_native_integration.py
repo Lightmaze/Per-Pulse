@@ -867,3 +867,117 @@ def test_guidance_journal_outlives_the_current_read_window(tmp_path, monkeypatch
     finally:
         reopened.close()
 
+
+
+def test_ordinary_consultation_validates_only_guidance_it_can_use(tmp_path, monkeypatch):
+    """A growing journal does not multiply source checks for a four-note consultation."""
+    monkeypatch.setenv("P_PULSE_RIM_POLICY", "1")
+    monkeypatch.setenv("PER_PULSE_RIM_TEST_KEY", "EXPLICIT_TEST_ONLY")
+    monkeypatch.setattr(random.SystemRandom, "random", lambda self: 0.8)
+    state, seen = {}, []
+    factory = _model_factory(state, seen)
+
+    def pages_for(runtime):
+        pages = object.__new__(PageService)
+        pages.runtime = runtime
+        pages._lock = threading.RLock()
+        return pages
+
+    def completed(runtime, work_id):
+        for row in runtime.storage.native_team_requests(
+            work_id=work_id, delivered_only=True, limit=8,
+        ):
+            record = runtime.storage.get_delegation(row["record_id"])
+            if (record is not None and record["result_summary"] is not None
+                    and runtime.causal_ledger.find_delegation_result_by_record_id(
+                        runtime.world_id, record["id"]) is not None
+                    and not runtime.harness._active):
+                return row
+        return None
+
+    sources = []
+    runtime = _world(tmp_path, factory)
+    try:
+        owner = runtime.continuity_engram_id
+        state["bad"], state["good"] = sorted(
+            runtime.engrams.create(auto_name=False).id for _ in range(2)
+        )
+        pages = pages_for(runtime)
+        for i in range(7):
+            work = runtime.world.create_task_bundle_for_existing_engram(
+                f"Startup review {i}", owner,
+            ).front
+            if i == 0:
+                for expert in (state["bad"], state["good"]):
+                    runtime.storage.add_center_membership(work.center_id, expert)
+            runtime.send_task_front_message(work.id, DIRECT)
+            _tick(runtime, lambda: completed(runtime, work.id))
+            row = completed(runtime, work.id)
+            record_id = row["record_id"]
+            note = f"Review note {i}: confirm the measured startup interval."
+            saved = pages.update_collaborator_feedback(work.id, record_id, {
+                "expected_revision": 0, "content": note,
+                "scope": "collaborator", "withdrawn": False,
+            })
+            assert saved["revision"] == 1
+            sources.append((work.id, record_id, note))
+        # Withdrawal keeps the source but makes the latest annotation ineligible.
+        work_id, record_id, note = sources[-1]
+        pages.update_collaborator_feedback(work_id, record_id, {
+            "expected_revision": 1, "content": note,
+            "scope": "collaborator", "withdrawn": True,
+        })
+    finally:
+        runtime.close()
+
+    reopened = _world(tmp_path, factory)
+    try:
+        assert reopened.continuity_engram_id == owner
+        receiving = reopened.world.create_task_bundle_for_existing_engram(
+            "Later startup Work", owner,
+        ).front
+        native = reopened._native_team
+        feedback = native.feedback
+        checked = []
+        original_source = feedback._source
+
+        def track_source(work_id, record_id):
+            checked.append((work_id, record_id))
+            return original_source(work_id, record_id)
+
+        monkeypatch.setattr(feedback, "_source", track_source)
+        # The explicit full read must retain every applicable, verified note.
+        full = feedback.applicable(owner, receiving.id, state["good"])
+        assert len(full["feedback"]) == 6 and not full["more"]
+        assert len(checked) == 6
+        expected = [(entry["source"]["work_id"], entry["source"]["record_id"])
+                    for entry in full["feedback"][:4]]
+        assert set(expected) == {(work_id, record_id) for work_id, record_id, _ in sources[2:6]}
+
+        # Measure the real selection calls at admission and delivery, rather than
+        # replacing their source resolver or fabricating journal rows.
+        validations = []
+        original_guidance = native._consultation_guidance
+
+        def track_guidance(*args):
+            checked.clear()
+            result = original_guidance(*args)
+            validations.append(list(checked))
+            return result
+
+        monkeypatch.setattr(native, "_consultation_guidance", track_guidance)
+        reopened.send_task_front_message(receiving.id, DIRECT)
+        _tick(reopened, lambda: completed(reopened, receiving.id))
+        row = completed(reopened, receiving.id)
+        record = reopened.storage.get_delegation(row["record_id"])
+        assert len(validations) >= 2
+        assert all(call == expected for call in validations)
+        for i, (_, _, note) in enumerate(sources):
+            assert (note in record["task"]) is (2 <= i <= 5)
+        guided = pages_for(reopened).adaptive_choices(receiving.id)["guidedConsultations"][0]
+        assert guided["resultMessageId"]
+        assert {(entry["sourceWorkId"], entry["sourceRecordId"])
+                for entry in guided["guidance"]} == set(expected)
+        assert len(reopened.storage.list_delegations(caller_id=owner)) == 8
+    finally:
+        reopened.close()

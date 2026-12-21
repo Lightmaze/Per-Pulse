@@ -160,14 +160,14 @@ class NativeTeam:
         travel to a different Work of the same subject. Original transcripts
         and private revision history never enter the consultation.
         """
-        current = self.feedback.applicable(owner, work_id, expert_id)["feedback"]
+        current = self.feedback.consultation_notes(owner, work_id, expert_id)
         return [
             {
                 "source": item["source"], "revision": item["revision"],
                 "scope": item["scope"], "content": item["content"],
             }
-            for item in current if item["content"].strip()
-        ][:4]
+            for item in current
+        ]
 
     def _verify_consultation_guidance(self, record: dict) -> None:
         """A revoked or edited note cannot be dispatched from a pending turn."""
