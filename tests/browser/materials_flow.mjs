@@ -607,6 +607,22 @@ try {
   await ready();
   await page.reload();
   await composer.waitFor();
+  // A different Work can use the available bytes before the original
+  // upload is confirmed, but must not claim a source it has not resolved.
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+  const reuseId = await create('Use the recovered source later');
+  await open();
+  await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+  await page.locator('.material-list button').filter({ hasText: publishedName }).click();
+  await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect ' + publishedName + ' before sending' }).waitFor();
+  const early = (await fetch(base + '/api/pages/' + reuseId + '/materials').then(r => r.json())).materials[0];
+  assert.ok(!early.originMaterialId);
+  await composer.fill('Use the available file.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await fetch(base + '/api/pages/' + reuseId).then(r => r.json())).messages.some(
+    message => message.materials?.some(item => item.id === early.id)), 'initial unsourced receipt reaches Work');
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Recover an interrupted upload', exact: true }).click();
   await open();
   await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
   await page.locator('.material-list button').filter({ hasText: publishedName }).click();
@@ -624,18 +640,33 @@ try {
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await wait(async () => (await fetch(base + '/api/pages/' + recoveryId).then(r => r.json())).messages.some(
     message => message.materials?.some(item => item.id === identity)), 'recovered original receipt reaches Work');
-  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
-  const reuseId = await create('Use the recovered source later');
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Use the recovered source later', exact: true }).click();
   await open();
   await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
   await page.locator('.material-list button').filter({ hasText: publishedName }).click();
   await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
   await page.getByRole('button', { name: 'Inspect ' + recoveryFile.name + ' before sending' }).waitFor();
   const reuseList = await fetch(base + '/api/pages/' + reuseId + '/materials').then(r => r.json());
-  assert.equal(reuseList.materials[0].originPageId, recoveryId);
-  assert.equal(reuseList.materials[0].originMaterialId, identity);
+  assert.equal(reuseList.materials.length, 2);
+  const sourced = reuseList.materials.find(item => item.originMaterialId === identity);
+  assert.ok(sourced);
+  assert.equal(sourced.originPageId, recoveryId);
+  assert.notEqual(sourced.id, early.id);
+  assert.deepEqual(reuseList.materials.find(item => item.id === early.id), early);
+  await composer.fill('Use the now-confirmed original.');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await fetch(base + '/api/pages/' + reuseId).then(r => r.json())).messages.some(
+    message => message.materials?.some(item => item.id === sourced.id)), 'reselected sourced receipt reaches Work');
+  await stop(server);
+  server = start();
+  await ready();
+  await page.reload();
+  await composer.waitFor();
+  const history = (await fetch(base + '/api/pages/' + reuseId).then(r => r.json())).messages;
+  assert.deepEqual(history.find(message => message.materials?.some(item => item.id === early.id)).materials, [early]);
+  assert.deepEqual(history.find(message => message.materials?.some(item => item.id === sourced.id)).materials, [sourced]);
   assert.equal((await files()).length, beforeRecovery.length + 1);
-  checks.push('Interrupted receipt: restart, original Work selects published file, same receipt recovered, later Work retains verified origin without a new upload');
+  checks.push('Interrupted receipt: restart, original Work recovers upload, earlier receiving Work reselects verified origin; both historical receipts survive another restart without a new upload');
 
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ ok: true, checks, browserErrors: errors, provider: 'disconnected', source: 'synthetic authored material' }, null, 2));

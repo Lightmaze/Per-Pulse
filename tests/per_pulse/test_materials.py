@@ -570,8 +570,25 @@ def test_select_unconfirmed_upload_after_restart_preserves_native_origin(tmp_pat
             assert storage.get_page_upload_intent(world, identity) == pending
             assert storage.get_page_material(world, identity) is None
         else:
+            earlier = client.post(f"/api/pages/{foreign}/messages",
+                json={"content": "Use the available file.", "materials": [other["id"]]})
+            assert earlier.status_code == 202
+            earlier_message = earlier.json()["view"]["messages"][-1]
+            assert earlier_message["materials"] == [other]
             assert attach(work, pending["path"], actual_digest) == pending
             assert attach(work, pending["path"], actual_digest) == pending
+            sourced = attach(foreign, pending["path"], actual_digest)
+            assert sourced["id"] != other["id"]
+            assert (sourced["originPageId"], sourced["originMaterialId"], sourced["name"]) == (
+                work, identity, name)
+            assert attach(foreign, pending["path"], actual_digest) == sourced
+            assert storage.get_page_material(world, other["id"]) == other
+            later = client.post(f"/api/pages/{foreign}/messages",
+                json={"content": "Use the now-confirmed original.", "materials": [sourced["id"]]})
+            assert later.status_code == 202
+            assert later.json()["view"]["messages"][-1]["materials"] == [sourced]
+            assert next(row for row in later.json()["view"]["messages"]
+                        if row["id"] == earlier_message["id"])["materials"] == [other]
             assert storage.get_page_upload_intent(world, identity) is None
             assert storage.get_page_material(world, identity) == pending
             sent = client.post(f"/api/pages/{work}/messages",
@@ -603,4 +620,9 @@ def test_select_unconfirmed_upload_after_restart_preserves_native_origin(tmp_pat
         else:
             assert client.get(f"/api/pages/{work}/materials/{identity}").json()["material"] == pending
             assert client.get(f"/api/pages/{receiving}/materials/{reused['id']}").json()["material"] == reused
+            assert client.get(f"/api/pages/{foreign}/materials/{other['id']}").json()["material"] == other
+            assert client.get(f"/api/pages/{foreign}/materials/{sourced['id']}").json()["material"] == sourced
+            history = client.get(f"/api/pages/{foreign}").json()["messages"]
+            assert next(row for row in history if row["id"] == earlier_message["id"])["materials"] == [other]
+            assert next(row for row in history if row["id"] == later.json()["view"]["messages"][-1]["id"])["materials"] == [sourced]
             assert client.get(f"/api/pages/{work}/materials/{identity}").json()["content"].encode() == data
