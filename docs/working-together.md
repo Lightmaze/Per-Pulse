@@ -3,8 +3,9 @@
 A field guide needs an opening and a map. Keep the writing and the research
 in separate conversations. If the destination changes, change it in one place.
 
-1. Build the web client and start `per-pulse --example`. The sample has a
-   winter walk, two directions in its history and a separate ideas page.
+1. Start `per-pulse --example` from your installed release. The wheel already
+   includes the web client; build the client first only when running from source.
+   The sample has a winter walk, two directions in its history and a separate ideas page.
    In an empty workspace, the writing starters fill the composer for editing.
 2. In Chat, choose **Set direction** on a message or use the pencil in
    **Direction**. Select Home and the Works that should follow it. On a phone,

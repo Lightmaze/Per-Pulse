@@ -80,13 +80,14 @@ your messages as queued input. It never substitutes a scripted reply for a model
 ## Install the local alpha
 
 Requires Python 3.12 or later. Download
-[`per_pulse-0.1.0a44-py3-none-any.whl`](https://github.com/Lightmaze/Per-Pulse/releases/tag/v0.1.0a44)
-from the release, then install it in a virtual environment:
+[`per_pulse-0.1.0a45-py3-none-any.whl`](https://github.com/Lightmaze/Per-Pulse/releases/tag/v0.1.0a45)
+and `SHA256SUMS` from the same release. [Verify the wheel](docs/install.md#check-the-download),
+then install it in a virtual environment:
 
 ```sh
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install ./per_pulse-0.1.0a44-py3-none-any.whl
+python -m pip install ./per_pulse-0.1.0a45-py3-none-any.whl
 per-pulse --example
 ```
 

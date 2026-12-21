@@ -5,16 +5,18 @@ Node.js and Git are needed only when developing from source.
 
 ## Download and install
 
-Download `per_pulse-0.1.0a44-py3-none-any.whl` from the
-[v0.1.0a44 release](https://github.com/Lightmaze/Per-Pulse/releases/tag/v0.1.0a44).
-In the directory containing the download, create an environment and install it.
+Download `per_pulse-0.1.0a45-py3-none-any.whl` from the
+[v0.1.0a45 release](https://github.com/Lightmaze/Per-Pulse/releases/tag/v0.1.0a45).
+Download `SHA256SUMS` from the same release and [check the wheel](#check-the-download)
+before installing it. In the directory containing the verified download, create an
+environment and install it.
 
 Linux or macOS:
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install ./per_pulse-0.1.0a44-py3-none-any.whl
+python -m pip install ./per_pulse-0.1.0a45-py3-none-any.whl
 per-pulse --example
 ```
 
@@ -22,7 +24,7 @@ Windows PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\per_pulse-0.1.0a44-py3-none-any.whl
+.\.venv\Scripts\python.exe -m pip install .\per_pulse-0.1.0a45-py3-none-any.whl
 .\.venv\Scripts\per-pulse.exe --example
 ```
 
@@ -192,13 +194,30 @@ There is no in-place data downgrade guarantee; keep a backup before an upgrade.
 
 ## Check the download
 
-Download `SHA256SUMS` from the same release. On Linux run `sha256sum -c SHA256SUMS`
-from the download directory (both archives must be present). On macOS run
-`shasum -a 256 -c SHA256SUMS`. On Windows compare the wheel's entry with:
+Download `SHA256SUMS` from the same release as the wheel. You do not need to
+download the source archive. From the download directory, check the exact wheel
+entry. On Linux:
+
+```sh
+grep -E '^[[:xdigit:]]{64}  per_pulse-0\.1\.0a45-py3-none-any\.whl$' SHA256SUMS | sha256sum -c -
+```
+
+On macOS:
+
+```sh
+grep -E '^[[:xdigit:]]{64}  per_pulse-0\.1\.0a45-py3-none-any\.whl$' SHA256SUMS | shasum -a 256 -c -
+```
+
+On Windows compare the wheel's SHA-256 with its exact filename entry in
+`SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\per_pulse-0.1.0a44-py3-none-any.whl -Algorithm SHA256
+Get-FileHash .\per_pulse-0.1.0a45-py3-none-any.whl -Algorithm SHA256
 ```
+
+Install only if the check succeeds or, on Windows, the two hashes match.
+If the wheel or its matching checksum is absent, download both again from the
+same release. For another version, use its exact wheel filename and checksum.
 
 ## If startup fails
 
