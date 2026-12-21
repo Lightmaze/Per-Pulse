@@ -76,3 +76,11 @@ With `P_PULSE_RIM_POLICY=1`, a verified immutable rating is eligible for adaptiv
 Rating eligibility still uses the existing native source, candidate and task checks in [`execution_preference.py`](../src/pulse_system/service/execution_preference.py). A rating alone does not create guidance text, and model-produced `propose_feedback` remains a proposal until the operator saves it. Ordinary [lessons and examples](experience.md) are separate: normal `per-pulse` enables experience by default, capture is optional, and saved experience is subject-shared unless kept to its page. These paths retain the surrounding source conversation and private feedback history at the source; selected experience material and guidance text can travel with their references.
 
 The real-World regression `tests/per_pulse/test_rim_native_integration.py` exercises default subject-wide ratings, Work-only exclusion, explicitly shared guidance, next-choice effect, revision and withdrawal over synthetic HTTP transport. The HTTP contract is separately checked by `tests/per_pulse/test_collaborator_feedback_api.py`. The UI includes English and Simplified Chinese. Current Work draft navigation, source message anchors and future candidate sampling remain controlled by existing contracts.
+
+The retained guidance journal has no subject-wide lifetime record quota.
+An old or withdrawn annotation stays source-addressable and does not prevent
+saving feedback on a newly completed result. The model-facing current-guidance
+read remains bounded to the latest 128 applicable active records and reports
+`more` when additional matching records exist; ordinary consultation still
+includes at most four notes. The per-source text and revision bounds, consent,
+withdrawal, original source checks, and lease/CAS behavior are unchanged.
