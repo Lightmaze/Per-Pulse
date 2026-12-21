@@ -10,7 +10,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, Mapping
+from itertools import islice
+from typing import Any, Iterator, Mapping
 
 from pulse_harness.core.errors import ScopeConflict
 from pulse_system.core.types import CausalEventStatus
@@ -115,7 +116,7 @@ class CollaboratorFeedback:
         return {'source':source, 'revision':result['revision'], 'current':change,
                 'history':result['history'], 'max_revisions':MAX_REVISIONS}
 
-    def applicable(self, owner_id: str, work_id: str | None, expert_id: str | None = None) -> dict[str, Any]:
+    def _applicable_rows(self, owner_id: str, work_id: str | None, expert_id: str | None):
         r = self.runtime
         params: list[Any] = [PREFIX+'*', owner_id]
         clauses = ["component GLOB ?", "json_extract(state,'$.source.owner_id')=?",
@@ -127,7 +128,9 @@ class CollaboratorFeedback:
         with r.storage._lock:
             rows = r.storage._conn.execute('SELECT state FROM component_state WHERE '+ ' AND '.join(clauses)
                 +' ORDER BY updated_at DESC,component LIMIT ?', [*params, MAX_RECORDS + 1]).fetchall()
-        notes = []
+        return rows
+
+    def _verified_notes(self, rows) -> Iterator[dict[str, Any]]:
         for row in rows[:MAX_RECORDS]:
             entry = json.loads(row[0]); source = entry['source']
             # Never turn an orphan, reattributed or changed old result into current guidance.
@@ -137,7 +140,17 @@ class CollaboratorFeedback:
                 from .runtime import ServiceError
                 if isinstance(exc, ServiceError) and exc.error == 'feedback_source_unavailable': continue
                 raise
-            notes.append({'source':source, **entry['current']})
+            yield {'source':source, **entry['current']}
+
+    def consultation_notes(self, owner_id: str, work_id: str, expert_id: str) -> list[dict[str, Any]]:
+        """Verify only notes the consultation can actually use, in the same read window."""
+        rows = self._applicable_rows(owner_id, work_id, expert_id)
+        eligible = (note for note in self._verified_notes(rows) if note['content'].strip())
+        return list(islice(eligible, 4))
+
+    def applicable(self, owner_id: str, work_id: str | None, expert_id: str | None = None) -> dict[str, Any]:
+        rows = self._applicable_rows(owner_id, work_id, expert_id)
+        notes = list(self._verified_notes(rows))
         return {'feedback': notes, 'owner_id':owner_id, 'work_id':work_id,
                 'expert_id':expert_id, 'more':len(rows)>MAX_RECORDS,
                 'kind':'operator_annotations_not_verified_truth',
