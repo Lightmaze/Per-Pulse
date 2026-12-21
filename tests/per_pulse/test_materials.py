@@ -452,11 +452,11 @@ def test_uncertain_upload_recovery_in_original_work(tmp_path, monkeypatch, failu
                 # Failure after binding the destination but before any bytes.
                 from pulse_system.product.files import FileAccessError
                 original = pages.materials.files.upload
-                def interrupt(name, content, *, prepare, intent_id):
+                def interrupt(name, content, *, prepare):
                     def prepared(receipt):
                         prepare(receipt)
                         raise FileAccessError("upload_failed_or_unconfirmed", 503)
-                    return original(name, content, prepare=prepared, intent_id=intent_id)
+                    return original(name, content, prepare=prepared)
                 patch.setattr(pages.materials.files, "upload", interrupt)
             else:
                 patch.setattr(storage, "save_page_material", fail)
@@ -528,6 +528,9 @@ def test_select_unconfirmed_upload_after_restart_preserves_native_origin(tmp_pat
         assert pending is not None
         path = tmp_path / "workspace" / pending["path"]
         assert path.read_bytes() == data
+        # The pre-existing upload naming contract remains unchanged.
+        assert identity not in path.name
+        assert path.name.split("-", 1)[1] == name
         assert storage.get_page_material(world, identity) is None
         if changed:
             path.write_bytes(b"Replacement source")
@@ -544,8 +547,8 @@ def test_select_unconfirmed_upload_after_restart_preserves_native_origin(tmp_pat
             assert result.status_code == 201, result.text
             return result.json()["material"]
 
-        # Even a filename containing the right ID is not evidence of origin.
-        copied_path = "uploads/" + uuid4().hex + "-" + identity + "-copy.txt"
+        # A separate path with identical bytes is not the reserved destination.
+        copied_path = "uploads/" + uuid4().hex + "-copy.txt"
         (tmp_path / "workspace" / copied_path).write_bytes(data)
         copied = attach(work, copied_path, pending["sha256"])
         assert copied["id"] != identity and "originMaterialId" not in copied

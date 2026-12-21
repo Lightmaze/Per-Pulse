@@ -146,7 +146,7 @@ class PageMaterials:
                                     "The upload could not be prepared. Check source files before trying again.", 503) from error
 
                         record = None
-                        self.files.upload(name, data, prepare=prepare, intent_id=upload_id)
+                        self.files.upload(name, data, prepare=prepare)
                     try:
                         storage.save_page_material(world_id, record)
                     except Exception as error:
@@ -254,17 +254,15 @@ class PageMaterials:
                     if current["sha256"] != expected_digest:
                         raise MaterialError("material_changed", "This source file changed. Open the version you want to use.")
                     storage = pages.runtime.storage
-                    # The Materials dialog offers this exact file selection
-                    # after an unconfirmed upload, even after the browser has
-                    # lost its request ID. The filename is only a lookup hint:
-                    # the original World intent must match all verified facts.
-                    hint = re.fullmatch(r"uploads/[a-f0-9]{32}-([a-f0-9]{32})-[^/]+", path)
-                    if hint is not None and not generated:
-                        pending = storage.get_page_upload_intent(world_id, hint[1])
+                    # Recover the original native intent by its reserved path,
+                    # including uploads made before this recovery was available.
+                    # Keep the upload identity out of model-visible filenames.
+                    if path.startswith("uploads/") and not generated:
+                        pending = storage.find_page_upload_intent(world_id, page_id, path)
                         if pending is not None and (
-                            pending["id"], pending["pageId"], pending["path"], pending["sha256"],
+                            pending["pageId"], pending["path"], pending["sha256"],
                             pending["bytes"], pending["source"],
-                        ) == (hint[1], page_id, path, expected_digest, current["bytes"], "user_upload"):
+                        ) == (page_id, path, expected_digest, current["bytes"], "user_upload"):
                             try:
                                 storage.save_page_material(world_id, pending)
                             except Exception as error:

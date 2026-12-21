@@ -7255,6 +7255,29 @@ class Storage:
         return json.loads(row[0]) if row else None
 
     @_locked
+    def find_page_upload_intent(self, world_id: str, page_id: str, path: str) -> dict | None:
+        """Resolve a unique reserved destination in this Work's pending uploads.
+
+        The indexed component prefix excludes unrelated World state and all
+        confirmed material history. A filename need not encode the receipt ID.
+        """
+        prefix = self._page_upload_key(world_id, "")
+        rows = self._conn.execute(
+            "SELECT component, state FROM component_state "
+            "WHERE component >= ? AND component < ? "
+            "AND json_extract(state, '$.pageId') = ? "
+            "AND json_extract(state, '$.path') = ? LIMIT 2",
+            (prefix, prefix + "\uffff", page_id, path),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        component, state = rows[0]
+        record = json.loads(state)
+        if component != self._page_upload_key(world_id, record["id"]):
+            return None
+        return record
+
+    @_locked
     def prepare_page_upload(self, world_id: str, record: dict) -> None:
         """Bind a validated upload destination before its create-only effect."""
         self._assert_runtime_publication()

@@ -362,10 +362,7 @@ class WorkspaceFiles:
         pdf = _pdf_text(data)
         return {**result, "content": pdf.text, "format": "pdf_text", "complete": pdf.complete}, data
 
-    def upload(self, name: str, data: bytes, *, prepare: Callable[[dict], None] | None = None,
-               intent_id: str | None = None) -> dict:
-        if intent_id is not None and re.fullmatch(r"[a-f0-9]{32}", intent_id) is None:
-            raise ValueError("Invalid prepared upload identity")
+    def upload(self, name: str, data: bytes, *, prepare: Callable[[dict], None] | None = None) -> dict:
         parts = _parts(name)
         if len(parts) != 1:
             raise FileAccessError("filename_only")
@@ -386,12 +383,8 @@ class WorkspaceFiles:
             suffix = ""
         stem = safe_name[:-len(suffix)] if suffix else safe_name
         prefix = f"{uuid4().hex}-"
-        if intent_id is not None:
-            # Keep a server-generated random destination; the native upload
-            # identity only provides a lookup hint after a lost receipt.
-            prefix += f"{intent_id}-"
-        # Preserve the existing 173-byte destination limit, including both
-        # identities when a native material upload has a prepared receipt.
+        # Preserve the existing 173-byte destination limit, including the
+        # full random identity used by durable upload recovery.
         stem_budget = 173 - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8"))
         safe_name = stem.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore") + suffix
         target = prefix + safe_name

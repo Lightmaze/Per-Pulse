@@ -583,10 +583,15 @@ try {
     assert.equal(child.status, 0, child.stderr);
   };
   sql("CREATE TRIGGER test_interrupt_material_receipt BEFORE INSERT ON per_pulse_materials BEGIN SELECT RAISE(ABORT, 'test receipt interruption'); END;");
+  let identity;
   try {
     await open();
     await page.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFile);
+    const request = page.waitForRequest(request => request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/pages/' + recoveryId + '/materials');
     await page.getByRole('button', { name: 'Upload file', exact: true }).click();
+    identity = (await request).headers()['x-per-pulse-upload-id'];
+    assert.match(identity, /^[a-f0-9]{32}$/);
     await page.getByRole('alert').waitFor();
     await wait(async () => (await files()).length === beforeRecovery.length + 1, 'published file without receipt');
     const originalList = await fetch(base + '/api/pages/' + recoveryId + '/materials').then(r => r.json());
@@ -596,8 +601,7 @@ try {
   }
   const publishedName = (await files()).find(name => !beforeRecovery.includes(name));
   assert.ok(publishedName);
-  const identity = publishedName.split('-')[1];
-  assert.match(identity, /^[a-f0-9]{32}$/);
+  assert.ok(!publishedName.includes(identity), 'The filename must not expose the original upload ID');
   await stop(server);
   server = start();
   await ready();
