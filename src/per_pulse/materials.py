@@ -146,7 +146,7 @@ class PageMaterials:
                                     "The upload could not be prepared. Check source files before trying again.", 503) from error
 
                         record = None
-                        self.files.upload(name, data, prepare=prepare)
+                        self.files.upload(name, data, prepare=prepare, intent_id=upload_id)
                     try:
                         storage.save_page_material(world_id, record)
                     except Exception as error:
@@ -253,8 +253,27 @@ class PageMaterials:
                     current = self.files.read(path)
                     if current["sha256"] != expected_digest:
                         raise MaterialError("material_changed", "This source file changed. Open the version you want to use.")
-                    matching = pages.runtime.storage.find_page_material_versions(
-                        pages.runtime.world_id, path, expected_digest, current["bytes"],
+                    storage = pages.runtime.storage
+                    # The Materials dialog offers this exact file selection
+                    # after an unconfirmed upload, even after the browser has
+                    # lost its request ID. The filename is only a lookup hint:
+                    # the original World intent must match all verified facts.
+                    hint = re.fullmatch(r"uploads/[a-f0-9]{32}-([a-f0-9]{32})-[^/]+", path)
+                    if hint is not None and not generated:
+                        pending = storage.get_page_upload_intent(world_id, hint[1])
+                        if pending is not None and (
+                            pending["id"], pending["pageId"], pending["path"], pending["sha256"],
+                            pending["bytes"], pending["source"],
+                        ) == (hint[1], page_id, path, expected_digest, current["bytes"], "user_upload"):
+                            try:
+                                storage.save_page_material(world_id, pending)
+                            except Exception as error:
+                                raise MaterialError("material_reference_unconfirmed",
+                                    "The file reference was not confirmed. Reopen the material before trying again.",
+                                    503) from error
+                            return {"material": dict(pending), "repeated": True}
+                    matching = storage.find_page_material_versions(
+                        world_id, path, expected_digest, current["bytes"],
                     )
                     existing = next((record for record in matching if record["pageId"] == page_id
                         and record.get("originArtifactPageId") == generated.get("originArtifactPageId")

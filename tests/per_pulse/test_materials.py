@@ -452,11 +452,11 @@ def test_uncertain_upload_recovery_in_original_work(tmp_path, monkeypatch, failu
                 # Failure after binding the destination but before any bytes.
                 from pulse_system.product.files import FileAccessError
                 original = pages.materials.files.upload
-                def interrupt(name, content, *, prepare):
+                def interrupt(name, content, *, prepare, intent_id):
                     def prepared(receipt):
                         prepare(receipt)
                         raise FileAccessError("upload_failed_or_unconfirmed", 503)
-                    return original(name, content, prepare=prepared)
+                    return original(name, content, prepare=prepared, intent_id=intent_id)
                 patch.setattr(pages.materials.files, "upload", interrupt)
             else:
                 patch.setattr(storage, "save_page_material", fail)
@@ -504,4 +504,100 @@ def test_uncertain_upload_recovery_in_original_work(tmp_path, monkeypatch, failu
     if failure in ("prepare", "receipt"):
         with client_for(tmp_path, model_factory=None) as client:
             assert client.get(f"/api/pages/{work}/materials").json()["materials"] == [record]
+            assert client.get(f"/api/pages/{work}/materials/{identity}").json()["content"].encode() == data
+
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_select_unconfirmed_upload_after_restart_preserves_native_origin(tmp_path, monkeypatch, changed):
+    identity = uuid4().hex
+    name = "Recovery source café.txt"
+    data = "The original source survives restart.\n".encode()
+    with client_for(tmp_path, model_factory=None) as client:
+        work = new_page(client)["page"]["id"]
+        world = client.app.state.pages.runtime.world_id
+        storage = client.app.state.pages.runtime.storage
+
+        def fail(*args, **kwargs):
+            raise OSError("injected receipt interruption")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "save_page_material", fail)
+            assert upload(client, work, name, data, identity=identity).status_code == 503
+        pending = storage.get_page_upload_intent(world, identity)
+        assert pending is not None
+        path = tmp_path / "workspace" / pending["path"]
+        assert path.read_bytes() == data
+        assert storage.get_page_material(world, identity) is None
+        if changed:
+            path.write_bytes(b"Replacement source")
+        stamp = path.stat().st_mtime_ns
+
+    with client_for(tmp_path, model_factory=None) as client:
+        pages = client.app.state.pages
+        storage = pages.runtime.storage
+        headers = {"X-Per-Pulse-World": world, "X-Per-Pulse-Service-Instance": pages.service_instance_id}
+
+        def attach(page, relative_path, digest):
+            result = client.post(f"/api/pages/{page}/materials/reference",
+                json={"path": relative_path, "sha256": digest}, headers=headers)
+            assert result.status_code == 201, result.text
+            return result.json()["material"]
+
+        # Even a filename containing the right ID is not evidence of origin.
+        copied_path = "uploads/" + uuid4().hex + "-" + identity + "-copy.txt"
+        (tmp_path / "workspace" / copied_path).write_bytes(data)
+        copied = attach(work, copied_path, pending["sha256"])
+        assert copied["id"] != identity and "originMaterialId" not in copied
+        assert storage.get_page_upload_intent(world, identity) == pending
+
+        # A foreign Work cannot finish the original Work's upload.
+        foreign = new_page(client)["page"]["id"]
+        actual_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        other = attach(foreign, pending["path"], actual_digest)
+        assert other["id"] != identity and "originMaterialId" not in other
+        assert storage.get_page_upload_intent(world, identity) == pending
+
+        if changed:
+            stale = client.post(f"/api/pages/{work}/materials/reference",
+                json={"path": pending["path"], "sha256": pending["sha256"]}, headers=headers)
+            assert stale.status_code == 409
+            replacement = attach(work, pending["path"], actual_digest)
+            assert replacement["id"] != identity and "originMaterialId" not in replacement
+            assert storage.get_page_upload_intent(world, identity) == pending
+            assert storage.get_page_material(world, identity) is None
+        else:
+            assert attach(work, pending["path"], actual_digest) == pending
+            assert attach(work, pending["path"], actual_digest) == pending
+            assert storage.get_page_upload_intent(world, identity) is None
+            assert storage.get_page_material(world, identity) == pending
+            sent = client.post(f"/api/pages/{work}/messages",
+                json={"content": "Use the recovered source.", "materials": [identity]})
+            assert sent.status_code == 202
+            assert sent.json()["view"]["messages"][-1]["materials"] == [pending]
+            receiving = new_page(client)["page"]["id"]
+            reused = attach(receiving, pending["path"], actual_digest)
+            assert (reused["originPageId"], reused["originMaterialId"], reused["name"]) == (
+                work, identity, name)
+            sent = client.post(f"/api/pages/{receiving}/messages",
+                json={"content": "Use the source in this Work.", "materials": [reused["id"]]})
+            assert sent.status_code == 202
+            observed = sent.json()["view"]["messages"][-1]
+            returned = client.post(f"/api/pages/{receiving}/return",
+                json={"messageId": observed["id"], "content": "Selected work", "includeMaterials": True})
+            assert returned.status_code == 201
+            transferred = next(row for row in returned.json()["view"]["messages"]
+                               if row["id"] == returned.json()["messageId"])
+            assert transferred["materials"] == [reused]
+        assert path.stat().st_mtime_ns == stamp
+        assert len(list(path.parent.iterdir())) == 2
+
+    with client_for(tmp_path, model_factory=None) as client:
+        storage = client.app.state.pages.runtime.storage
+        if changed:
+            assert storage.get_page_upload_intent(world, identity) == pending
+            assert storage.get_page_material(world, identity) is None
+        else:
+            assert client.get(f"/api/pages/{work}/materials/{identity}").json()["material"] == pending
+            assert client.get(f"/api/pages/{receiving}/materials/{reused['id']}").json()["material"] == reused
             assert client.get(f"/api/pages/{work}/materials/{identity}").json()["content"].encode() == data
