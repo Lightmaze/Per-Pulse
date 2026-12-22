@@ -166,7 +166,10 @@ def model_environment(config: dict, key: str) -> Iterator[None]:
                 os.environ[name] = value
 
 
-def reconcile_usage(home: Path, config: dict, key: str, *, limit: int = 25) -> dict:
+def reconcile_usage(
+    home: Path, config: dict, key: str, *, limit: int = 25,
+    after_round_id: str | None = None,
+) -> dict:
     """Run one bounded provider-usage reconciliation pass, without booting Pulse."""
 
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -187,7 +190,7 @@ def reconcile_usage(home: Path, config: dict, key: str, *, limit: int = 25) -> d
         with model_environment(config, key), OpenRouterUsageReconciler() as reconciler:
             report = ProviderUsageReconciliationManager(
                 store, reconciler
-            ).reconcile_all(max_rounds=limit)
+            ).reconcile_all(max_rounds=limit, after_round_id=after_round_id)
         return {
             "complete": report.remaining_unaccounted_rounds == 0,
             "reconciled_round_ids": list(report.reconciled_round_ids),
@@ -199,6 +202,7 @@ def reconcile_usage(home: Path, config: dict, key: str, *, limit: int = 25) -> d
                 for blocker in report.blockers
             ],
             "remaining_unaccounted_rounds": report.remaining_unaccounted_rounds,
+            "next_after_round_id": report.next_after_round_id,
         }
     finally:
         store.close()
@@ -240,6 +244,9 @@ def main(argv: list[str] | None = None) -> int:
     reconcile.add_argument(
         "--limit", type=int, default=25,
         help="maximum provider lookups in this pass (1-100; default: 25)",
+    )
+    reconcile.add_argument(
+        "--after-round", help="continue after next_after_round_id from the previous pass; omit to retry earlier gaps",
     )
     args = parser.parse_args(argv)
     home = args.home.expanduser().resolve()
@@ -284,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
                               "provider_verified": False}))
             return 0
         if args.command == "reconcile-usage":
-            report = reconcile_usage(home, config, key, limit=args.limit)
+            report = reconcile_usage(home, config, key, limit=args.limit, after_round_id=args.after_round)
             print(json.dumps(report, sort_keys=True))
             return 0 if report["complete"] else 3
         if args.command not in {None, "start"}:
