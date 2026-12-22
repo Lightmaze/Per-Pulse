@@ -21,19 +21,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a209d9123d7007734381afbc4e3bc722e86830e8
+          ref: 8b5235df2c3dff1e8c67d7ff871f4943e1c4b62f
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Pin the accepted product tree without publishing
         id: release
         run: |
-          test "$(git rev-parse HEAD)" = "a209d9123d7007734381afbc4e3bc722e86830e8"
+          test "$(git rev-parse HEAD)" = "8b5235df2c3dff1e8c67d7ff871f4943e1c4b62f"
           test "$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "0.1.0a45"
           test -f docs/releases/v0.1.0a45.md
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "tag=v0.1.0a45" >> "$GITHUB_OUTPUT"
-          echo "sha=a209d9123d7007734381afbc4e3bc722e86830e8" >> "$GITHUB_OUTPUT"
+          echo "sha=8b5235df2c3dff1e8c67d7ff871f4943e1c4b62f" >> "$GITHUB_OUTPUT"
 
   package:
     needs: candidate
