@@ -71,3 +71,32 @@ test('Azure API-key setup is available in POSIX and PowerShell without a real cr
     assert.ok(!command.includes('sk-'), 'no real provider credentials in the template');
   }
 });
+
+test('switching connection templates replaces earlier provider routing without changing budgets', () => {
+  for (const shell of ['posix', 'powershell']) {
+    for (const mode of ['keyed', 'azure', 'loopback', 'lan']) {
+      const command = providerSetupCommand(shell, mode);
+      const assignment = (name, value) => shell === 'powershell'
+        ? `$env:${name} = '${value}'` : `export ${name}='${value}'`;
+      const lines = command.split('\n');
+      const expected = {
+        P_PULSE_CHAT_PROFILE: 'auto', P_PULSE_PROVIDER_NAMESPACE: '',
+        P_PULSE_REASONING_FIELD: '', P_PULSE_OPENROUTER_PROMPT_CACHE: '0',
+        P_PULSE_ALLOW_LOCAL_HTTP: mode === 'loopback' ? '1' : '0',
+        P_PULSE_ALLOW_PRIVATE_HTTP: mode === 'lan' ? '1' : '0',
+        P_PULSE_LOCAL_NO_AUTH: ['loopback', 'lan'].includes(mode) ? '1' : '0',
+        P_PULSE_CHAT_AUTH_STYLE: mode === 'azure' ? 'api-key' : 'bearer',
+      };
+      if (['keyed', 'azure'].includes(mode)) {
+        expected.P_PULSE_CREDENTIAL_ENV = 'P_PULSE_API_KEY';
+      }
+      for (const [name, value] of Object.entries(expected)) {
+        assert.ok(lines.includes(assignment(name, value)), `${shell}/${mode}: ${name}`);
+        assert.equal(lines.filter(line => line.startsWith(shell === 'powershell' ? `$env:${name} =` : `export ${name}=`)).length, 1);
+      }
+      assert.ok(!command.includes('P_PULSE_MAX_OUTPUT_TOKENS'));
+      assert.ok(!command.includes('P_PULSE_CHAT_TIMEOUT'));
+      if (['loopback', 'lan'].includes(mode)) assert.ok(!command.includes('P_PULSE_API_KEY'));
+    }
+  }
+});
