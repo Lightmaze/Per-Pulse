@@ -332,6 +332,12 @@ def test_small_window_keeps_meaningful_multibyte_excerpt(tmp_path, monkeypatch):
     content = "保留真正的来源🌍🧭" * 45
     with client_for(tmp_path, model_factory=fixture.factory, pulse=PulseSettings(enabled=False)) as client:
         note = fixture.call(client, "home", op="record", content=content)["output"]["notice"]
+        # Recording the notice consumes auxiliary space *after* the call.
+        # The original, admitted JSON must be identical on its continuation.
+        sent = [next(m["content"] for m in r["messages"] if m["role"] == "user")
+                for r in fixture.requests]
+        assert len(sent) == 2 and sent[0] == sent[1]
+        assert json.loads(sent[0].removeprefix("NOTICE_REQUEST "))["arguments"]["content"] == content
         projected = envelope(fixture.requests[-1])
         assert projected["notices"][0]["id"] == note["id"]
         excerpt = projected["notices"][0]["content"]
