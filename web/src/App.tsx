@@ -770,9 +770,9 @@ export default function App() {
   const lastMessage = view?.messages[view.messages.length - 1];
   const retryInput = failedMessage ? retryMessageInput(failedMessage) : null;
   const canSendAgain = Boolean(retryInput && lastMessage?.id === failedMessage?.id
-    && !sendingPages[draftKey]);
+    && !view?.execution?.recoveryRequired && !sendingPages[draftKey]);
   const sendAgain = async () => {
-    if (!failedMessage || !retryInput || !view || !bootstrap || pendingSends.current.has(draftKey)) return;
+    if (!canSendAgain || !failedMessage || !retryInput || !view || !bootstrap || pendingSends.current.has(draftKey)) return;
     const id = view.page.id;
     pendingSends.current.add(draftKey);
     setSendingPages(previous => ({ ...previous, [draftKey]: true }));

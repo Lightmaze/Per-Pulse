@@ -9,7 +9,7 @@ export type RetryInput = { content: string; references: DraftReference[]; materi
  * again for it would quietly turn sourced work into anonymous copied text.
  */
 export function retryMessageInput(message: Message): RetryInput | null {
-  if (message.role !== 'user' || message.sourcePageId || message.replay) return null;
+  if (message.role !== 'user' || message.status === 'uncertain' || message.sourcePageId || message.replay) return null;
   // The native message carries a verified material envelope appended by the
   // server. Resending it raw would append the same envelope a second time.
   const content = messageBody(message);

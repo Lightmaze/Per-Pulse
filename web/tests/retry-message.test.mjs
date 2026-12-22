@@ -64,3 +64,8 @@ test('the material-only message remains retryable with no invented text', () => 
     references: [], materials: [{ id: 'abcdef', name: 'notes.md' }],
   })), { content: '', references: [], materials: ['abcdef'] });
 });
+
+
+test('an uncertain user turn cannot be resent as a new copy', () => {
+  assert.equal(retryMessageInput(message({ status: 'uncertain' })), null);
+});

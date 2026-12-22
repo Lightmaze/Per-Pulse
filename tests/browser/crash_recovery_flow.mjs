@@ -108,6 +108,10 @@ try {
   await outcomes.getByText(/Stopping a turn does not undo its actions/).waitFor();
   assert.match(await outcomes.innerText(), /interrupted\.txt/);
   assert.equal(await outcomes.getByRole('button').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Send again', exact: true }).count(), 0);
+  const recoveredBeforeStop = await (await fetch(base + `/api/pages/${work}`)).json();
+  assert.equal(recoveredBeforeStop.execution.recoveryRequired, true);
+  assert.equal(recoveredBeforeStop.messages.filter(message => message.role === 'user').length, 1);
   assert.equal(await page.getByRole('button', { name: 'Allow once', exact: true }).count(), 0);
   assert.equal((await (await fetch(base + `/api/pages/${work}/artifacts`)).json()).artifacts.length, 0);
   checks.push('same Work exposes the lost action without replay, fabricated artifact or renewed approval');
