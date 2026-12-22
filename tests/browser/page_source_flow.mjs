@@ -393,8 +393,97 @@ try {
   assert.equal(await homeComposer(page).inputValue(), originalDraft);
   assert.equal(await page.locator(`[data-message-id="${replacementReadingId}"]`).count(), 0);
 
+  // Lose an actual admitted Send receipt, then hold the retry while another
+  // World takes the same address. A reconnect must not acknowledge the old
+  // draft, and only the original World may recover the original message ID.
+  const draftStorage = (world) => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'),
+    'per-pulse.ui.v2.' + encodeURIComponent(world) + '.draft.home');
+  const originalIdentity = await data('/api/bootstrap');
+  const messageRoute = '**/api/pages/home/messages';
+  let lostReceipt, lostRequestId;
+  await page.route(messageRoute, async route => {
+    const request = route.request();
+    if (request.method() !== 'POST' || lostReceipt) return route.continue();
+    lostRequestId = request.postDataJSON().requestId;
+    const native = await route.fetch();
+    assert.equal(native.status(), 202);
+    lostReceipt = await native.json();
+    await route.abort('failed');
+  });
+  const sendButton = () => page.getByRole('button', { name: 'Send message', exact: true });
+  await sendButton().click();
+  await wait(async () => lostReceipt && await sendButton().isEnabled(), 'lost native Send receipt');
+  await page.unroute(messageRoute);
+  assert.equal(await homeComposer(page).inputValue(), originalDraft);
+  assert.equal((await draftStorage(originalIdentity.workspaceId)).pendingSend, lostRequestId);
+  assert.equal((await draftStorage(originalIdentity.workspaceId)).text, originalDraft);
+  await wait(async () => {
+    const messages = (await data('/api/pages/home')).messages;
+    const index = messages.findIndex(m => m.id === lostReceipt.messageId);
+    return index >= 0 && messages.slice(index + 1).some(m => m.role === 'assistant' && m.status === 'settled');
+  }, 'original Send settles before service replacement');
+  let releaseRetry, observeRetry;
+  const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+  const retryObserved = new Promise(resolve => { observeRetry = resolve; });
+  await page.route(messageRoute, async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    observeRetry(route.request().postDataJSON());
+    await retryGate;
+    await route.continue();
+  });
+  const staleSendResponse = page.waitForResponse(response => response.url() === base + '/api/pages/home/messages'
+    && response.request().method() === 'POST');
+  await sendButton().click();
+  try {
+    assert.equal((await retryObserved).requestId, lostRequestId);
+    await stopServer(server);
+    server = startServer(replacementDirectory);
+    await wait(async () => (await fetch(base + '/api/health')).ok, 'replacement for held Send ready');
+    assert.equal((await data('/api/bootstrap')).workspaceId, replacement.workspaceId);
+  } finally {
+    releaseRetry();
+  }
+  const staleSend = await staleSendResponse;
+  assert.equal(staleSend.status(), 409);
+  assert.equal((await staleSend.json()).error.code, 'workspace_changed');
+  await page.unroute(messageRoute);
+  await page.locator('.error-notice').filter({ hasText: 'The workspace changed. Reconnect before sending a message.' }).waitFor();
+  await wait(async () => (await draftStorage(originalIdentity.workspaceId))?.pendingSend === lostRequestId,
+    'stale Send leaves original pending draft');
+  assert.ok(!(await data('/api/pages/home')).messages.some(m => m.content === originalDraft));
+  await page.reload();
+  await page.locator(`[data-message-id="${replacementReadingId}"]`).waitFor();
+  assert.equal(await homeComposer(page).inputValue(), replacementDraft);
+  await sendButton().click();
+  await wait(async () => {
+    const messages = (await data('/api/pages/home')).messages;
+    const index = messages.findIndex(m => m.role === 'user' && m.content === replacementDraft);
+    return index >= 0 && messages.slice(index + 1).some(m => m.role === 'assistant' && m.status === 'settled');
+  }, 'replacement completes its own draft');
+  await wait(async () => await homeComposer(page).inputValue() === '', 'replacement draft acknowledged');
+  assert.equal((await draftStorage(originalIdentity.workspaceId)).pendingSend, lostRequestId);
+  await stopServer(server);
+  server = startServer(directory);
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'original World returns for Send recovery');
+  await page.goto(base);
+  await page.locator(`[data-message-id="${lostReceipt.messageId}"]`).waitFor();
+  assert.equal(await homeComposer(page).inputValue(), originalDraft);
+  const recoveredResponse = page.waitForResponse(response => response.url() === base + '/api/pages/home/messages'
+    && response.request().method() === 'POST');
+  await sendButton().click();
+  const recoveredSend = await recoveredResponse;
+  assert.equal(recoveredSend.status(), 202);
+  assert.equal(recoveredSend.request().postDataJSON().requestId, lostRequestId);
+  assert.equal((await recoveredSend.json()).messageId, lostReceipt.messageId);
+  await wait(async () => await homeComposer(page).inputValue() === '', 'confirmed original draft clears');
+  assert.equal(await draftStorage(originalIdentity.workspaceId), null);
+  const recoveredHome = await data('/api/pages/home');
+  assert.deepEqual(recoveredHome.messages.filter(m => m.role === 'user' && m.content === originalDraft).map(m => m.id),
+    [lostReceipt.messageId]);
+  assert.ok(!recoveredHome.messages.some(m => m.content === replacementDraft));
+
   assert.deepEqual(errors.filter(error => !/net::ERR_FAILED|Failed to fetch|409 \(Conflict\)/.test(error)), []);
-  console.log(JSON.stringify({ passed: true, checks: ['startup Create preserves title and purpose through native bootstrap and creates exactly one Work', 'startup connection failure retains intent through explicit retry', 'stale Create cannot write into a replacement native World; explicit reconnect permits a fresh completed Work', 'browser Back reading coordinate cannot override a different native World; both unsent drafts survive reconnect and restart', 'Home source author', 'separate request editor',
+  console.log(JSON.stringify({ passed: true, checks: ['startup Create preserves title and purpose through native bootstrap and creates exactly one Work', 'startup connection failure retains intent through explicit retry', 'stale Create cannot write into a replacement native World; explicit reconnect permits a fresh completed Work', 'browser Back reading coordinate cannot override a different native World; both unsent drafts survive reconnect and restart', 'lost Send receipt recovered only in its original World; replacement draft stays independent', 'Home source author', 'separate request editor',
     'native user identity', 'rendered author', 'source anchor', 'reload', 'search attribution',
     'mobile overflow', 'lost HTTP create receipt after native admission',
     'closed tab and browser-context restart', 'interleaved second Work preserves original pending identity',

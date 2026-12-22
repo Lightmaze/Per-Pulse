@@ -389,3 +389,53 @@ def test_file_bearing_work_send_recovers_after_lost_receipt_without_reusing_stal
         assert home["sourcePageId"] == receiving
         assert home["sourceMessageId"] == result.json()["messageId"]
         assert home["references"][0]["targetPageId"] == receiving
+
+
+def test_pending_send_recovers_only_in_the_original_world_after_replacement(tmp_path):
+    def identity(client):
+        value = client.get('/api/bootstrap').json()
+        return {'x-per-pulse-world': value['workspaceId'],
+                'x-per-pulse-service-instance': value['serviceInstanceId']}
+
+    def send(client, payload, headers):
+        return client.post('/api/pages/home/messages', json=payload, headers=headers)
+
+    def user_texts(client):
+        return [m['content'] for m in client.get('/api/pages/home').json()['messages']
+                if m['role'] == 'user']
+
+    original = {'content': 'Original private draft', 'requestId': 'original-pending-send'}
+    replacement = {'content': 'Replacement private draft', 'requestId': 'replacement-send'}
+    with client_for(tmp_path / 'original', model_factory=None) as a:
+        a_identity = identity(a)
+        # Native admission succeeded, but the browser has not received the receipt.
+        admitted = send(a, original, a_identity)
+        assert admitted.status_code == 202
+        original_id = admitted.json()['messageId']
+    with client_for(tmp_path / 'replacement', model_factory=None) as b:
+        b_identity = identity(b)
+        assert b_identity['x-per-pulse-world'] != a_identity['x-per-pulse-world']
+        stale = send(b, original, a_identity)
+        assert stale.status_code == 409, stale.text
+        assert stale.json()['error']['code'] == 'workspace_changed'
+        assert user_texts(b) == []
+        accepted = send(b, replacement, b_identity)
+        assert accepted.status_code == 202
+        replacement_id = accepted.json()['messageId']
+    with client_for(tmp_path / 'replacement', model_factory=None) as b:
+        fresh = identity(b)
+        assert fresh != b_identity
+        assert send(b, replacement, b_identity).status_code == 409
+        replay = send(b, replacement, fresh)
+        assert replay.status_code == 202
+        assert replay.json()['messageId'] == replacement_id
+        assert user_texts(b) == [replacement['content']]
+    with client_for(tmp_path / 'original', model_factory=None) as a:
+        fresh = identity(a)
+        assert fresh['x-per-pulse-world'] == a_identity['x-per-pulse-world']
+        assert fresh != a_identity
+        assert send(a, original, a_identity).status_code == 409
+        recovered = send(a, original, fresh)
+        assert recovered.status_code == 202
+        assert recovered.json()['messageId'] == original_id
+        assert user_texts(a) == [original['content']]

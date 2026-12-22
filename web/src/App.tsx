@@ -360,7 +360,7 @@ export default function App() {
   }, []);
 
   const sendMessage = async () => {
-    if ((!draft.text.trim() && !draft.materials?.length) || !workspaceId || pendingSends.current.has(draftKey)) return;
+    if ((!draft.text.trim() && !draft.materials?.length) || !workspaceId || !bootstrap || pendingSends.current.has(draftKey)) return;
     const id = route.id;
     const key = draftKey;
     const outgoing = draft;
@@ -387,9 +387,9 @@ export default function App() {
     setSendErrors(previous => ({ ...previous, [key]: '' }));
     setError('');
     try {
-      const response = command?.kind === 'start' ? await api.tick(id, command.count)
-        : command?.kind === 'stop' ? await api.stopTick(id)
-        : await api.send(id, outgoing.text.trim(), outgoing.references.filter(reference => outgoing.text.includes(reference.label)), outgoing.materials?.map(item => item.id), requestId);
+      const response = command?.kind === 'start' ? await api.tick(id, command.count, bootstrap)
+        : command?.kind === 'stop' ? await api.stopTick(id, bootstrap)
+        : await api.send(id, outgoing.text.trim(), outgoing.references.filter(reference => outgoing.text.includes(reference.label)), bootstrap, outgoing.materials?.map(item => item.id), requestId);
       applyView(response.view);
       if (command) setToast(command.kind === 'stop' ? t('tick.stopped')
         : command.count === 1 ? t('tick.startedOne') : t('tick.started', { count: command.count }));
@@ -772,12 +772,12 @@ export default function App() {
   const canSendAgain = Boolean(retryInput && lastMessage?.id === failedMessage?.id
     && !sendingPages[draftKey]);
   const sendAgain = async () => {
-    if (!failedMessage || !retryInput || !view || pendingSends.current.has(draftKey)) return;
+    if (!failedMessage || !retryInput || !view || !bootstrap || pendingSends.current.has(draftKey)) return;
     const id = view.page.id;
     pendingSends.current.add(draftKey);
     setSendingPages(previous => ({ ...previous, [draftKey]: true }));
     try {
-      const response = await api.send(id, retryInput.content, retryInput.references, retryInput.materials);
+      const response = await api.send(id, retryInput.content, retryInput.references, bootstrap, retryInput.materials);
       applyView(response.view);
     } catch (problem) {
       setSendErrors(previous => ({ ...previous, [draftKey]: errorText(problem) }));
@@ -921,8 +921,9 @@ export default function App() {
           {view?.tick?.status === 'running' && view.provider.configured ? <div className="tick-status" role="status">
             <span className="activity-indicator tone-active"><span className="activity-dot" aria-hidden="true" />{t('tick.running', { completed: view.tick.completed, target: view.tick.target })}</span>
             <button type="button" className="text-button" onClick={() => {
+              if (!bootstrap) return;
               const id = route.id;
-              api.stopTick(id).then(response => { applyView(response.view); setToast(t('tick.stopped')); })
+              api.stopTick(id, bootstrap).then(response => { applyView(response.view); setToast(t('tick.stopped')); })
                 .catch(problem => setSendErrors(previous => ({ ...previous, [draftKey]: errorText(problem) })));
             }}>{t('tick.stop')}</button>
           </div> : null}
