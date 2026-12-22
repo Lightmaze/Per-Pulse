@@ -196,6 +196,9 @@ class PageService:
         self.replay = PageReplay(self)
         from .learning import PageLearning
         self.learning = PageLearning(self)
+        from .directions import Directions
+        self.directions = Directions(self)
+        self.runtime.harness.page_context = self.directions.context
         self._state_key = f"per-pulse-pages-v1:{self.runtime.world_id}"
         self._state = self.runtime.storage.load_component_state(self._state_key)
         if self._state is None:
@@ -747,7 +750,7 @@ class PageService:
 
     def _rows(self, page_id: str, *, limit: int = MAX_MESSAGES + 1,
               event_id: str | None = None, before_seq: int | None = None,
-              content_query: str | None = None) -> list[dict]:
+              content_query: str | None = None, settled_answers_only: bool = False) -> list[dict]:
         front = self._front(page_id)
         return self.runtime._causal_message_projection(
             center_id=front.center_id if front else None,
@@ -756,8 +759,30 @@ class PageService:
             # Offline input is real queued input. Do not hide it until a
             # provider admits a Kernel turn, and do not fabricate a transcript.
             session_admitted=False, limit=limit, event_id=event_id, before_seq=before_seq,
-            content_query=content_query,
+            content_query=content_query, settled_answers_only=settled_answers_only,
         )
+
+    @staticmethod
+    def reply_excerpt(rows):
+        if not rows:
+            return None
+        row = rows[0]
+        return {"messageId": row["event_id"], "text": row["content"][:650],
+                "longer": len(row["content"]) > 650, "createdAt": row["timestamp"]}
+
+    def work_results(self, page_ids: list[str]) -> list[dict]:
+        """Bounded, on-demand reads. No page bootstrap, file reads or new inbox."""
+        result = []
+        for page_id in dict.fromkeys(page_ids):
+            # Do not hold the page lock over a whole batch, or while the
+            # browser is reading a preview. Artifacts keep their own cursors.
+            with self._lock:
+                reply = self._rows(page_id, limit=1, settled_answers_only=True)
+                files = self.artifacts.snapshot(page_id)
+                result.append({"pageId": page_id, "reply": self.reply_excerpt(reply),
+                               "artifacts": files["artifacts"], "artifactsTruncated": files["truncated"],
+                               "artifactsNextCursor": files["nextCursor"]})
+        return result
 
     def _check_message(self, page_id: str, message_id: str | None) -> None:
         front = self._front(page_id)
@@ -838,6 +863,7 @@ class PageService:
                 "homeId": "home", "provider": self.provider, "pages": pages,
                 "settings": self.settings(),
                 "postureEnabled": self.learning.enabled,
+                "directions": list(self.directions.heads().values()),
             }
 
     def _native_report_origin(self, row: dict) -> dict | None:
@@ -878,7 +904,9 @@ class PageService:
             self._check_message(front.id, result.id)
         except PageError:
             return None
-        origin = {"pageId": front.id, "messageId": result.id}
+        # The verified outbox already has the exact authored note. Keep the
+        # complete envelope for inspection and avoid parsing user prose.
+        origin = {"pageId": front.id, "messageId": result.id, "reportNote": report["note"]}
         file_source = report.get("artifact_source")
         if isinstance(file_source, dict):
             try:
@@ -967,6 +995,7 @@ class PageService:
                 "sourcePageId": origin.get("pageId"),
                 "sourceMessageId": origin.get("messageId"),
                 "activation": activation,
+                **({"reportNote": origin["reportNote"]} if activation == "work_report" else {}),
                 **({"reportedArtifact": reported_artifact} if reported_artifact else {}),
                 **({"inputArtifact": input_artifact} if input_artifact else {}),
                 "replay": self.replay.message(page_id, row, origin),
@@ -1074,18 +1103,21 @@ class PageService:
             }
 
     def _reference(self, source: str, target: str, message_id: str | None,
-                   label: str | None, kind: str = "reference") -> dict:
+                   label: str | None, kind: str = "reference", *,
+                   target_message_id: str | None = None) -> dict:
         self._check_message(source, message_id)
         target_title = self._summary(target)["title"]
         label = label or target_title
         for ref in self._state["references"]:
-            if (ref["sourcePageId"], ref["sourceMessageId"], ref["targetPageId"], ref["kind"], ref["label"]) == (
-                source, message_id, target, kind, label
+            if (ref["sourcePageId"], ref["sourceMessageId"], ref["targetPageId"],
+                    ref["kind"], ref["label"], ref.get("targetMessageId")) == (
+                source, message_id, target, kind, label, target_message_id
             ):
                 return dict(ref)
         ref = {
             "id": "ref_" + uuid4().hex, "sourcePageId": source,
             "sourceMessageId": message_id, "targetPageId": target,
+            **({"targetMessageId": target_message_id} if target_message_id else {}),
             "label": label, "kind": kind, "createdAt": _now(),
         }
         self._state["references"].append(ref)
@@ -1307,8 +1339,10 @@ class PageService:
             front = self._front(page_id)
             requested_refs = []
             for ref in references or []:
-                self._front(ref["targetPageId"])
+                target_message = ref.get("targetMessageId")
+                self._check_message(ref["targetPageId"], target_message)
                 requested_refs.append({
+                    **({"targetMessageId": target_message} if target_message else {}),
                     "targetPageId": ref["targetPageId"],
                     "label": ref.get("label") or None,
                 })
@@ -1363,6 +1397,7 @@ class PageService:
                     if requested_refs and (
                         len(old) != len(requested_refs) or any(
                             saved["targetPageId"] != wanted["targetPageId"]
+                            or wanted.get("targetMessageId") is not None
                             or (wanted["label"] is not None
                                 and saved["label"] != wanted["label"])
                             for saved, wanted in zip(old, requested_refs)
@@ -1377,7 +1412,7 @@ class PageService:
                         "label": wanted["label"],
                         "displayLabel": saved["label"],
                     } for saved, wanted in zip(old, requested_refs)]
-                if ([{"targetPageId": ref["targetPageId"], "label": ref["label"]}
+                if ([{k: v for k, v in ref.items() if k != "displayLabel"}
                      for ref in anchored_refs] != requested_refs):
                     conflict()
             else:
@@ -1403,7 +1438,8 @@ class PageService:
             # the originally chosen targets and labels exactly once.
             for ref in anchored_refs:
                 self._reference(page_id, ref["targetPageId"],
-                                message_id, ref["displayLabel"])
+                                message_id, ref["displayLabel"],
+                                target_message_id=ref.get("targetMessageId"))
             if selected:
                 self._state.setdefault("messageMaterials", {})[message_id] = [
                     record["id"] for record in selected
@@ -1579,7 +1615,7 @@ class PageService:
     def _seed_example(self) -> None:
         # Authored example notes are actual user inputs in a separately marked
         # World. No assistant result is created without an actual Kernel turn.
-        first = self.send("home", "Let’s give the launch a little room to grow.")
+        first = self.send("home", "I want to release a field guide to winter trails. Could the first page feel like a walk?")
         notes = self.create_page(
             "Launch notes", "A place to work through the launch: the story, the first audience, and what to ship.",
             source_message_id=first["messageId"],
@@ -1591,14 +1627,23 @@ class PageService:
         self.create_page("Product ideas", "Small ideas for a calmer workspace: linked pages, clear context, and a way back.")
         self.send(
             "home",
-            "There is a space for the launch. Work through the details in Launch notes and keep this conversation open.\n\n"
-            "Keep references in Reading room. These pages stay connected, so you can pick up the thread whenever you’re ready.\n\n"
-            "Where would you like to begin?",
+            "Let’s try one trail first. Draft the opening in Launch notes. "
+            "Keep the maps and trail reports in Reading room.",
             references=[
                 {"targetPageId": notes["page"]["id"], "label": "Launch notes"},
                 {"targetPageId": reading["page"]["id"], "label": "Reading room"},
             ],
         )
-        self.send(notes["page"]["id"], "Start with a small release that makes one complete path feel effortless: open a page, explore an idea, and bring a useful result home.")
+        self.send(notes["page"]["id"], "Lead with the first mile on foot, from the train station to the frozen lake.")
+        v1 = self.directions.revise(
+            key=None, version=0, text="Launch a field guide to winter trails.",
+            page_ids=["home", notes["page"]["id"]], request_id=uuid4().hex,
+            source={"pageId": "home", "messageId": first["messageId"]},
+        )
+        self.directions.revise(
+            key=v1["id"], version=1, text="Start with one winter walk. Let the reader hear the ice.",
+            page_ids=["home", notes["page"]["id"], reading["page"]["id"]],
+            request_id=uuid4().hex, source=None,
+        )
         self._state["exampleSeeded"] = True
         self._save()
