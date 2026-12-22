@@ -10,6 +10,7 @@ python -m pytest
 npm --prefix web run test
 npm --prefix web run typecheck
 npm --prefix web run build
+npm --prefix web run build:intentide
 python -m build --no-isolation
 python scripts/verify_distribution.py
 ```

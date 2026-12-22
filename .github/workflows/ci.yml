@@ -29,6 +29,7 @@ jobs:
           npm --prefix web run typecheck
           npm --prefix web run test
           npm --prefix web run build
+          npm --prefix web run build:intentide
       - name: Install the local service
         run: python -m pip install -e '.[dev]'
       - name: Verify persistence and page routing
@@ -262,8 +263,10 @@ jobs:
           path: ${{ runner.temp }}/per-pulse-document-screenshots
           if-no-files-found: ignore
           retention-days: 7
-      - name: Build the distributable package
-        run: python -m build --no-isolation
+      - name: Build and verify the distributable package
+        run: |
+          python -m build --no-isolation
+          python scripts/verify_distribution.py
       - name: Verify first run from an installed wheel outside the checkout
         run: |
           # Do not inherit the editable installation and dependencies from verify.
@@ -311,6 +314,7 @@ jobs:
         run: |
           npm --prefix web ci
           npm --prefix web run build
+          npm --prefix web run build:intentide
       - name: Install the local service
         run: python -m pip install -e ".[dev]"
       - name: Start, browse, upload, change and undo files on Windows, and keep them inside the workspace
@@ -337,6 +341,7 @@ jobs:
         run: |
           npm --prefix web ci
           npm --prefix web run build
+          npm --prefix web run build:intentide
       - name: Install native World/Kernel service
         run: python -m pip install -e '.[dev]'
       - name: Verify focused Habitat Kernel authority before browser
@@ -391,6 +396,7 @@ jobs:
         run: |
           npm --prefix web ci
           npm --prefix web run build
+          npm --prefix web run build:intentide
           python -m pip install -e '.[dev]'
       - name: Verify real Docker exit and process-death recovery
         run: |

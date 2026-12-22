@@ -6,6 +6,7 @@ Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 from __future__ import annotations
 
 import argparse
+from configparser import ConfigParser
 from email.parser import BytesParser
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -41,8 +42,10 @@ def check_source_paths(read, names: set[str], prefix: str) -> None:
         assert hashlib.sha256(read(name)).hexdigest() == digest, f"Changed public TLS fixture: {name}"
 
 
-def check_client(read, names: set[str], prefix: str) -> None:
-    html = read(prefix + "index.html").decode("utf-8")
+def check_client(read, names: set[str], prefix: str, entry: str = "index.html",
+                 required_notices: tuple[str, ...] = ("react-markdown", "remark-gfm")) -> None:
+    assert prefix + entry in names, f"Missing client entry point: {prefix + entry}"
+    html = read(prefix + entry).decode("utf-8")
     assert '<div id="root"></div>' in html, "Missing client entry point"
     assets = re.findall(r'(?:src|href)="(/assets/[^"?#]+)"', html)
     assert any(asset.endswith(".js") for asset in assets), "Missing compiled JavaScript"
@@ -50,9 +53,16 @@ def check_client(read, names: set[str], prefix: str) -> None:
     for asset in assets:
         name = prefix + asset.lstrip("/")
         assert name in names and len(read(name)) > 100, f"Missing/empty client asset: {name}"
+    assert prefix + "THIRD_PARTY_NOTICES.txt" in names, f"Missing bundled licenses: {prefix}"
     notices = read(prefix + "THIRD_PARTY_NOTICES.txt")
-    assert b"react-markdown " in notices and b"remark-gfm " in notices
+    for package in required_notices:
+        assert (package + " ").encode() in notices, f"Missing bundled license: {package}"
     assert b"Permission is hereby granted" in notices, "Missing bundled licenses"
+
+
+def check_console_scripts(scripts: dict[str, str]) -> None:
+    for command, target in {"per-pulse": "per_pulse.cli:main", "intentide": "intentide.cli:main"}.items():
+        assert scripts.get(command) == target, f"Missing/incorrect console script: {command}"
 
 
 def verify(directory: Path, version: str) -> list[Path]:
@@ -65,15 +75,23 @@ def verify(directory: Path, version: str) -> list[Path]:
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
         check_paths(list(names))
-        for package in ("per_pulse", "pulse_system", "pulse_harness"):
+        for package in ("per_pulse", "pulse_system", "pulse_harness", "intentide"):
             assert f"{package}/__init__.py" in names, f"Missing package: {package}"
+        for module in ("intentide/cli.py", "intentide/__main__.py"):
+            assert module in names, f"Missing CLI module: {module}"
         assert "pulse_harness/core/secrets.py" in names, "Missing runtime module"
         assert not any(name.startswith(("research/", "tests/", "per_pulse_research/")) for name in names)
         metadata = BytesParser().parsebytes(archive.read(f"per_pulse-{version}.dist-info/METADATA"))
         assert metadata["Name"] == "per-pulse" and metadata["Version"] == version
+        entry_points = f"per_pulse-{version}.dist-info/entry_points.txt"
+        assert entry_points in names, "Missing console script metadata"
+        parser = ConfigParser()
+        parser.read_string(archive.read(entry_points).decode("utf-8"))
+        check_console_scripts(dict(parser["console_scripts"]) if parser.has_section("console_scripts") else {})
         for license_name in ("LICENSE", "NOTICE"):
             assert any(name.endswith("/licenses/" + license_name) for name in names), license_name
         check_client(archive.read, names, "per_pulse/static/")
+        check_client(archive.read, names, "intentide/static/", "intentide.html", ("react-markdown",))
     with tarfile.open(source, "r:gz") as archive:
         raw_names = archive.getnames()
         assert len(raw_names) == len(set(raw_names)), "Duplicate source archive paths"
@@ -92,7 +110,11 @@ def verify(directory: Path, version: str) -> list[Path]:
             assert prefix + name in names, f"Missing source documentation: {name}"
         source_config = tomllib.loads(read(prefix + "pyproject.toml").decode("utf-8"))
         assert source_config["project"]["version"] == version
+        check_console_scripts(source_config["project"].get("scripts", {}))
+        for module in ("__init__.py", "cli.py", "__main__.py"):
+            assert prefix + "src/intentide/" + module in names, f"Missing Intentide source: {module}"
         check_client(read, names, prefix + "web/dist/")
+        check_client(read, names, prefix + "web/intentide-dist/", "intentide.html", ("react-markdown",))
     files = [wheel, source]
     checksums = []
     for path in files:
