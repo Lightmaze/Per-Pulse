@@ -117,22 +117,13 @@ class CollaboratorFeedback:
                 'history':result['history'], 'max_revisions':MAX_REVISIONS}
 
     def _applicable_rows(self, owner_id: str, work_id: str | None, expert_id: str | None):
-        r = self.runtime
-        params: list[Any] = [PREFIX+'*', owner_id]
-        clauses = ["component GLOB ?", "json_extract(state,'$.source.owner_id')=?",
-                   "json_extract(state,'$.current.withdrawn')=0"]
-        if expert_id is not None:
-            clauses.append("json_extract(state,'$.source.expert_id')=?"); params.append(expert_id)
-        clauses.append("(json_extract(state,'$.current.scope')='collaborator' OR json_extract(state,'$.source.work_id')=?)")
-        params.append(work_id)
-        with r.storage._lock:
-            rows = r.storage._conn.execute('SELECT state FROM component_state WHERE '+ ' AND '.join(clauses)
-                +' ORDER BY updated_at DESC,component LIMIT ?', [*params, MAX_RECORDS + 1]).fetchall()
-        return rows
+        return self.runtime.storage.collaborator_feedback_states(
+            owner_id, work_id, expert_id, limit=MAX_RECORDS + 1,
+        )
 
     def _verified_notes(self, rows) -> Iterator[dict[str, Any]]:
-        for row in rows[:MAX_RECORDS]:
-            entry = json.loads(row[0]); source = entry['source']
+        for state in rows[:MAX_RECORDS]:
+            entry = json.loads(state); source = entry['source']
             # Never turn an orphan, reattributed or changed old result into current guidance.
             try:
                 if self._source(source['work_id'], source['record_id']) != source: continue

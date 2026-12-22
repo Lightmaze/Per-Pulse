@@ -187,14 +187,20 @@ def test_v12_schema_upgrade_backs_up_original_components_before_any_import(tmp_p
     with sqlite3.connect(path) as old:
         for table in ("posture_experience_feedback", "posture_experience_revisions", "posture_experiences", "posture_journals"):
             old.execute(f"DROP TABLE {table}")
-        old.execute("DELETE FROM schema_migrations WHERE version=13")
+        old.execute("DROP INDEX idx_collaborator_feedback_global")
+        old.execute("DROP INDEX idx_collaborator_feedback_work")
+        old.execute("DELETE FROM schema_migrations WHERE version > 12")
         old.execute("PRAGMA user_version=12")
     storage = Storage(path)
     try:
         receipt = storage.schema_migration_result
-        assert (receipt.from_version, receipt.to_version, receipt.applied_versions) == (12, 13, (13,))
+        assert (receipt.from_version, receipt.to_version, receipt.applied_versions) == (12, 14, (13, 14))
         with sqlite3.connect(receipt.backup_path) as backup:
             assert backup.execute("PRAGMA user_version").fetchone()[0] == 12
+            assert backup.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND name GLOB 'idx_collaborator_feedback_*'"
+            ).fetchall() == []
             assert backup.execute("SELECT * FROM component_state ORDER BY component").fetchall() == original
         assert PostureMemory(storage, "world").get_experience(record["id"]) == record
         assert storage.load_component_state(memory.component) == state
