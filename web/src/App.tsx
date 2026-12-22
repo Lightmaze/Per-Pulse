@@ -768,7 +768,7 @@ export default function App() {
   const failedMessage = view?.page.status === 'error'
     ? [...view.messages].reverse().find(message => message.role !== 'assistant') ?? null : null;
   const lastMessage = view?.messages[view.messages.length - 1];
-  const retryInput = failedMessage ? retryMessageInput(failedMessage) : null;
+  const retryInput = failedMessage ? retryMessageInput(failedMessage, view?.execution) : null;
   const canSendAgain = Boolean(retryInput && lastMessage?.id === failedMessage?.id
     && !view?.execution?.recoveryRequired && !sendingPages[draftKey]);
   const sendAgain = async () => {

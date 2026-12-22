@@ -1,5 +1,5 @@
 // Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
-import type { DraftReference, Message } from './types';
+import type { DraftReference, Message, PageExecution } from './types';
 import { messageBody } from './messageBody.ts';
 
 export type RetryInput = { content: string; references: DraftReference[]; materials: string[] };
@@ -8,8 +8,15 @@ export type RetryInput = { content: string; references: DraftReference[]; materi
  * causal source anchor that plain /messages cannot recreate; offering Send
  * again for it would quietly turn sourced work into anonymous copied text.
  */
-export function retryMessageInput(message: Message): RetryInput | null {
-  if (message.role !== 'user' || message.status === 'uncertain' || message.sourcePageId || message.replay) return null;
+type RetryExecution = Pick<PageExecution, 'status' | 'turnId' | 'canCancel' | 'recoveryRequired' | 'uncertainActions'>;
+
+export function retryMessageInput(message: Message, execution?: RetryExecution | null): RetryInput | null {
+  if (message.role !== 'user' || message.sourcePageId || message.replay) return null;
+  // The causal message can be uncertain after a provider error even when the
+  // Kernel has no effect in doubt. Only its current, settled error permits a
+  // shortcut; a stopped or unresolved effect must not be resent automatically.
+  if (execution?.recoveryRequired || execution?.uncertainActions.some(action => action.turnId === execution.turnId)) return null;
+  if (message.status === 'uncertain' && !(execution?.turnId && execution.status === 'error' && !execution.canCancel)) return null;
   // The native message carries a verified material envelope appended by the
   // server. Resending it raw would append the same envelope a second time.
   const content = messageBody(message);

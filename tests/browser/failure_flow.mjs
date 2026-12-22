@@ -51,7 +51,12 @@ try {
   await activity.getByText('The model service had an error. Send again in a moment.', { exact: true }).waitFor();
   // Nothing is in doubt after a model error, so no separate Stop is needed.
   assert.equal(await page.getByRole('button', { name: 'Stop this turn', exact: true }).count(), 0);
-  checks.push('a failed turn says why it stopped');
+  const failedView = await json('/api/pages/home');
+  assert.equal(failedView.execution.status, 'error');
+  assert.equal(failedView.execution.recoveryRequired, false);
+  assert.equal(failedView.execution.canCancel, false);
+  assert.equal(failedView.execution.uncertainActions.some(action => action.turnId === failedView.execution.turnId), false);
+  checks.push('a failed turn says why it stopped and has no current effect in doubt');
   if (screenshots) await page.screenshot({ path: join(screenshots, 'failure-reason.png') });
 
   await activity.getByRole('button', { name: 'Send again', exact: true }).click();

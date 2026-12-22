@@ -66,6 +66,27 @@ test('the material-only message remains retryable with no invented text', () => 
 });
 
 
-test('an uncertain user turn cannot be resent as a new copy', () => {
-  assert.equal(retryMessageInput(message({ status: 'uncertain' })), null);
+const settledError = {
+  status: 'error', turnId: 'current', canCancel: false, recoveryRequired: false, uncertainActions: [],
+};
+
+test('an uncertain causal message can be resent after a settled provider error', () => {
+  const original = message({ status: 'uncertain' });
+  assert.deepEqual(retryMessageInput(original, settledError), retryMessageInput(message()));
+  assert.deepEqual(retryMessageInput(original, {
+    ...settledError, uncertainActions: [{ turnId: 'older' }],
+  }), retryMessageInput(message()), 'an older uncertain effect is history, not a permanent lock');
+});
+
+test('an unresolved or stopped uncertain turn cannot be resent as a new copy', () => {
+  const original = message({ status: 'uncertain' });
+  assert.equal(retryMessageInput(original), null);
+  for (const execution of [
+    { ...settledError, recoveryRequired: true },
+    { ...settledError, canCancel: true },
+    { ...settledError, status: 'stopped' },
+    { ...settledError, turnId: null },
+    { ...settledError, uncertainActions: [{ turnId: 'current' }] },
+  ]) assert.equal(retryMessageInput(original, execution), null);
+  assert.equal(retryMessageInput(message(), { ...settledError, recoveryRequired: true }), null);
 });

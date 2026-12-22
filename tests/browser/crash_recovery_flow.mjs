@@ -121,6 +121,7 @@ try {
   }
   await page.getByRole('button', { name: 'Stop this turn', exact: true }).click();
   await page.getByText('This turn was stopped', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Send again', exact: true }).count(), 0);
   await outcomes.getByText(/Stopping a turn does not undo its actions/).waitFor();
   assert.equal(await readFile(file, 'utf8'), 'Written once before the process died.\n');
 
