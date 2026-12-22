@@ -572,8 +572,7 @@ def create_app(
     def page(page_id: str, request: Request, sourceMessageId: Identifier | None = None):
         return pages(request).view(page_id, source_message_id=sourceMessageId)
 
-    @app.post("/api/pages", status_code=201)
-    def create(body: NewPage, request: Request):
+    def page_write_service(request: Request, operation: str) -> PageService:
         service = pages(request)
         world_id = request.headers.get("x-per-pulse-world")
         instance_id = request.headers.get("x-per-pulse-service-instance")
@@ -584,7 +583,12 @@ def create_app(
             world_id != service.runtime.world_id or instance_id != service.service_instance_id
         ):
             raise PageError("workspace_changed",
-                            "The workspace changed. Reconnect before creating a Work.", 409)
+                            f"The workspace changed. Reconnect before {operation}.", 409)
+        return service
+
+    @app.post("/api/pages", status_code=201)
+    def create(body: NewPage, request: Request):
+        service = page_write_service(request, "creating a Work")
         return service.create_page(
             body.title, body.instruction, body.sourcePageId, body.sourceMessageId,
             source_excerpt=body.sourceExcerpt, source_experience_id=body.sourceExperienceId,
@@ -594,8 +598,10 @@ def create_app(
 
     @app.post("/api/pages/{page_id}/messages", status_code=202)
     def message(page_id: str, body: NewMessage, request: Request):
-        return pages(request).send(page_id, body.content, [r.model_dump() for r in body.references],
-                                   body.materials, request_id=body.requestId)
+        return page_write_service(request, "sending a message").send(
+            page_id, body.content, [r.model_dump() for r in body.references],
+            body.materials, request_id=body.requestId,
+        )
 
     @app.get("/api/pages/{page_id}/materials")
     def materials(page_id: str, request: Request):
@@ -670,11 +676,11 @@ def create_app(
 
     @app.post("/api/pages/{page_id}/tick", status_code=201)
     def tick(page_id: str, body: TickRequest, request: Request):
-        return pages(request).tick(page_id, body.count)
+        return page_write_service(request, "continuing a conversation").tick(page_id, body.count)
 
     @app.post("/api/pages/{page_id}/tick/stop")
     def stop_tick(page_id: str, request: Request):
-        return pages(request).stop_tick(page_id)
+        return page_write_service(request, "stopping a conversation's continuation").stop_tick(page_id)
 
     @app.patch("/api/pages/{page_id}")
     def rename(page_id: str, body: Rename, request: Request):

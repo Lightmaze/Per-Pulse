@@ -124,12 +124,12 @@ export const api = {
     request<MessageHistory>(`${pagePath(id)}/messages/search?q=${encodeURIComponent(query)}${beforeMessageId ? `&beforeMessageId=${encodeURIComponent(beforeMessageId)}` : ''}`, { signal }),
   createPage: (data: { title: string; instruction: string; sourcePageId: string; sourceMessageId?: string | null; sourceExcerpt?: string; sourceExperienceId?: string; sourceArtifact?: Pick<Artifact, 'id' | 'pageId' | 'path' | 'sha256'>; requestId?: string }, identity: PulseWriteIdentity) =>
     request<{ page: PageSummary; reference: PageReference; initialMessageId: string; view: PageView }>('/pages', { method: 'POST', headers: pulseWriteHeaders(identity), body: JSON.stringify(data) }),
-  send: (id: string, content: string, references: DraftReference[], materials: string[] = [], requestId?: string) =>
-    request<{ messageId: string; view: PageView }>(`${pagePath(id)}/messages`, { method: 'POST', body: JSON.stringify({ content, references, materials, requestId }) }),
-  tick: (id: string, count: number) =>
-    request<{ tick: TickRun; view: PageView }>(`${pagePath(id)}/tick`, { method: 'POST', body: JSON.stringify({ count }) }),
-  stopTick: (id: string) =>
-    request<{ tick: TickRun | null; view: PageView }>(`${pagePath(id)}/tick/stop`, { method: 'POST', body: '{}' }),
+  send: (id: string, content: string, references: DraftReference[], identity: PulseWriteIdentity, materials: string[] = [], requestId?: string) =>
+    request<{ messageId: string; view: PageView }>(`${pagePath(id)}/messages`, { method: 'POST', headers: pulseWriteHeaders(identity), body: JSON.stringify({ content, references, materials, requestId }) }),
+  tick: (id: string, count: number, identity: PulseWriteIdentity) =>
+    request<{ tick: TickRun; view: PageView }>(`${pagePath(id)}/tick`, { method: 'POST', headers: pulseWriteHeaders(identity), body: JSON.stringify({ count }) }),
+  stopTick: (id: string, identity: PulseWriteIdentity) =>
+    request<{ tick: TickRun | null; view: PageView }>(`${pagePath(id)}/tick/stop`, { method: 'POST', headers: pulseWriteHeaders(identity), body: '{}' }),
   materials: (id: string, signal?: AbortSignal) => request<MaterialList>(`${pagePath(id)}/materials`, { signal }),
   material: (id: string, materialId: string, signal?: AbortSignal) => request<MaterialRead>(`${pagePath(id)}/materials/${encodeURIComponent(materialId)}`, { signal }),
   downloadMaterial: async (pageId: string, material: Material, identity: WorkspaceFileIdentity, signal: AbortSignal) => {
