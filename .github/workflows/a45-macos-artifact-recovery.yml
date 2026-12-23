@@ -30,6 +30,7 @@ jobs:
           run-id: '51181351547'
           github-token: ${{ github.token }}
           path: dist
+          merge-multiple: true
       - name: Verify exact candidate and independently audited distribution
         run: |
           test "$(git rev-parse HEAD)" = "8b5235df2c3dff1e8c67d7ff871f4943e1c4b62f"
