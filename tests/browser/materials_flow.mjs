@@ -198,6 +198,8 @@ try {
   await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
   await page.locator('.material-list button').filter({ hasText: storedName }).click();
   await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+  await wait(async () => await page.locator('.composer-materials li').count() === 1, 'second Work source attached');
   assert.ok((await page.locator('.composer textarea').inputValue()).startsWith('A different question about the same source.'));
   assert.equal((await files()).length, 1, 'The second Work reuses the file without uploading again');
   assert.equal(await page.getByText(continued, { exact: true }).count(), 0);
@@ -719,7 +721,12 @@ try {
   await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
   await page.locator('.material-list button').filter({ hasText: committed.path.split('/').at(-1) }).click();
   await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
-  const laterMaterial = (await fetch(base + '/api/pages/' + laterId + '/materials').then(r => r.json())).materials[0];
+  // The reference request and durable draft update are asynchronous.
+  await page.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+  await wait(async () => await page.locator('.composer-materials li').count() === 1, 'later Work recovered source attached');
+  const laterReceipts = (await fetch(base + '/api/pages/' + laterId + '/materials').then(r => r.json())).materials;
+  assert.equal(laterReceipts.length, 1);
+  const [laterMaterial] = laterReceipts;
   assert.equal(laterMaterial.originPageId, recoveryId);
   assert.equal(laterMaterial.originMaterialId, committed.id);
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
