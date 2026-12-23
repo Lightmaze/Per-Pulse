@@ -273,9 +273,25 @@ jobs:
           RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
           CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
         run: |
-          if git rev-parse --verify "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
-            test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$CANDIDATE_SHA"
+          # Bind the remote tag to the tested commit before creating the release.
+          # A failed publication may leave the same tag for an exact-commit retry.
+          ref="refs/tags/$RELEASE_TAG"
+          remote_tag=$(git ls-remote origin "$ref" "$ref^{}")
+          if [ -z "$remote_tag" ]; then
+            # No force: a conflicting concurrent tag creation must fail this job.
+            git push origin "$CANDIDATE_SHA:$ref"
+            remote_tag=$(git ls-remote origin "$ref" "$ref^{}")
+          fi
+          # Annotated tags advertise both the tag object and the peeled commit.
+          remote_sha=$(printf '%s\n' "$remote_tag" | awk -v ref="$ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled != "" ? peeled : direct) }
+          ')
+          if [ "$remote_sha" != "$CANDIDATE_SHA" ]; then
+            echo "Release tag $RELEASE_TAG does not identify the verified commit." >&2
+            exit 1
           fi
           gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
-            --target "$CANDIDATE_SHA" --prerelease --title "Per Pulse $RELEASE_TAG" \
+            --verify-tag --prerelease --title "Per Pulse $RELEASE_TAG" \
             --notes-file "docs/releases/$RELEASE_TAG.md"
