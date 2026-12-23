@@ -1,0 +1,47 @@
+name: Recover frozen a45 macOS install acceptance
+
+# Coordinator-only recovery of a cancelled runner; never merge or publish.
+on:
+  push:
+    branches: ['rehearsal/a45-package-a209d912']
+    paths: ['.github/workflows/a45-macos-artifact-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installed:
+    # Use a different standard arm64 image after macos-latest never started.
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8b5235df2c3dff1e8c67d7ff871f4943e1c4b62f
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '17598063651'
+          run-id: '51181351547'
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify exact candidate and independently audited distribution
+        run: |
+          test "$(git rev-parse HEAD)" = "8b5235df2c3dff1e8c67d7ff871f4943e1c4b62f"
+          test "$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "0.1.0a45"
+          test "$(uname -m)" = "arm64"
+          cd dist
+          printf '%s  %s\n' d9c7c104588ea5a36ecf02c1fa457bdc340e078d166d8eb915538100697c28e3 per_pulse-0.1.0a45-py3-none-any.whl | shasum -a 256 -c -
+          printf '%s  %s\n' 4ec982027658d1530af000b1a1896906c3b86338556c0995658d0379aecfccae per_pulse-0.1.0a45.tar.gz | shasum -a 256 -c -
+      - name: Install the wheel into an empty virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/per-pulse-installed"
+          installed_python="$RUNNER_TEMP/per-pulse-installed/bin/python"
+          "$installed_python" -m pip install --disable-pip-version-check dist/per_pulse-0.1.0a45-py3-none-any.whl
+          "$installed_python" -m pip check
+          "$installed_python" tests/release/installed_wheel_smoke.py
