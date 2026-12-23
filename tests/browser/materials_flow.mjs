@@ -692,6 +692,10 @@ try {
   await page.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFiles[2]);
   await page.getByRole('button', { name: 'Upload file', exact: true }).click();
   await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  // Add to draft settles only after the native reference request and draft save.
+  // Observe completion rather than sampling React immediately after the click.
+  await page.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+  await wait(async () => await page.locator('.composer-materials li').count() === 3, 'third source attached after native reference');
   assert.equal(await page.locator('.composer-materials li').count(), 3);
   assert.equal(await composer.inputValue(), recoveryText + ' Keep this edit.');
   assert.equal((await files()).length, physicalBefore + 3);
