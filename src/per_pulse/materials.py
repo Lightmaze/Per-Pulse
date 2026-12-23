@@ -253,14 +253,26 @@ class PageMaterials:
                     current = self.files.read(path)
                     if current["sha256"] != expected_digest:
                         raise MaterialError("material_changed", "This source file changed. Open the version you want to use.")
-                    matching = pages.runtime.storage.find_page_material_versions(
-                        pages.runtime.world_id, path, expected_digest, current["bytes"],
+                    storage = pages.runtime.storage
+                    # Recover the original native intent by its reserved path,
+                    # including uploads made before this recovery was available.
+                    # Keep the upload identity out of model-visible filenames.
+                    if path.startswith("uploads/") and not generated:
+                        pending = storage.find_page_upload_intent(world_id, page_id, path)
+                        if pending is not None and (
+                            pending["pageId"], pending["path"], pending["sha256"],
+                            pending["bytes"], pending["source"],
+                        ) == (page_id, path, expected_digest, current["bytes"], "user_upload"):
+                            try:
+                                storage.save_page_material(world_id, pending)
+                            except Exception as error:
+                                raise MaterialError("material_reference_unconfirmed",
+                                    "The file reference was not confirmed. Reopen the material before trying again.",
+                                    503) from error
+                            return {"material": dict(pending), "repeated": True}
+                    matching = storage.find_page_material_versions(
+                        world_id, path, expected_digest, current["bytes"],
                     )
-                    existing = next((record for record in matching if record["pageId"] == page_id
-                        and record.get("originArtifactPageId") == generated.get("originArtifactPageId")
-                        and record.get("originArtifactId") == generated.get("originArtifactId")), None)
-                    if existing:
-                        return {"material": dict(existing), "repeated": True}
                     # A shared workspace path is not its provenance. Resolve
                     # an original upload only from an existing, byte-verified
                     # native material receipt, never the caller's path or text.
@@ -272,8 +284,20 @@ class PageMaterials:
                         {"originPageId": original["pageId"], "originMaterialId": original["id"]}
                         if original is not None else {}
                     )
+                    # A Work may have selected a plain file while its original
+                    # upload was still unconfirmed. On explicit reselection,
+                    # keep that historical receipt immutable and use a new
+                    # sourced reference if the upload has since been recovered.
+                    existing = next((record for record in matching if record["pageId"] == page_id
+                        and record.get("originArtifactPageId") == generated.get("originArtifactPageId")
+                        and record.get("originArtifactId") == generated.get("originArtifactId")
+                        and (generated or original is None or record["id"] == original["id"]
+                             or all(record.get(key) == value for key, value in source.items()))), None)
+                    if existing:
+                        return {"material": dict(existing), "repeated": True}
                     record = {"id": uuid4().hex, "pageId": page_id, "path": path,
-                              "name": matching[0]["name"] if matching else PurePosixPath(path).name,
+                              "name": (original["name"] if original is not None else
+                                       matching[0]["name"] if matching else PurePosixPath(path).name),
                               "sha256": expected_digest, "bytes": current["bytes"],
                               "source": "workspace_reference", "createdAt": datetime.now(timezone.utc).isoformat(),
                               **source, **generated}

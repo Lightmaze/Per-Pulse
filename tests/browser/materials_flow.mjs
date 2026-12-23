@@ -2,7 +2,7 @@
  * Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
  */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -852,6 +852,136 @@ try {
     assert.equal((await files()).length, originalPhysical + 1);
     await close();
     checks.push('Direct ' + source.kind + ': committed response lost, wrong bytes refused, exact ID resumed in new tab after restart, one Send and original download');
+  }
+
+
+  // A user can recover an interrupted direct upload from the library rather
+  // than reselecting local bytes. Exercise both durable failure boundaries.
+  for (const failure of ['response loss', 'receipt insertion']) {
+    await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+    const title = 'Recover from library ' + failure;
+    const id = await create(title);
+    const first = { name: 'Library recovery ' + failure + '.txt', body: 'Original library source.\n' };
+    const next = { name: 'Next source ' + failure + '.txt', body: 'A different later source.\n' };
+    const instruction = 'Use both original sources after ' + failure + '.';
+    await composer.fill(instruction);
+    const before = await files();
+    const pattern = '**/api/pages/' + id + '/materials?*';
+    let originalId;
+    const sql = statement => {
+      const child = spawnSync(process.env.PER_PULSE_PYTHON || join(root, '.venv/bin/python'),
+        ['-c', 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.executescript(sys.argv[2]); db.close()',
+          join(directory, 'world.db'), statement], { encoding: 'utf8' });
+      assert.equal(child.status, 0, child.stderr);
+    };
+    if (failure === 'receipt insertion') {
+      sql("CREATE TRIGGER test_joint_interrupt BEFORE INSERT ON per_pulse_materials BEGIN SELECT RAISE(ABORT, 'test receipt interruption'); END;");
+    }
+    const interrupt = async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      originalId = route.request().headers()['x-per-pulse-upload-id'];
+      const actual = await route.fetch();
+      assert.equal(actual.status(), failure === 'response loss' ? 201 : 503);
+      if (failure === 'response loss') return route.abort('failed');
+      return route.fulfill({ response: actual });
+    };
+    try {
+      await page.route(pattern, interrupt);
+      await dispatchSource(page, 'paste', first.name, first.body);
+      await page.getByRole('status').getByText(
+        'The attachment could not be confirmed. Open Materials to resume the original file or inspect the uploads folder.',
+        { exact: true },
+      ).waitFor();
+    } finally {
+      await page.unroute(pattern, interrupt);
+      if (failure === 'receipt insertion') sql('DROP TRIGGER test_joint_interrupt;');
+    }
+    assert.match(originalId, /^[a-f0-9]{32}$/);
+    const published = (await files()).filter(name => !before.includes(name));
+    assert.equal(published.length, 1);
+    const beforeReceipts = (await fetch(base + '/api/pages/' + id + '/materials').then(r => r.json())).materials;
+    assert.equal(beforeReceipts.length, failure === 'response loss' ? 1 : 0);
+    await composer.fill(instruction + ' Keep my edit.');
+    await stop(server);
+    server = start(); await ready();
+    await page.reload();
+    await wait(async () => await composer.count() === 1 && await composer.inputValue() === instruction + ' Keep my edit.',
+      'library recovery draft restored');
+    const uploadIds = [];
+    const countUploads = route => {
+      if (route.request().method() === 'POST') uploadIds.push(route.request().headers()['x-per-pulse-upload-id']);
+      return route.continue();
+    };
+    await page.route(pattern, countUploads);
+    await open();
+    await page.getByText('Unfinished attachment: ' + first.name, { exact: false }).waitFor();
+    await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+    await page.locator('.material-list button').filter({ hasText: published[0] }).click();
+    await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+    await wait(async () => await page.locator('.composer-materials li').count() === 1, 'original library receipt attached');
+    assert.deepEqual(uploadIds, [], 'Library recovery must not replay an upload');
+    const [original] = (await fetch(base + '/api/pages/' + id + '/materials').then(r => r.json())).materials;
+    assert.equal(original.id, originalId);
+    assert.equal(original.source, 'user_upload');
+    assert.equal(original.path, 'uploads/' + published[0]);
+    assert.equal(original.sha256, createHash('sha256').update(first.body).digest('hex'));
+    assert.equal(await readFile(join(directory, 'workspace', original.path), 'utf8'), first.body);
+    // Reopen the same Work after a browser reload: pending identity must not
+    // survive a successfully saved native receipt.
+    await page.reload();
+    await wait(async () => await page.locator('.composer-materials li').count() === 1, 'library receipt draft persisted');
+    await dispatchSource(page, 'drop', next.name, next.body);
+    await wait(async () => await page.locator('.composer-materials li').count() === 2, 'different source attaches without abandonment');
+    assert.equal(uploadIds.length, 1);
+    assert.notEqual(uploadIds[0], originalId);
+    assert.equal((await files()).length, before.length + 2);
+    assert.equal(await composer.inputValue(), instruction + ' Keep my edit.');
+    await page.unroute(pattern, countUploads);
+    const receipts = (await fetch(base + '/api/pages/' + id + '/materials').then(r => r.json())).materials;
+    assert.equal(receipts.length, 2);
+    const second = receipts.find(x => x.id === uploadIds[0]);
+    assert.equal(second.sha256, createHash('sha256').update(next.body).digest('hex'));
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    const messages = async () => (await fetch(base + '/api/pages/' + id).then(r => r.json())).messages.filter(m =>
+      m.role === 'user' && m.content.includes(instruction));
+    await wait(async () => (await messages()).length === 1, 'one explicit library recovery Send');
+    assert.deepEqual((await messages())[0].materials.map(x => x.id).sort(), [original.id, second.id].sort());
+    await stop(server);
+    server = start(); await ready();
+    await page.reload();
+    await page.getByRole('heading', { name: title, exact: true }).waitFor();
+    assert.equal((await messages()).length, 1);
+    await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+    const later = await create('Use both after ' + failure);
+    await composer.fill('Use both verified originals.');
+    for (const source of [original, second]) {
+      await open();
+      await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+      await page.locator('.material-list button').filter({ hasText: source.path.split('/').at(-1) }).click();
+      await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+      await page.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+    }
+    const linked = (await fetch(base + '/api/pages/' + later + '/materials').then(r => r.json())).materials;
+    assert.equal(linked.length, 2);
+    for (const source of [original, second]) {
+      const item = linked.find(x => x.originMaterialId === source.id);
+      assert.equal(item.originPageId, id);
+      assert.equal(item.sha256, source.sha256);
+    }
+    await page.getByRole('button', { name: 'Send message', exact: true }).click();
+    await wait(async () => (await fetch(base + '/api/pages/' + later).then(r => r.json())).messages.some(m =>
+      m.role === 'user' && m.materials?.length === 2), 'later Work uses both sources');
+    for (const source of [first, next]) {
+      await page.getByRole('button', { name: source.name, exact: true }).click();
+      await page.getByText('Original upload: ' + title, { exact: true }).waitFor();
+      const download = page.waitForEvent('download');
+      await page.getByRole('dialog', { name: 'Source files', exact: true }).getByRole('button', { name: 'Download original', exact: true }).click();
+      assert.equal(await readFile(await (await download).path(), 'utf8'), source.body);
+      await close();
+    }
+    assert.equal((await files()).length, before.length + 2);
+    checks.push('Library recovery after ' + failure + ': exact native receipt, next distinct upload, one Send, restart and both later original downloads');
   }
 
   assert.deepEqual(errors, []);

@@ -70,11 +70,13 @@ export function MaterialsDialog({ identity, pageId, currentSelectedIds, pasteBus
     setBusy(true); setError(''); setNotice(''); setAttachmentError('');
     const current = () => request.current.sequence === sequence && !controller.signal.aborted;
     try {
-      if (uploading) {
+      if (uploading || attaching) {
         const acquired = await withUploadLock(identity.workspaceId, pageId, async () => {
           if (current()) await work(controller.signal, current);
         });
-        if (!acquired && current()) setError(t('composer.attachBusy'));
+        if (!acquired && current()) {
+          if (attaching) setAttachmentError(t('composer.attachBusy')); else setError(t('composer.attachBusy'));
+        }
       } else {
         await work(controller.signal, current);
       }
@@ -204,12 +206,24 @@ export function MaterialsDialog({ identity, pageId, currentSelectedIds, pasteBus
 
   function attach() {
     if (!preview || busy || stale) return;
-    if (currentSelectedIds().length >= 5) { setAttachmentError(t('materials.selectionFull')); return; }
     void perform(async (signal, current) => {
+      if (currentSelectedIds().length >= 5) { setAttachmentError(t('materials.selectionFull')); return; }
       const result = checked(await api.referenceMaterial(pageId, preview, identity, signal));
       if (current()) {
         const outcome = add(result.material);
-        if (outcome !== 'saved') setAttachmentError(t(outcome === 'unsaved' ? 'library.pendingDraft' : 'materials.selectionFull'));
+        if (outcome !== 'saved') {
+          setAttachmentError(t(outcome === 'unsaved' ? 'library.pendingDraft' : 'materials.selectionFull'));
+          return;
+        }
+        // A library selection can recover the original native upload, even
+        // after a receipt interruption. Retire only that exact saved identity.
+        const pending = readPendingUpload(identity.workspaceId, pageId);
+        const material = result.material;
+        if (pending && material.source === 'user_upload' && material.pageId === pageId
+          && material.id === pending.id && material.sha256 === pending.sha256 && material.bytes === pending.bytes) {
+          clearPendingUpload(identity.workspaceId, pageId, pending.id);
+          refreshPending();
+        }
       }
     }, false, true);
   }
