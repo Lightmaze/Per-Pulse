@@ -547,6 +547,17 @@ try {
   await wait(async () => await page.locator('.composer-materials li').count() === 4,
     'four picker files attached before closing the dialog', 45000);
   await page.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+  // Keep a second dialog mounted with the four-file snapshot while the
+  // first tab fills the fifth slot. The stale tab must not upload a sixth.
+  const staleTab = await context.newPage();
+  staleTab.on('pageerror', error => errors.push(error.message));
+  await staleTab.goto(page.url());
+  await wait(async () => await staleTab.locator('.composer-materials li').count() === 4, 'second tab has four sources');
+  await staleTab.getByRole('button', { name: 'Materials', exact: true }).click();
+  await staleTab.getByLabel('Choose a file', { exact: true }).setInputFiles([
+    { name: 'Stale 6.txt', mimeType: 'text/plain', buffer: Buffer.from('Must not upload sixth\n') },
+    { name: 'Stale 7.txt', mimeType: 'text/plain', buffer: Buffer.from('Must not upload seventh\n') },
+  ]);
   const beforeCap = (await files()).length;
   await open();
   await page.getByLabel('Choose a file', { exact: true }).setInputFiles([
@@ -567,6 +578,155 @@ try {
   assert.equal(await page.locator('.composer-materials li').count(), 5, 'Confirmed sources survive a partial batch and reload');
   assert.equal(await page.locator('.composer textarea').inputValue(), 'Keep five source files in this draft.');
   checks.push('Partial picker batch: five-file bound, no sixth upload, all confirmed unsent attachments survive reload');
+
+  let staleWrites = 0;
+  await staleTab.route(uploadPattern, route => {
+    if (route.request().method() === 'POST') staleWrites++;
+    return route.continue();
+  });
+  await staleTab.getByRole('button', { name: 'Upload and attach 2 files', exact: true }).click();
+  await staleTab.getByRole('alert').getByText('You can attach up to five files to one message.', { exact: true }).waitFor();
+  assert.equal(staleWrites, 0, 'A stale tab must respect the latest draft capacity before native upload');
+  assert.equal((await files()).length, beforeCap + 1);
+  await staleTab.close();
+  checks.push('Second open dialog reads current five-file capacity before making a native upload');
+
+  // Exercise the actual picker, native committed receipt, two tabs sharing
+  // browser storage, and a service restart. No model provider is configured.
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+  const recoveryId = await create('Recover the original batch');
+  const recoveryUrl = page.url();
+  const recoveryText = 'Keep all three original sources after the interruption.';
+  const recoveryFiles = ['One', 'Two', 'Three'].map(name => ({
+    name: 'Recovery ' + name + '.txt', mimeType: 'text/plain', buffer: Buffer.from(name + ' original source\n'),
+  }));
+  await composer.fill(recoveryText);
+  const physicalBefore = (await files()).length;
+  const messagesBefore = (await fetch(base + '/api/pages/' + recoveryId).then(r => r.json())).messages.length;
+  const peer = await context.newPage();
+  peer.on('pageerror', error => errors.push(error.message));
+  await peer.goto(recoveryUrl);
+  await peer.getByRole('button', { name: 'Materials', exact: true }).click();
+  await open();
+  const recoveryPattern = '**/api/pages/' + recoveryId + '/materials?*';
+  const postIds = [];
+  let committed;
+  let releaseLostResponse;
+  const lostResponseGate = new Promise(resolve => { releaseLostResponse = resolve; });
+  const loseSecond = async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    postIds.push(route.request().headers()['x-per-pulse-upload-id']);
+    if (new URL(route.request().url()).searchParams.get('name') !== recoveryFiles[1].name) return route.continue();
+    const actual = await route.fetch();
+    assert.equal(actual.status(), 201);
+    committed = (await actual.json()).material;
+    await lostResponseGate;
+    await route.abort('failed');
+  };
+  await page.route(recoveryPattern, loseSecond);
+  await page.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFiles);
+  await page.getByRole('button', { name: 'Upload and attach 3 files', exact: true }).click();
+  try {
+    await wait(() => Boolean(committed), 'second upload committed before response loss');
+    assert.equal(await page.locator('.composer-materials li').count(), 1);
+    assert.equal((await files()).length, physicalBefore + 2);
+    await peer.getByText('Unfinished attachment: Recovery Two.txt. Reselect this exact file to resume without creating another copy.', { exact: false }).waitFor();
+    let peerWrites = 0;
+    await peer.route(recoveryPattern, route => {
+      if (route.request().method() === 'POST') peerWrites++;
+      return route.continue();
+    });
+    await peer.getByRole('button', { name: 'Abandon recovery (keep any saved file)', exact: true }).click();
+    await peer.getByRole('alert').getByText('Files are still being attached to this draft.', { exact: true }).waitFor();
+    await peer.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFiles[1]);
+    await peer.getByRole('button', { name: 'Resume attachment', exact: true }).click();
+    await peer.getByRole('alert').getByText('Files are still being attached to this draft.', { exact: true }).waitFor();
+    assert.equal(peerWrites, 0, 'Neither abandoning nor reselecting can supersede the active native receipt');
+    await peer.unroute(recoveryPattern);
+  } finally { releaseLostResponse(); }
+  await page.getByRole('alert').getByText('The attachment could not be confirmed. Open Materials to resume the original file or inspect the uploads folder.', { exact: true }).waitFor();
+  await page.unroute(recoveryPattern, loseSecond);
+  assert.equal(postIds.length, 2, 'Third file was not silently submitted');
+  assert.equal(postIds[1], committed.id);
+  assert.equal((await fetch(base + '/api/pages/' + recoveryId).then(r => r.json())).messages.length, messagesBefore);
+  await peer.close();
+  await close();
+  await composer.fill(recoveryText + ' Keep this edit.');
+  await stop(server);
+  server = start(); await ready();
+  await page.reload();
+  await wait(async () => await page.locator('.composer-materials li').count() === 1, 'first confirmed source restored');
+  assert.equal(await composer.inputValue(), recoveryText + ' Keep this edit.');
+  // Resume in a fresh browser tab, not the originating JS context.
+  const retryTab = await context.newPage();
+  retryTab.on('pageerror', error => errors.push(error.message));
+  await retryTab.goto(recoveryUrl);
+  await retryTab.getByRole('button', { name: 'Materials', exact: true }).click();
+  const retryIds = [];
+  await retryTab.route(recoveryPattern, async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    retryIds.push(route.request().headers()['x-per-pulse-upload-id']);
+    const actual = await route.fetch();
+    const receipt = await actual.json();
+    assert.equal(receipt.repeated, true);
+    assert.deepEqual(receipt.material, committed);
+    return route.fulfill({ response: actual });
+  });
+  for (const wrong of [{ ...recoveryFiles[1], buffer: Buffer.from('Wrong bytes\n') }, { ...recoveryFiles[1], name: 'Wrong name.txt' }]) {
+    await retryTab.getByLabel('Choose a file', { exact: true }).setInputFiles(wrong);
+    await retryTab.getByRole('button', { name: 'Resume attachment', exact: true }).click();
+    await retryTab.getByRole('alert').getByText('Reselect the original unfinished file in Materials, or abandon its recovery before uploading a different file.', { exact: true }).waitFor();
+    assert.equal(retryIds.length, 0, 'Wrong selection must not reach the native upload API');
+  }
+  await retryTab.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFiles[1]);
+  await retryTab.getByRole('button', { name: 'Resume attachment', exact: true }).click();
+  await wait(async () => await retryTab.locator('.composer-materials li').count() === 2, 'original receipt attached after reload');
+  await retryTab.getByRole('dialog', { name: 'Materials', exact: true }).waitFor({ state: 'detached' });
+  await retryTab.unroute(recoveryPattern);
+  assert.deepEqual(retryIds, [committed.id]);
+  assert.equal((await files()).length, physicalBefore + 2);
+  await retryTab.close();
+  await page.reload();
+  await wait(async () => await page.locator('.composer-materials li').count() === 2, 'recovered source visible in original Work');
+  await open();
+  await page.getByLabel('Choose a file', { exact: true }).setInputFiles(recoveryFiles[2]);
+  await page.getByRole('button', { name: 'Upload file', exact: true }).click();
+  await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  assert.equal(await page.locator('.composer-materials li').count(), 3);
+  assert.equal(await composer.inputValue(), recoveryText + ' Keep this edit.');
+  assert.equal((await files()).length, physicalBefore + 3);
+  const receipts = (await fetch(base + '/api/pages/' + recoveryId + '/materials').then(r => r.json())).materials;
+  assert.equal(receipts.length, 3);
+  for (const item of recoveryFiles) {
+    const receipt = receipts.find(x => x.name === item.name);
+    assert.equal(receipt.sha256, createHash('sha256').update(item.buffer).digest('hex'));
+    assert.deepEqual(await readFile(join(directory, 'workspace', receipt.path)), item.buffer);
+  }
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  const sentMessages = async () => (await fetch(base + '/api/pages/' + recoveryId).then(r => r.json())).messages.filter(m => m.content.includes(recoveryText));
+  await wait(async () => (await sentMessages()).length === 1, 'single explicit send after recovery');
+  const sentRecovery = (await sentMessages())[0];
+  assert.equal(sentRecovery.materials.length, 3);
+  assert.ok(sentRecovery.materials.some(x => x.id === committed.id));
+  await page.getByLabel('Workspace navigation').getByRole('link', { name: 'Home', exact: true }).click();
+  const laterId = await create('Read the recovered source');
+  await composer.fill('Read the original recovered source.');
+  await open();
+  await page.locator('.material-list').getByRole('button', { name: 'uploads/', exact: true }).click();
+  await page.locator('.material-list button').filter({ hasText: committed.path.split('/').at(-1) }).click();
+  await page.getByRole('button', { name: 'Add to draft', exact: true }).click();
+  const laterMaterial = (await fetch(base + '/api/pages/' + laterId + '/materials').then(r => r.json())).materials[0];
+  assert.equal(laterMaterial.originPageId, recoveryId);
+  assert.equal(laterMaterial.originMaterialId, committed.id);
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await fetch(base + '/api/pages/' + laterId).then(r => r.json())).messages.some(m => m.materials?.some(x => x.id === laterMaterial.id)), 'later Work source message');
+  await page.getByRole('button', { name: recoveryFiles[1].name, exact: true }).click();
+  await page.getByText('Original upload: Recover the original batch', { exact: true }).waitFor();
+  const recoveredDownload = page.waitForEvent('download');
+  await page.getByRole('dialog', { name: 'Source files', exact: true }).getByRole('button', { name: 'Download original', exact: true }).click();
+  assert.deepEqual(await readFile(await (await recoveredDownload).path()), recoveryFiles[1].buffer);
+  assert.equal((await files()).length, physicalBefore + 3);
+  checks.push('Two tabs: committed response loss, locked abandonment, explicit same-ID restart recovery, one Send, later original-source download');
 
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ ok: true, checks, browserErrors: errors, provider: 'disconnected', source: 'synthetic authored material' }, null, 2));
