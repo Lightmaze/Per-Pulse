@@ -450,9 +450,8 @@ class NativeWork:
             break
         if source is None:
             raise ScopeConflict('input file must belong to the named owned Work')
-        # A source must have finished being read before the reported output
-        # action was requested. An action's updated_at changes again when its
-        # result is delivered, so it does not represent read completion.
+        # The source observation must precede the model decision to write
+        # the reported output, not merely execution of its file action.
         output_action = None
         if output_artifact_id is not None:
             for subject in lineage:
@@ -487,26 +486,12 @@ class NativeWork:
                 # Committed succession fences the predecessor before the
                 # successor admits work. Use that order even at equal clocks.
                 return generations[read.scope.engram_id] > generations[output_action.scope.engram_id]
-            if read.terminal_at < output_action.created_at:
-                return True
-            if read.terminal_at > output_action.created_at:
-                return False
-            # Kernel timestamps have millisecond precision. In a fast sequence,
-            # a completed read and the next model-selected file action can have
-            # the same clock value. Use the original ordered Kernel events,
-            # never the opaque IDs or a permissive <= comparison.
-            if read.scope.session_id != output_action.scope.session_id:
-                return False
-            page = store.replay(read.scope.session_scope(), after_seq=0,
-                                limit=store.max_events_per_session)
-            read_seq = next((event.seq for event in page.events
-                             if event.action_request_id == read.action_request_id
-                             and event.event_type == 'action.terminal'), None)
-            output_seq = next((event.seq for event in page.events
-                               if event.action_request_id == output_action.action_request_id
-                               and event.event_type == 'action.requested'), None)
-            if read_seq is not None and output_seq is not None:
-                return read_seq < output_seq
+            # Tool execution can be serial even when the model chose a read
+            # and a write in one response. The read's terminal time (or its
+            # event sequence) then precedes admission of the write, but the
+            # write was already decided without the read result. Require the
+            # original delivered result to precede the actual model call.
+            # This durable proof also works after bounded events are evicted.
             return store.delivered_result_precedes_model_call(read, output_action)
 
         # A targeted passage inherits its explicit version pin from the
