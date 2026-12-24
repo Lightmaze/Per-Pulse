@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { UPLOAD_ACCEPT, isSupportedUpload, pdfHasText, uploadLimit } from '../uploadLimits';
 import { api, ApiError } from '../api';
+import { readPendingUpload, reserveUpload, clearPendingUpload, withUploadLock, pendingUploadIsDurable } from '../pendingUpload';
 import { useLanguage, type MessageKey } from '../i18n';
 import type { Material, WorkspaceFile, WorkspaceFileIdentity, WorkspaceFileList } from '../types';
 import { Dialog } from './Dialog';
@@ -32,9 +33,9 @@ const materialErrors: Record<string, MessageKey> = {
   material_reference_unconfirmed: 'library.referenceUnconfirmed',
 };
 
-export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
-  identity: WorkspaceFileIdentity; pageId: string; selectedIds: string[];
-  close: () => void; add: (material: Material, keepOpen?: boolean) => boolean;
+export function MaterialsDialog({ identity, pageId, currentSelectedIds, pasteBusy = false, close, add }: {
+  identity: WorkspaceFileIdentity; pageId: string; currentSelectedIds: () => string[]; pasteBusy?: boolean;
+  close: () => void; add: (material: Material, keepOpen?: boolean) => 'saved' | 'unsaved' | 'rejected';
 }) {
   const { t, errorText } = useLanguage();
   const [listing, setListing] = useState<WorkspaceFileList | null>(null);
@@ -50,6 +51,8 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
   const previewHeading = useRef<HTMLHeadingElement>(null);
   const inputId = useId();
   const uploadId = useRef('');
+  const [pending, setPending] = useState(() => readPendingUpload(identity.workspaceId, pageId));
+  const refreshPending = () => setPending(readPendingUpload(identity.workspaceId, pageId));
 
   function checked<T extends WorkspaceFileIdentity>(value: T): T {
     if (value.workspaceId !== identity.workspaceId || value.serviceInstanceId !== identity.serviceInstanceId) {
@@ -67,15 +70,27 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
     setBusy(true); setError(''); setNotice(''); setAttachmentError('');
     const current = () => request.current.sequence === sequence && !controller.signal.aborted;
     try {
-      await work(controller.signal, current);
+      if (uploading || attaching) {
+        const acquired = await withUploadLock(identity.workspaceId, pageId, async () => {
+          if (current()) await work(controller.signal, current);
+        });
+        if (!acquired && current()) {
+          if (attaching) setAttachmentError(t('composer.attachBusy')); else setError(t('composer.attachBusy'));
+        }
+      } else {
+        await work(controller.signal, current);
+      }
     } catch (problem) {
       if (!current()) return;
       if (problem instanceof ApiError && problem.code === 'workspace_changed') {
         setStale(true); setPreview(null); setError(t('library.workspaceChanged'));
       } else {
         const key = problem instanceof ApiError ? materialErrors[problem.code] : undefined;
-        const message = uploading && problem instanceof ApiError && problem.code === 'network_error'
-          ? t('library.uploadUnconfirmed') : key ? t(key) : errorText(problem);
+        const uncertain = uploading && problem instanceof ApiError
+          && (problem.code === 'network_error' || problem.code === 'material_upload_unconfirmed');
+        const message = uncertain
+          ? t(pendingUploadIsDurable(identity.workspaceId, pageId, readPendingUpload(identity.workspaceId, pageId)?.id ?? '') ? 'library.pendingUnconfirmed' : 'library.uploadUnconfirmed')
+          : key ? t(key) : errorText(problem);
         if (attaching) setAttachmentError(message); else setError(message);
       }
     } finally {
@@ -121,10 +136,10 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
   }
 
   function upload() {
-    if (!selected.length || busy || stale) return;
+    if (!selected.length || busy || stale || pasteBusy) return;
     // A single file keeps its existing inspect-then-attach workflow.
     // Multi-select confirms each native receipt into this Work's unsent draft.
-    if (selected.length > 1) {
+    if (selected.length > 1 || readPendingUpload(identity.workspaceId, pageId)) {
       const files = selected;
       setPreview(null);
       void perform(async (signal, current) => {
@@ -132,16 +147,24 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
         try {
           for (const file of files) {
             if (!current()) return;
-            if (selectedIds.length + attached >= 5) { setError(t('materials.selectionFull')); break; }
+            // The dialog can have been open in another tab before this lock
+            // was acquired. Read the current draft before each native write.
+            const currentIds = currentSelectedIds();
+            if (currentIds.length >= 5 && !currentIds.includes(readPendingUpload(identity.workspaceId, pageId)?.id ?? '')) { setError(t('materials.selectionFull')); break; }
             if (!isSupportedUpload(file)) { setError(t('library.textOnly')); break; }
             if (!file.size) { setError(t('library.emptyFile')); break; }
             if (file.size > uploadLimit(file.name)) { setError(t('library.tooLarge')); break; }
-            // Each file gets its own native source and identity. Never replay
-            // a request whose response was lost: its write is uncertain.
-            const id = crypto.randomUUID().replaceAll('-', '');
+            const reserved = await reserveUpload(identity.workspaceId, pageId, file);
+            if (!reserved) { setError(t('library.pendingDifferent')); break; }
+            refreshPending();
+            if (!current()) return;
+            const id = reserved.id;
             const result = checked(await api.uploadMaterial(pageId, identity, id, file, signal));
             if (!current()) return;
-            if (!add(result.material, attached + 1 < files.length)) { setError(t('materials.selectionFull')); break; }
+            const outcome = add(result.material, attached + 1 < files.length);
+            if (outcome !== 'saved') { setError(t(outcome === 'unsaved' ? 'library.pendingDraft' : 'materials.selectionFull')); break; }
+            clearPendingUpload(identity.workspaceId, pageId, id);
+            refreshPending();
             attached++;
             setNotice(t('library.batchAttached', { count: attached, total: files.length }));
           }
@@ -161,6 +184,11 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
     if (file.size > uploadLimit(file.name)) { setError(t('library.tooLarge')); return; }
     setPreview(null);
     void perform(async (signal, current) => {
+      // The single-file preview decision preceded lock acquisition. A different
+      // tab may have reserved an uncertain batch item in the meantime.
+      if (readPendingUpload(identity.workspaceId, pageId)) {
+        refreshPending(); setError(t('library.pendingDifferent')); return;
+      }
       const result = checked(await api.uploadMaterial(pageId, identity, uploadId.current, file, signal));
       if (!current()) return;
       setNotice(t('library.uploaded', { name: file.name }));
@@ -178,10 +206,25 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
 
   function attach() {
     if (!preview || busy || stale) return;
-    if (selectedIds.length >= 5) { setAttachmentError(t('materials.selectionFull')); return; }
     void perform(async (signal, current) => {
+      if (currentSelectedIds().length >= 5) { setAttachmentError(t('materials.selectionFull')); return; }
       const result = checked(await api.referenceMaterial(pageId, preview, identity, signal));
-      if (current() && !add(result.material)) setAttachmentError(t('materials.selectionFull'));
+      if (current()) {
+        const outcome = add(result.material);
+        if (outcome !== 'saved') {
+          setAttachmentError(t(outcome === 'unsaved' ? 'library.pendingDraft' : 'materials.selectionFull'));
+          return;
+        }
+        // A library selection can recover the original native upload, even
+        // after a receipt interruption. Retire only that exact saved identity.
+        const pending = readPendingUpload(identity.workspaceId, pageId);
+        const material = result.material;
+        if (pending && material.source === 'user_upload' && material.pageId === pageId
+          && material.id === pending.id && material.sha256 === pending.sha256 && material.bytes === pending.bytes) {
+          clearPendingUpload(identity.workspaceId, pageId, pending.id);
+          refreshPending();
+        }
+      }
     }, false, true);
   }
 
@@ -205,7 +248,17 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
     }
   }, [preview]);
 
-  const disabled = busy || stale;
+  useEffect(() => { refreshPending(); }, [pasteBusy]);
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key.includes('.pending-upload.')) {
+        setPending(readPendingUpload(identity.workspaceId, pageId));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [identity.workspaceId, pageId]);
+  const disabled = busy || stale || pasteBusy;
   const directory = listing?.path ?? '';
   return <Dialog title={t('library.title')} onClose={close} className="materials-dialog">
     <div className="material-body">
@@ -216,8 +269,11 @@ export function MaterialsDialog({ identity, pageId, selectedIds, close, add }: {
       <input ref={input} id={inputId} type="file" multiple accept={UPLOAD_ACCEPT} disabled={disabled}
         aria-describedby={`${inputId}-hint${error ? ` ${inputId}-error` : ''}`}
         onChange={event => { setSelected(Array.from(event.target.files ?? [])); uploadId.current = crypto.randomUUID().replaceAll('-', ''); setPreview(null); setError(''); setNotice(''); }} />
+      {pending ? <p className="material-hint" role="status">{t('library.pendingUpload', { name: pending.name })}{' '}{!pendingUploadIsDurable(identity.workspaceId, pageId, pending.id) ? t('library.uploadUnconfirmed') + ' ' : ''}<button type="button" className="text-button" disabled={disabled} onClick={() => { void withUploadLock(identity.workspaceId, pageId, async () => {
+        clearPendingUpload(identity.workspaceId, pageId, pending.id); refreshPending();
+      }).then(acquired => { if (!acquired) setError(t('composer.attachBusy')); }).catch(problem => setError(errorText(problem))); }}>{t('library.pendingDiscard')}</button></p> : null}
       {selected.length ? <p className="material-selected">{selected.map(file => `${file.name} (${file.size.toLocaleString()} ${t('library.bytes')})`).join(' · ')}</p> : null}
-      <button className="secondary-button" type="submit" disabled={disabled || !selected.length}>{selected.length > 1 ? t('library.uploadBatch', { count: selected.length }) : t('library.upload')}</button>
+      <button className="secondary-button" type="submit" disabled={disabled || !selected.length}>{pending ? t('library.pendingRetry') : selected.length > 1 ? t('library.uploadBatch', { count: selected.length }) : t('library.upload')}</button>
     </form>
     {error ? <p className="form-error" id={`${inputId}-error`} role="alert">{error}</p> : null}
     {stale ? <button className="secondary-button" onClick={() => window.location.reload()}>{t('library.reload')}</button> : null}

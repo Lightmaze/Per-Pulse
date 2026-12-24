@@ -7255,6 +7255,29 @@ class Storage:
         return json.loads(row[0]) if row else None
 
     @_locked
+    def find_page_upload_intent(self, world_id: str, page_id: str, path: str) -> dict | None:
+        """Resolve a unique reserved destination in this Work's pending uploads.
+
+        The indexed component prefix excludes unrelated World state and all
+        confirmed material history. A filename need not encode the receipt ID.
+        """
+        prefix = self._page_upload_key(world_id, "")
+        rows = self._conn.execute(
+            "SELECT component, state FROM component_state "
+            "WHERE component >= ? AND component < ? "
+            "AND json_extract(state, '$.pageId') = ? "
+            "AND json_extract(state, '$.path') = ? LIMIT 2",
+            (prefix, prefix + "\uffff", page_id, path),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        component, state = rows[0]
+        record = json.loads(state)
+        if component != self._page_upload_key(world_id, record["id"]):
+            return None
+        return record
+
+    @_locked
     def prepare_page_upload(self, world_id: str, record: dict) -> None:
         """Bind a validated upload destination before its create-only effect."""
         self._assert_runtime_publication()
@@ -7338,6 +7361,38 @@ class Storage:
             (component, json.dumps(state), _ts(_now())),
         )
         self._conn.commit()
+
+    @_locked
+    def collaborator_feedback_states(
+        self, owner_id: str, work_id: str | None, expert_id: str | None, *, limit: int,
+    ) -> list[str]:
+        """Read the recent applicable journal window without scanning other Works."""
+        owner = "CASE WHEN json_valid(state) THEN json_extract(state,'$.source.owner_id') END"
+        expert = "CASE WHEN json_valid(state) THEN json_extract(state,'$.source.expert_id') END"
+        work = "CASE WHEN json_valid(state) THEN json_extract(state,'$.source.work_id') END"
+        scope = "CASE WHEN json_valid(state) THEN json_extract(state,'$.current.scope') END"
+        active = "CASE WHEN json_valid(state) THEN json_extract(state,'$.current.withdrawn') END=0"
+        base = f"component GLOB 'collaborator-feedback-v1:*' AND {active} AND {owner}=?"
+        order = "ORDER BY updated_at DESC,component LIMIT ?"
+        if expert_id is None:
+            # A broad operator inspection is not the ordinary consultation path.
+            sql = (f"SELECT state FROM component_state WHERE {base} "
+                   f"AND ({scope}='collaborator' OR {work}=?) {order}")
+            params = (owner_id, work_id, limit)
+        else:
+            base += f" AND {expert}=?"
+            # The two disjoint ranges each need at most the final window size.
+            # Keep the original tie break and include legacy NULL scopes for
+            # their own Work, but never count a collaborator note twice.
+            sql = f"""SELECT state FROM (
+                SELECT * FROM (SELECT state,updated_at,component FROM component_state
+                    WHERE {base} AND {scope}='collaborator' {order})
+                UNION ALL
+                SELECT * FROM (SELECT state,updated_at,component FROM component_state
+                    WHERE {base} AND {scope} IS NOT 'collaborator' AND {work}=? {order})
+            ) {order}"""
+            params = (owner_id, expert_id, limit, owner_id, expert_id, work_id, limit, limit)
+        return [row[0] for row in self._conn.execute(sql, params)]
 
     @_locked
     def load_component_state(self, component: str) -> dict | None:

@@ -4,6 +4,7 @@ import { isSupportedUpload, uploadLimit } from './uploadLimits';
 import { messageBody } from './messageBody';
 import { retryMessageInput } from './retryMessage';
 import { reserveHandoff, confirmHandoff } from './handoffReceipt';
+import { reserveUpload, clearPendingUpload, readPendingUpload, withUploadLock, pendingUploadIsDurable } from './pendingUpload';
 import { parseTickCommand } from './tickCommand';
 import { useLanguage } from './i18n';
 import { useWorkspace } from './useWorkspace';
@@ -134,7 +135,7 @@ export default function App() {
     setModal(null);
   };
   const persistDraft = useCallback((pageId: string, next: Draft) => {
-    if (!workspaceId) return;
+    if (!workspaceId) return false;
     const saved = saveDraft(workspaceId, pageId, next);
     const key = `${workspaceId}/${pageId}`;
     setDraftSaveFailures(previous => {
@@ -144,9 +145,10 @@ export default function App() {
       else updated[key] = true;
       return updated;
     });
+    return saved;
   }, [workspaceId]);
   const changeDraft = useCallback((next: Draft) => {
-    if (!workspaceId) return;
+    if (!workspaceId) return false;
     interacted.current = `${workspaceId}-${route.id}-${route.serial}`;
     const previous = draftsRef.current[draftKey] ?? readDraft(workspaceId, route.id);
     // An edited message is a new user intent, not a retry of an uncertain send.
@@ -157,7 +159,7 @@ export default function App() {
     const updated = { ...draftsRef.current, [draftKey]: changed };
     draftsRef.current = updated;
     setDrafts(updated);
-    persistDraft(route.id, changed);
+    return persistDraft(route.id, changed);
   }, [route.id, route.serial, workspaceId, draftKey, persistDraft]);
 
   const pasteFiles = async (selected: File[]) => {
@@ -172,7 +174,7 @@ export default function App() {
       return;
     }
     const before = readCurrentDraft(worldId, pageId, draftsRef.current[key] ?? EMPTY_DRAFT);
-    if ((before.materials?.length ?? 0) >= 5) {
+    if ((before.materials?.length ?? 0) >= 5 && !readPendingUpload(worldId, pageId)) {
       setToast(t('materials.selectionFull'));
       return;
     }
@@ -183,59 +185,68 @@ export default function App() {
     let stoppedReason = '';
     const isOriginVisible = () => currentPage.current === pageId && currentRouteSerial.current === serial;
     try {
-      // A batch is deliberately sequential: each native receipt is verified
-      // and added to the original page's unsent draft before the next upload.
-      // Stop at the first failure; do not lose successfully attached sources.
-      for (const inputFile of selected) {
-        if (!isSupportedUpload(inputFile)) { stoppedReason = t('library.textOnly'); break; }
-        const extension = inputFile.type === 'image/png' ? 'png'
-          : inputFile.type === 'image/jpeg' ? 'jpg' : '';
-        const name = extension && !/\.(png|jpe?g)$/i.test(inputFile.name)
-          ? `Pasted image.${extension}` : inputFile.name;
-        const file = name === inputFile.name ? inputFile
-          : new File([inputFile], name, { type: inputFile.type });
-        if (!file.size) { stoppedReason = t('library.emptyFile'); break; }
-        if (file.size > uploadLimit(name)) { stoppedReason = t('library.tooLarge'); break; }
-        const current = readCurrentDraft(worldId, pageId, draftsRef.current[key] ?? EMPTY_DRAFT);
-        if ((current.materials?.length ?? 0) >= 5) {
-          stoppedReason = t('materials.selectionFull');
-          break;
+      const acquired = await withUploadLock(worldId, pageId, async () => {
+        // A batch is deliberately sequential: each native receipt is verified
+        // and added to the original page's unsent draft before the next upload.
+        // Stop at the first failure; do not lose successfully attached sources.
+        for (const inputFile of selected) {
+          if (!isSupportedUpload(inputFile)) { stoppedReason = t('library.textOnly'); break; }
+          const extension = inputFile.type === 'image/png' ? 'png'
+            : inputFile.type === 'image/jpeg' ? 'jpg' : '';
+          const name = extension && !/\.(png|jpe?g)$/i.test(inputFile.name)
+            ? `Pasted image.${extension}` : inputFile.name;
+          const file = name === inputFile.name ? inputFile
+            : new File([inputFile], name, { type: inputFile.type });
+          if (!file.size) { stoppedReason = t('library.emptyFile'); break; }
+          if (file.size > uploadLimit(name)) { stoppedReason = t('library.tooLarge'); break; }
+          const current = readCurrentDraft(worldId, pageId, draftsRef.current[key] ?? EMPTY_DRAFT);
+          if ((current.materials?.length ?? 0) >= 5 && !current.materials?.some(item => item.id === readPendingUpload(worldId, pageId)?.id)) {
+            stoppedReason = t('materials.selectionFull');
+            break;
+          }
+          const pending = await reserveUpload(worldId, pageId, file);
+          if (!pending) { stoppedReason = t('library.pendingDifferent'); break; }
+          const uploadId = pending.id;
+          if (latestBootstrap.current?.workspaceId !== worldId || latestBootstrap.current.serviceInstanceId !== identity.serviceInstanceId) return;
+          const response = await api.uploadMaterial(pageId, identity, uploadId, file);
+          if (response.workspaceId !== worldId || response.serviceInstanceId !== identity.serviceInstanceId
+              || response.material.pageId !== pageId || response.material.id !== uploadId) {
+            throw new Error(t('library.referenceUnconfirmed'));
+          }
+          // A late result may update the originating Work but must never attach
+          // to a replacement World or steal focus from another page.
+          if (latestBootstrap.current?.workspaceId !== worldId
+              || latestBootstrap.current.serviceInstanceId !== identity.serviceInstanceId) return;
+          const latest = readCurrentDraft(worldId, pageId, draftsRef.current[key] ?? EMPTY_DRAFT);
+          const alreadyAttached = latest.materials?.some(item => item.id === uploadId);
+          if ((latest.materials?.length ?? 0) >= 5 && !alreadyAttached) {
+            stoppedReason = t('composer.pastedImageSaved');
+            break;
+          }
+          const next: Draft = alreadyAttached ? latest : { ...latest, pendingSend: undefined, materials: [
+            ...(latest.materials ?? []), { id: response.material.id, name: response.material.name },
+          ] };
+          const updated = { ...draftsRef.current, [key]: next };
+          draftsRef.current = updated;
+          setDrafts(updated);
+          if (!persistDraft(pageId, next)) { stoppedReason = t('library.pendingDraft'); break; }
+          clearPendingUpload(worldId, pageId, uploadId);
+          attached++;
         }
-        const uploadId = crypto.randomUUID().replace(/-/g, '');
-        const response = await api.uploadMaterial(pageId, identity, uploadId, file);
-        if (response.workspaceId !== worldId || response.serviceInstanceId !== identity.serviceInstanceId
-            || response.material.pageId !== pageId || response.material.id !== uploadId) {
-          throw new Error(t('library.referenceUnconfirmed'));
+        if (isOriginVisible()) {
+          setToast(stoppedReason ? attached
+            ? t('composer.filesPartial', { count: String(attached), reason: stoppedReason })
+            : stoppedReason
+            : t('composer.filesReady', { count: String(attached) }));
         }
-        // A late result may update the originating Work but must never attach
-        // to a replacement World or steal focus from another page.
-        if (latestBootstrap.current?.workspaceId !== worldId
-            || latestBootstrap.current.serviceInstanceId !== identity.serviceInstanceId) return;
-        const latest = readCurrentDraft(worldId, pageId, draftsRef.current[key] ?? EMPTY_DRAFT);
-        if ((latest.materials?.length ?? 0) >= 5) {
-          stoppedReason = t('composer.pastedImageSaved');
-          break;
-        }
-        const next: Draft = { ...latest, pendingSend: undefined, materials: [
-          ...(latest.materials ?? []), { id: response.material.id, name: response.material.name },
-        ] };
-        const updated = { ...draftsRef.current, [key]: next };
-        draftsRef.current = updated;
-        setDrafts(updated);
-        persistDraft(pageId, next);
-        attached++;
-      }
-      if (isOriginVisible()) {
-        setToast(stoppedReason ? attached
-          ? t('composer.filesPartial', { count: String(attached), reason: stoppedReason })
-          : stoppedReason
-          : t('composer.filesReady', { count: String(attached) }));
-      }
+      });
+      if (!acquired && isOriginVisible()) setToast(t('composer.attachBusy'));
     } catch (problem) {
       if (isOriginVisible()) {
         const reason = problem instanceof ApiError
           && (problem.code === 'network_error' || problem.code === 'material_upload_unconfirmed')
-          ? t('library.uploadUnconfirmed') : errorText(problem);
+          ? (pendingUploadIsDurable(worldId, pageId, readPendingUpload(worldId, pageId)?.id ?? '')
+            ? t('library.pendingUnconfirmed') : t('library.uploadUnconfirmed')) : errorText(problem);
         setToast(attached
           ? t('composer.filesPartial', { count: String(attached), reason })
           : reason);
@@ -972,16 +983,18 @@ export default function App() {
     {modal?.kind === 'history' ? <HistoryDialog key={`${workspaceId}/${route.id}`} pageId={route.id} beforeMessageId={modal.beforeMessageId} close={closeModal} navigate={navigate} /> : null}
     {modal?.kind === 'message-search' ? <MessageSearchDialog key={`${workspaceId}/${route.id}`} pageId={route.id} close={closeModal} navigate={navigate} /> : null}
     {modal?.kind === 'materials' && modal.materialId && bootstrap && workspaceId ? <MaterialDialog key={`${workspaceId}/${bootstrap.serviceInstanceId}`} identity={bootstrap} pageId={modal.pageId ?? route.id} materialId={modal.materialId} close={closeModal} browse={() => openModal({ kind: 'materials' })} pages={pages} navigate={navigate} /> : null}
-    {modal?.kind === 'materials' && !modal.materialId && bootstrap && workspaceId ? <MaterialsDialog key={`${workspaceId}/${bootstrap.serviceInstanceId}/${route.id}/${route.serial}`} pageId={route.id} identity={bootstrap} selectedIds={draft.materials?.map(item => item.id) ?? []} close={closeModal} add={(material, keepOpen = false) => {
-      if (!composerDialogIsCurrent() || material.pageId !== route.id) return false;
-      const current = draftsRef.current[draftKey] ?? readDraft(workspaceId, route.id);
+    {modal?.kind === 'materials' && !modal.materialId && bootstrap && workspaceId ? <MaterialsDialog key={`${workspaceId}/${bootstrap.serviceInstanceId}/${route.id}/${route.serial}`} pageId={route.id} identity={bootstrap} pasteBusy={pastingPages[draftKey] === true} currentSelectedIds={() =>
+      readCurrentDraft(workspaceId, route.id, draftsRef.current[draftKey] ?? EMPTY_DRAFT).materials?.map(item => item.id) ?? []} close={closeModal} add={(material, keepOpen = false) => {
+      if (!composerDialogIsCurrent() || material.pageId !== route.id) return 'rejected';
+      const current = readCurrentDraft(workspaceId, route.id, draftsRef.current[draftKey] ?? EMPTY_DRAFT);
       const materials = current.materials ?? [];
       if (!materials.some(item => item.id === material.id)) {
-        if (materials.length >= 5) return false;
-        changeDraft({ ...current, materials: [...materials, { id: material.id, name: material.name }] });
+        if (materials.length >= 5) return 'rejected';
       }
-      if (!keepOpen) finishComposerDialog();
-      return true;
+      const next = materials.some(item => item.id === material.id) ? current : { ...current, materials: [...materials, { id: material.id, name: material.name }] };
+      const saved = changeDraft(next);
+      if (!keepOpen && saved) finishComposerDialog();
+      return saved ? 'saved' : 'unsaved';
     }} /> : null}
   </div>;
 }

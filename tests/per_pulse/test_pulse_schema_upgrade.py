@@ -2,6 +2,7 @@
 
 Copyright 2026 Lightmaze Contributors. Licensed under Apache-2.0.
 """
+import json
 import sqlite3
 
 import pytest
@@ -41,7 +42,7 @@ def test_upgrade_preserves_history_and_uses_bounded_query_paths(tmp_path, old_ve
         obsolete = ((NEW_INDEXES if old_version == 7 else ())
                     + ((WINDOW_INDEX, QUEUE_INDEX) if old_version < 9 else ())
                     + ((MESSAGE_INDEX,) if old_version < 10 else ())
-                    + ("idx_native_team_origin",))
+                    + ("idx_native_team_origin",) + FEEDBACK_INDEXES)
         for name in obsolete:
             previous.execute(f"DROP INDEX {name}")
         previous.execute("DROP TABLE local_notices")
@@ -51,8 +52,8 @@ def test_upgrade_preserves_history_and_uses_bounded_query_paths(tmp_path, old_ve
     try:
         migration = reopened.schema_migration_result
         assert migration.from_version == old_version
-        assert migration.to_version == 13
-        assert migration.applied_versions == tuple(range(old_version + 1, 14))
+        assert migration.to_version == 14
+        assert migration.applied_versions == tuple(range(old_version + 1, 15))
         assert migration.backup_path is not None
         with sqlite3.connect(migration.backup_path) as backup:
             assert backup.execute("PRAGMA user_version").fetchone()[0] == old_version
@@ -104,5 +105,134 @@ def test_upgrade_preserves_history_and_uses_bounded_query_paths(tmp_path, old_ve
     try:
         assert final.schema_migration_result.applied_versions == ()
         assert final.schema_migration_result.backup_path is None
+    finally:
+        final.close()
+
+FEEDBACK_INDEXES = (
+    "idx_collaborator_feedback_global",
+    "idx_collaborator_feedback_work",
+)
+
+
+def _legacy_feedback_window(conn, owner, work, expert, limit=129):
+    clauses = [
+        "component GLOB ?",
+        "json_extract(state,'$.source.owner_id')=?",
+        "json_extract(state,'$.current.withdrawn')=0",
+    ]
+    params = ["collaborator-feedback-v1:*", owner]
+    if expert is not None:
+        clauses.append("json_extract(state,'$.source.expert_id')=?")
+        params.append(expert)
+    clauses.append(
+        "(json_extract(state,'$.current.scope')='collaborator' "
+        "OR json_extract(state,'$.source.work_id')=?)"
+    )
+    return [row[0] for row in conn.execute(
+        "SELECT state FROM component_state WHERE " + " AND ".join(clauses)
+        + " ORDER BY updated_at DESC,component LIMIT ?", (*params, work, limit),
+    )]
+
+
+def test_feedback_window_upgrade_preserves_revisions_and_scope(tmp_path):
+    """A long-lived World can reopen, change guidance and keep the same sources."""
+    path = tmp_path / "world.db"
+    original = Storage(path)
+    original.close()
+    prefix = "collaborator-feedback-v1:"
+    records = []
+    for i in range(1800):
+        source = {
+            "owner_id": "other" if i % 11 == 0 else "owner",
+            "expert_id": "other" if i % 13 == 0 else "expert",
+            "work_id": "target" if i % 3 == 0 else "elsewhere",
+            "record_id": f"contribution-{i}",
+        }
+        current = {
+            "scope": "collaborator" if i % 2 == 0 else "work",
+            "withdrawn": i % 17 == 0,
+            "content": f"Retained note {i}",
+            "revision": 1,
+        }
+        if i % 19 == 0:
+            current.pop("scope")
+        entry = {"source": source, "current": current, "history": [current], "revision": 1}
+        records.append((prefix + f"{i:08d}", json.dumps(entry), f"{i // 5:08d}"))
+    with sqlite3.connect(path) as previous:
+        for name in FEEDBACK_INDEXES:
+            previous.execute(f"DROP INDEX {name}")
+        previous.execute("DELETE FROM schema_migrations WHERE version = 14")
+        previous.execute("PRAGMA user_version = 13")
+        previous.executemany("INSERT INTO component_state VALUES (?, ?, ?)", records)
+        previous.execute(
+            "INSERT INTO component_state VALUES ('legacy-unrelated', 'not JSON', '0')"
+        )
+        before = previous.execute(
+            "SELECT * FROM component_state ORDER BY component"
+        ).fetchall()
+        expected = _legacy_feedback_window(previous, "owner", "target", "expert")
+        assert len(expected) == 129
+
+    def verify_windows(storage):
+        for owner in ("owner", "other", "missing"):
+            for work in ("target", "elsewhere", None, "missing"):
+                for expert in ("expert", "other", None, "missing"):
+                    for limit in (4, 129):
+                        assert storage.collaborator_feedback_states(
+                            owner, work, expert, limit=limit,
+                        ) == _legacy_feedback_window(
+                            storage._conn, owner, work, expert, limit,
+                        )
+
+    reopened = Storage(path)
+    try:
+        migration = reopened.schema_migration_result
+        assert (migration.from_version, migration.to_version) == (13, 14)
+        assert migration.applied_versions == (14,)
+        assert migration.backup_path is not None
+        with sqlite3.connect(migration.backup_path) as backup:
+            assert backup.execute("PRAGMA user_version").fetchone()[0] == 13
+            assert backup.execute(
+                "SELECT * FROM component_state ORDER BY component"
+            ).fetchall() == before
+        assert reopened._conn.execute(
+            "SELECT * FROM component_state ORDER BY component"
+        ).fetchall() == before
+        verify_windows(reopened)
+        traces = []
+        reopened._conn.set_trace_callback(traces.append)
+        try:
+            assert reopened.collaborator_feedback_states(
+                "owner", "target", "expert", limit=129,
+            ) == expected
+        finally:
+            reopened._conn.set_trace_callback(None)
+        plan = reopened._conn.execute("EXPLAIN QUERY PLAN " + traces[-1]).fetchall()
+        assert all(any(name in row[-1] for row in plan) for name in FEEDBACK_INDEXES)
+        # Model an already recorded withdrawal and scope revision on the
+        # existing journal rows, including their retained revision histories.
+        for offset, state in enumerate(expected[:2]):
+            entry = json.loads(state)
+            revised = {**entry["current"], "revision": 2, "scope": "work",
+                       "withdrawn": offset == 0}
+            entry["current"] = revised
+            entry["revision"] = 2
+            entry["history"].append(revised)
+            key = prefix + f'{int(entry["source"]["record_id"].split("-")[-1]):08d}'
+            reopened._conn.execute(
+                "UPDATE component_state SET state=?,updated_at=? WHERE component=?",
+                (json.dumps(entry), "99999999", key),
+            )
+        reopened._conn.commit()
+        verify_windows(reopened)
+    finally:
+        reopened.close()
+
+    final = Storage(path)
+    try:
+        assert final.schema_migration_result.applied_versions == ()
+        assert final.schema_migration_result.backup_path is None
+        verify_windows(final)
+        assert final._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         final.close()

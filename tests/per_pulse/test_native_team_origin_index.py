@@ -89,11 +89,13 @@ def test_precise_origin_preserves_order_limits_and_generic_listing(tmp_path):
 
 
 def as_version_11(path):
-    # Reconstruct v11's exact schema from the populated real World: v12 only
-    # adds this index; remove the later empty experience tables as well.
+    # Reconstruct v11's schema from the populated real World: remove the
+    # v12 origin index, v13 experience tables and v14 feedback indexes.
     # No business row is rewritten.
     with sqlite3.connect(path) as connection:
         connection.execute(f"DROP INDEX IF EXISTS {INDEX}")
+        connection.execute("DROP INDEX idx_collaborator_feedback_global")
+        connection.execute("DROP INDEX idx_collaborator_feedback_work")
         for table in ("posture_experience_feedback", "posture_experience_revisions", "posture_experiences", "posture_journals"):
             connection.execute(f"DROP TABLE IF EXISTS {table}")
         connection.execute("DELETE FROM schema_migrations WHERE version > 11")
@@ -118,10 +120,14 @@ def test_v11_migration_keeps_invalid_json_and_valid_outbox_bytes(tmp_path):
     migrated = Storage(path)
     try:
         receipt = migrated.schema_migration_result
-        assert (receipt.from_version, receipt.to_version, receipt.applied_versions) == (11, 13, (12, 13))
+        assert (receipt.from_version, receipt.to_version, receipt.applied_versions) == (11, 14, (12, 13, 14))
         assert receipt.backup_path is not None
         with sqlite3.connect(receipt.backup_path) as backup:
             assert backup.execute("PRAGMA user_version").fetchone()[0] == 11
+            assert backup.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND name GLOB 'idx_collaborator_feedback_*'"
+            ).fetchall() == []
             assert backup.execute("SELECT * FROM component_state ORDER BY component").fetchall() == before
             assert backup.execute("PRAGMA quick_check").fetchall() == [("ok",)]
         assert migrated._conn.execute("SELECT * FROM component_state ORDER BY component").fetchall() == before
@@ -207,7 +213,7 @@ def test_native_origin_survives_upgrade_image_restore_and_rejects_unverified_rec
         try:
             assert runtime.world_id == retained_world
             migration = runtime.storage.schema_migration_result
-            assert migration.applied_versions == (12, 13)
+            assert migration.applied_versions == (12, 13, 14)
             assert runtime.storage._conn.execute("SELECT * FROM causal_events ORDER BY seq").fetchall() == causal_rows
             assert runtime.storage._conn.execute("SELECT * FROM harness_turns ORDER BY id").fetchall() == turn_rows
             assert runtime.storage.load_component_state(key) == record
