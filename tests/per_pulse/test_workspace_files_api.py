@@ -435,3 +435,59 @@ def test_directory_cursor_continues_after_bounded_scan_of_protected_entries(tmp_
                              params={"path": "visible.txt"}, headers=identity)
         assert preview.status_code == 200, preview.text
         assert preview.json()["content"] == "Can be reached"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Deep fixture uses POSIX path lengths")
+def test_long_unicode_directory_cursor_survives_world_restart(tmp_path):
+    path = "/".join(["資料" * 35] * 11)
+    with _client(tmp_path) as client:
+        identity = _identity(client)
+        root = tmp_path / "workspace" / path
+        root.mkdir(parents=True)
+        for index in range(205):
+            (root / f"source-{index:03d}.txt").write_text(f"Original {index}", encoding="utf-8")
+        response = client.get("/api/workspace/files", params={"path": path}, headers=identity)
+        assert response.status_code == 200, response.text
+        first = response.json()
+        assert len(first["entries"]) == 200
+        cursor = first["nextCursor"]
+        assert cursor and len(cursor) <= 4096
+
+    with _client(tmp_path) as client:
+        identity = _identity(client)
+        response = client.get("/api/workspace/files", params={"path": path, "cursor": cursor},
+                              headers=identity)
+        assert response.status_code == 200, response.text
+        last = response.json()
+        assert not last["nextCursor"]
+        names = [row["name"] for row in first["entries"] + last["entries"]]
+        assert len(names) == len(set(names)) == 205
+        assert set(names) == {f"source-{index:03d}.txt" for index in range(205)}
+        row = last["entries"][0]
+        preview = client.get("/api/workspace/files/content", params={"path": row["path"]},
+                             headers=identity)
+        assert preview.status_code == 200, preview.text
+        data = (tmp_path / "workspace" / row["path"]).read_bytes()
+        assert preview.json()["sha256"] == hashlib.sha256(data).hexdigest()
+        assert preview.json()["content"] == data.decode("utf-8")
+        other = client.get("/api/workspace/files", params={"path": "", "cursor": cursor},
+                           headers=identity)
+        assert other.status_code == 400
+        assert other.json()["error"]["code"] == "invalid_directory_cursor"
+
+
+def test_long_cursor_preserves_anchor_and_legacy_format():
+    from pulse_system.product.files import FileAccessError, _page_cursor, _page_start
+
+    path = "/".join(["資料" * 35] * 11)
+    revision = [1, 2, 3, 4]
+    cursor = _page_cursor(path, 32, revision, "source.txt")
+    assert len(cursor) <= 4096
+    assert _page_start(cursor, path, revision) == (32, None, False)
+    assert _page_start(cursor, path, [1, 2, 3, 5]) == (0, "source.txt", True)
+    with pytest.raises(FileAccessError, match="invalid_directory_cursor"):
+        _page_start(cursor, path + "/other", revision)
+    hidden_page = _page_cursor(path, 32, revision, None)
+    assert _page_start(hidden_page, path, [1, 2, 3, 5]) == (0, None, True)
+    legacy = _page_cursor("short", 32, revision, "source.txt")
+    assert _page_start(legacy, "short", revision) == (32, None, False)

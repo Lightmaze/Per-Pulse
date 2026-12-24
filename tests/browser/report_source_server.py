@@ -42,6 +42,10 @@ REVISION_NOTE = "For interoperability planning, retain a hypothesis explicitly a
 REVISION_ADVICE = "Use candidate 2 as an interoperability hypothesis, not an established release result."
 REVISION_LINE = "Provisional candidate 2: interoperability proposal for testing."
 REVISION_RESULT = "Completed the revised planning file."
+BATCH_SOURCE_TASK = "Check the original report before preparing an attributed notice. [Authored fixture request]"
+BATCH_FALSE_NOTE = "The predecided notice used the original report."
+BATCH_TRUE_NOTE = "Completed the notice after reading the original report."
+BATCH_RESULT = "The corrected attributed notice is ready."
 requests = []
 file_actions = {}
 revision_checkpoints = set()
@@ -91,6 +95,61 @@ def factory(scope):
         current = max(i for i, row in enumerate(messages) if row["role"] == "user")
         task = messages[current]["content"]
         results = [json.loads(row["content"]) for row in messages[current + 1:] if row["role"] == "tool"]
+        # Deliberately issue a read and an independent write in one decision.
+        # A serialized tool batch must not make that write source-attributed.
+        if scope.context_id.startswith("work:") and task == BATCH_SOURCE_TASK:
+            for index, row in enumerate(results):
+                if index == 4:
+                    assert row["status"] != "succeeded", "The false input claim was accepted"
+                else:
+                    assert row["status"] == "succeeded", row
+            if not results:
+                calls = [("work", {"op": "search", "query": SOURCE_TITLE})]
+            else:
+                original, = (item for item in results[0]["output"]["works"]
+                             if item["title"] == SOURCE_TITLE)
+                if len(results) == 1:
+                    calls = [("work", {"op": "inspect", "work_id": original["id"],
+                                       "include_files": True})]
+                else:
+                    selected, = (item for item in results[1]["output"]["completed_files"]
+                                 if item["path"] == "report-delivery.md")
+                    assert selected["source_work_id"] == original["id"]
+                    read = ("read_file", {"path": selected["path"],
+                                          "expected_digest": selected["sha256"]})
+                    claim = {"op": "report", "kind": "result",
+                             "input_file_work_id": original["id"],
+                             "input_file_artifact_id": selected["artifact_id"]}
+                    if len(results) == 2:
+                        calls = [read, ("mutate_file", {"path": "predecided-notice.md",
+                            "expected_digest": None, "content": "Unverified draft.\n"})]
+                    elif len(results) == 4:
+                        assert FILE_TEXT.strip() in results[2]["output"]["content"]
+                        calls = [("work", {**claim, "artifact_path": "predecided-notice.md",
+                                          "note": BATCH_FALSE_NOTE})]
+                    elif len(results) == 5:
+                        calls = [read]
+                    elif len(results) == 6:
+                        finding = results[5]["output"]["content"].strip().splitlines()[-1]
+                        assert finding == FILE_TEXT.strip().splitlines()[-1]
+                        calls = [("mutate_file", {"path": "verified-notice.md",
+                            "expected_digest": None, "content": "# Verified notice\n\n" + finding + "\n"})]
+                    elif len(results) == 7:
+                        calls = [("work", {**claim, "artifact_path": "verified-notice.md",
+                                          "note": BATCH_TRUE_NOTE})]
+                    else:
+                        assert len(results) == 8, results
+                        calls = []
+            if calls:
+                delta = {"tool_calls": [{"index": index, "id": f"batch-source-{len(results)}-{index}",
+                    "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+                    for index, (name, arguments) in enumerate(calls)]}
+                reason = "tool_calls"
+            else:
+                delta, reason = {"content": BATCH_RESULT}, "stop"
+            payload = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                content="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n")
         # Exercise the attachment sent by Home, not a path remembered from the
         # source Work or a synthetic copy of its contents.
         if "Build a new brief from this selected report." in task:

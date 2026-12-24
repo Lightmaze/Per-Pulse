@@ -278,6 +278,82 @@ try {
   await wait(async () => (await view('home')).messages.at(-1).sourceMessageId === fileOnly.id, 'file-only return');
   checks.push('restart without a provider preserves a file-only draft; it can be sent and brought Home without inventing user text');
 
+  // The same person can recover a late source from a deep Unicode archive
+  // in a later Work, without a provider or a duplicate upload.
+  const levels = Array.from({ length: 11 }, (_, index) =>
+    '資料'.repeat(34) + String(index).padStart(2, '0'));
+  const archive = join(directory, 'workspace', ...levels);
+  await mkdir(archive, { recursive: true });
+  const names = Array.from({ length: 205 }, (_, index) =>
+    'archive-' + String(index).padStart(3, '0') + '.txt');
+  const archiveText = name => 'Original archive note: ' + name + '\n';
+  for (const name of names) await writeFile(join(archive, name), archiveText(name));
+
+  await page.getByRole('button', { name: 'Create a page', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Page name', exact: true }).fill('Archived source review');
+  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true }).fill('Find an original archived note.');
+  await page.getByRole('button', { name: 'Create page', exact: true }).click();
+  await page.getByRole('heading', { name: 'Archived source review', exact: true }).waitFor();
+  const archiveWork = new URL(page.url()).pathname.split('/').pop();
+  const archiveDraft = 'Keep this original note for later reading.';
+  const archiveInput = page.locator('.composer textarea');
+  await archiveInput.fill(archiveDraft);
+  await attach();
+  for (const level of levels) {
+    await dialog().locator('.material-list').getByRole('button', { name: level + '/', exact: true }).click();
+  }
+  const list = dialog().locator('.material-list button');
+  const moreArchive = dialog().getByRole('button', { name: 'Load more files', exact: true });
+  await moreArchive.waitFor();
+  const firstArchive = await list.allTextContents();
+  assert.equal(firstArchive.length, 200);
+  const lateName = names.find(name => !firstArchive.some(label => label.includes(name)));
+  assert.ok(lateName, 'The selected source must be outside the first directory page');
+  const continuation = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/workspace/files' && url.searchParams.has('cursor');
+  });
+  await moreArchive.click();
+  assert.equal((await continuation).status(), 200);
+  await wait(async () => (await list.count()) === names.length && !(await moreArchive.count()), 'complete archive listing');
+  const allArchive = await list.allTextContents();
+  for (const name of names) assert.equal(allArchive.filter(label => label.includes(name)).length, 1);
+  await list.filter({ hasText: lateName }).click();
+  await dialog().locator('.material-preview > h3').filter({ hasText: lateName }).waitFor();
+  assert.equal(await dialog().locator('.material-preview pre').textContent(), archiveText(lateName));
+  await addToDraft();
+  await page.getByRole('button', { name: 'Remove ' + lateName + ' from this message', exact: true }).waitFor();
+  assert.equal(await archiveInput.inputValue(), archiveDraft);
+  const archiveMaterial = (await data('/api/pages/' + archiveWork + '/materials')).materials[0];
+  assert.equal(archiveMaterial.path, [...levels, lateName].join('/'));
+  assert.equal(archiveMaterial.sha256, createHash('sha256').update(archiveText(lateName)).digest('hex'));
+
+  await stop(server); server = start(true);
+  await wait(async () => (await fetch(base + '/api/health')).ok, 'archive World restart');
+  await page.reload();
+  await page.getByRole('button', { name: 'Remove ' + lateName + ' from this message', exact: true }).waitFor();
+  assert.equal(await archiveInput.inputValue(), archiveDraft);
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await wait(async () => (await view(archiveWork)).messages.some(m =>
+    m.materials?.some(item => item.id === archiveMaterial.id)), 'original archive receipt sent');
+  const archiveMessage = (await view(archiveWork)).messages.find(m =>
+    m.materials?.some(item => item.id === archiveMaterial.id));
+  await page.locator('[data-message-id="' + archiveMessage.id + '"]').getByRole('button', { name: 'Bring to Home', exact: true }).click();
+  await bring.getByRole('button', { name: 'Bring to Home', exact: true }).click();
+  await wait(async () => (await view('home')).messages.some(m => m.sourceMessageId === archiveMessage.id), 'archive source returned Home');
+  const archiveHome = (await view('home')).messages.find(m => m.sourceMessageId === archiveMessage.id);
+  assert.deepEqual(archiveHome.materials, [archiveMaterial]);
+  await page.locator('[data-message-id="' + archiveHome.id + '"]').getByRole('button', { name: lateName, exact: true }).click();
+  await dialog().getByRole('region', { name: 'Source file preview', exact: true }).waitFor();
+  const archiveSaved = page.waitForEvent('download');
+  await dialog().getByRole('button', { name: 'Download original', exact: true }).click();
+  const archiveDownload = await archiveSaved;
+  assert.equal(archiveDownload.suggestedFilename(), lateName);
+  assert.deepEqual(await readFile(await archiveDownload.path()), Buffer.from(archiveText(lateName)));
+  await close();
+  assert.deepEqual(await readFile(join(archive, lateName)), Buffer.from(archiveText(lateName)));
+  checks.push('a late source in a deep Unicode archive is found in Chromium, attached without upload, sent after World restart, returned Home and downloaded exactly');
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole('button', { name: 'Toggle navigation', exact: true }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();

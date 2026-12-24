@@ -533,6 +533,59 @@ try {
   await homeComposer.fill(homeDraft);
   checks.push('Home sends the reported artifact as selected material, reads its exact version through reading.open and creates a separate native file from the returned passage');
 
+  // One model decision can request a read and an unrelated write together.
+  // Only a later decision may use the observed source. Keep both real files,
+  // reject the false Home attribution, and deliver the corrected notice.
+  const batchTitle = 'Source decision order Work';
+  await page.getByRole('button', { name: 'Create a page', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Page name', exact: true }).fill(batchTitle);
+  await page.getByRole('textbox', { name: 'Where should we begin?', exact: true })
+    .fill('Check the original report before preparing an attributed notice. [Authored fixture request]');
+  await page.getByRole('button', { name: 'Create page', exact: true }).click();
+  await page.getByRole('heading', { name: batchTitle, exact: true }).waitFor();
+  const batchId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop());
+  await wait(async () => {
+    const snapshot = await view(batchId);
+    return snapshot.page.status === 'idle' &&
+      snapshot.messages.some(row => row.content === 'The corrected attributed notice is ready.') &&
+      (await status()).reports.some(row => row.workId === batchId && row.status === 'delivered');
+  }, 'reject a same-decision source claim and return the corrected notice', 30000);
+  const batchReports = (await status()).reports.filter(row => row.workId === batchId);
+  assert.equal(batchReports.length, 1);
+  const batchReport = batchReports[0];
+  assert.equal(batchReport.origin.note, 'Completed the notice after reading the original report.');
+  assert.equal(batchReport.origin.input_file_source.artifact_id, firstFileAction.id);
+  const batchArtifacts = (await view(batchId)).artifacts;
+  const rejectedFile = batchArtifacts.find(row => row.path === 'predecided-notice.md');
+  const verifiedFile = batchArtifacts.find(row => row.path === 'verified-notice.md');
+  assert.ok(rejectedFile && !rejectedFile.undone && verifiedFile && !verifiedFile.undone);
+  const rejectedBytes = Buffer.from('Unverified draft.\n');
+  const verifiedBytes = Buffer.from('# Verified notice\n\nThis is the completed Work file.\n');
+  assert.deepEqual(await readFile(join(directory, 'workspace', rejectedFile.path)), rejectedBytes);
+  assert.deepEqual(await readFile(join(directory, 'workspace', verifiedFile.path)), verifiedBytes);
+  await page.locator('.main-nav').getByRole('link', { name: 'Home', exact: true }).click();
+  await homeComposer.waitFor();
+  const batchHome = (await view('home')).messages;
+  assert.ok(!batchHome.some(row => row.reportNote === 'The predecided notice used the original report.' ||
+    row.reportedArtifact?.artifactId === rejectedFile.id));
+  const batchProjection = batchHome.find(row => row.id === batchReport.eventId);
+  assert.equal(batchProjection.inputArtifact.artifactId, firstFileAction.id);
+  assert.equal(batchProjection.reportedArtifact.artifactId, verifiedFile.id);
+  assert.equal(batchProjection.reportedArtifact.sha256, createHash('sha256').update(verifiedBytes).digest('hex'));
+  const batchArticle = page.locator(`#message-${batchReport.eventId}`);
+  const batchInput = batchArticle.locator('[aria-label="Verified source file read for this result"]');
+  const batchOutput = batchArticle.locator('[aria-label="File delivered from Work"]');
+  await batchInput.getByRole('button', { name: 'Open verified file' }).click();
+  await batchInput.getByText('This is the completed Work file.', { exact: true }).waitFor();
+  await batchInput.getByRole('button', { name: 'Close file preview' }).click();
+  await batchOutput.getByRole('button', { name: 'Open verified file' }).click();
+  const batchDownload = page.waitForEvent('download');
+  await batchOutput.getByRole('button', { name: 'Download file', exact: true }).click();
+  assert.deepEqual(await readFile(await (await batchDownload).path()), verifiedBytes);
+  await batchOutput.getByRole('button', { name: 'Close file preview' }).click();
+  assert.equal(await homeComposer.inputValue(), homeDraft);
+  checks.push('same-decision read and write cannot claim source attribution; a subsequent read and decision delivers exact corrected bytes without deleting the earlier Work file');
+
   if (screenshots) await page.screenshot({ path: join(screenshots, 'report-source-home-desktop.png') });
 
   restarting = true;
@@ -574,6 +627,23 @@ try {
   await outputCard.getByText('Based on the verified source Work file.', { exact: true }).waitFor();
   await outputCard.getByRole('button', { name: 'Close file preview' }).click();
   checks.push('offline SQLite restart preserves distinct verified input and output previews');
+  const recoveredBatch = (await view('home')).messages;
+  assert.ok(!recoveredBatch.some(row => row.reportNote === 'The predecided notice used the original report.' ||
+    row.reportedArtifact?.artifactId === rejectedFile.id));
+  const recoveredNotice = recoveredBatch.find(row => row.id === batchReport.eventId);
+  assert.equal(recoveredNotice.inputArtifact.artifactId, firstFileAction.id);
+  assert.equal(recoveredNotice.reportedArtifact.artifactId, verifiedFile.id);
+  const retainedDraft = await fetch(base + '/api/pages/' + encodeURIComponent(batchId) +
+    '/artifacts/' + encodeURIComponent(rejectedFile.id) + '/download');
+  assert.ok(retainedDraft.ok);
+  assert.deepEqual(Buffer.from(await retainedDraft.arrayBuffer()), rejectedBytes);
+  await batchOutput.getByRole('button', { name: 'Open verified file' }).click();
+  const recoveredDownload = page.waitForEvent('download');
+  await batchOutput.getByRole('button', { name: 'Download file', exact: true }).click();
+  assert.deepEqual(await readFile(await (await recoveredDownload).path()), verifiedBytes);
+  await batchOutput.getByRole('button', { name: 'Close file preview' }).click();
+  checks.push('offline restart preserves the rejected Work file but never its false Home input claim, and the corrected Home file remains downloadable');
+
   await comparisonArticle.getByRole('button', { name: 'Open verified file' }).click();
   await comparisonArticle.getByText('Verified release evidence: independent installation succeeded.', { exact: true }).waitFor();
   await comparisonArticle.getByRole('button', { name: 'Close file preview' }).click();

@@ -12,6 +12,7 @@ import os
 import statistics
 import time
 
+import httpx
 import pytest
 
 from per_pulse.service import PageService, PulseSettings
@@ -900,6 +901,139 @@ def test_work_reports_original_input_across_committed_succession(
         assert third.artifacts.download(target_id, output["id"])["content"] == (
             b"Enter through the north entrance.\n")
         third.artifacts.undo(target_id, output["id"])
+        home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
+        assert home["reportedArtifact"]["undone"] is True
+        assert home["inputArtifact"]["undone"] is False
+    finally:
+        third.runtime.close()
+
+@pytest.mark.parametrize("freeze_clock", [False, True])
+def test_same_batch_read_is_not_an_input_until_a_later_model_decision(
+        tmp_path, monkeypatch, freeze_clock):
+    """A serially executed tool batch is still one model decision."""
+    class BatchedSourceFixture(WorkFixture):
+        batch = False
+
+        def handler(self, request):
+            if self.batch:
+                body = json.loads(request.content)
+                messages = body["messages"]
+                current = max(i for i, item in enumerate(messages) if item["role"] == "user")
+                if not any(item["role"] == "tool" for item in messages[current + 1:]):
+                    self.requests.append(body)
+                    calls = [{
+                        "index": index, "id": f"fixture-batch-{index}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
+                    } for index, (name, arguments) in enumerate(self.plan)]
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"tool_calls": calls},
+                                      "finish_reason": None}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                    ]
+                    return httpx.Response(
+                        200, headers={"content-type": "text/event-stream"},
+                        content="".join("data: " + json.dumps(chunk) + "\n\n"
+                                        for chunk in chunks) + "data: [DONE]\n\n",
+                    )
+            return super().handler(request)
+
+    fixture = BatchedSourceFixture(monkeypatch.setenv)
+
+    def open_world():
+        return PageService(
+            tmp_path, model_factory=fixture.factory, posture=False,
+            allow_workspace_actions=True, auto_apply_edits=True,
+            pulse=PulseSettings(enabled=False),
+        )
+
+    first = open_world()
+    try:
+        fixture.plan = [("mutate_file", {
+            "path": "batch-source.md", "expected_digest": None,
+            "content": "Verified access: north entrance only.\n",
+        })]
+        source = first.create_page("Original access instructions", "Save the verified access rule.")
+        source_id = source["page"]["id"]
+        _activate(first, source["initialMessageId"])
+        original, = first.artifacts.snapshot(source_id)["artifacts"]
+        read = ("read_file", {"path": original["path"], "expected_digest": original["sha256"]})
+        fixture.plan = [
+            read,
+            ("mutate_file", {"path": "predecided.md", "expected_digest": None,
+                             "content": "Use the south entrance.\n"}),
+        ]
+        fixture.batch = True
+        target = first.create_page("Access notice", "Check the access rule and prepare a notice.")
+        target_id = target["page"]["id"]
+        with monkeypatch.context() as clock:
+            if freeze_clock:
+                instant = session_store.utc_now()
+                clock.setattr(session_store, "utc_now", lambda: instant)
+            _activate(first, target["initialMessageId"])
+        fixture.batch = False
+        assert [outcome["status"] for outcome in fixture.outcomes] == ["succeeded"] * 2
+        assert fixture.outcomes[0]["output"]["content"] == "Verified access: north entrance only.\n"
+        predecided, = first.artifacts.snapshot(target_id)["artifacts"]
+        scope = first.execution._scope(target_id).session_scope()
+        store = first.runtime.kernel_service.store
+        observation, = store.actions_for_session(scope, tool_name="read_file")
+        written, = store.actions_for_session(scope, tool_name="mutate_file")
+        assert observation.result_delivered
+        assert observation.terminal_at <= written.created_at
+        assert not store.delivered_result_precedes_model_call(observation, written)
+    finally:
+        first.runtime.close()
+
+    second = open_world()
+    try:
+        claim = {
+            "op": "report", "kind": "result", "input_file_work_id": source_id,
+            "input_file_artifact_id": original["id"],
+        }
+        fixture.plan = [("work", {**claim, "note": "False batch source.",
+                                  "artifact_path": predecided["path"]})]
+        sent = second.send(target_id, "Return the earlier notice and its claimed source.")
+        _activate(second, sent["messageId"])
+        assert fixture.outcomes[0]["status"] != "succeeded"
+        second.runtime._native_work.drain()
+        assert not any("False batch source." in row["content"]
+                       for row in second.view("home")["messages"])
+        assert second.artifacts.download(target_id, predecided["id"])["content"] == (
+            b"Use the south entrance.\n")
+
+        # A separate decision after observing the material creates a different
+        # finished file. It can be attributed and returned to Home normally.
+        fixture.plan = [
+            read,
+            ("mutate_file", {"path": "verified-notice.md", "expected_digest": None,
+                             "content": "Use the north entrance only.\n"}),
+            ("work", {**claim, "note": "Verified access notice.",
+                      "artifact_path": "verified-notice.md"}),
+        ]
+        sent = second.send(target_id, "Read the original, correct the notice, and return it.")
+        _activate(second, sent["messageId"])
+        assert [outcome["status"] for outcome in fixture.outcomes] == ["succeeded"] * 3
+        second.runtime._native_work.drain()
+        report, = [row for row in second.runtime.storage.native_work_requests(limit=32)
+                   if row["arguments"].get("note") == "Verified access notice."]
+        assert report["status"] == "delivered"
+        output = report["artifact_source"]["artifact_id"]
+        home = next(row for row in second.view("home")["messages"] if row["id"] == report["event_id"])
+        assert home["inputArtifact"]["artifactId"] == original["id"]
+        assert home["reportedArtifact"]["artifactId"] == output
+    finally:
+        second.runtime.close()
+
+    third = open_world()
+    try:
+        home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
+        assert home["inputArtifact"]["artifactId"] == original["id"]
+        assert home["reportedArtifact"]["artifactId"] == output
+        assert third.artifacts.download(source_id, original["id"])["content"] == (
+            b"Verified access: north entrance only.\n")
+        assert third.artifacts.download(target_id, output)["content"] == (
+            b"Use the north entrance only.\n")
+        third.artifacts.undo(target_id, output)
         home = next(row for row in third.view("home")["messages"] if row["id"] == report["event_id"])
         assert home["reportedArtifact"]["undone"] is True
         assert home["inputArtifact"]["undone"] is False
