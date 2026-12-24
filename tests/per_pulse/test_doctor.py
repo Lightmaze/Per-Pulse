@@ -157,3 +157,92 @@ def test_doctor_rejects_credentials_inside_query_even_in_api_key_mode(monkeypatc
     report = read_report(capsys)
     assert report["state"] == "invalid_config"
     assert secret not in json.dumps(report)
+
+
+@pytest.mark.parametrize("bad_endpoint,valid_endpoint,local", [
+    ("https://provider.invalid:abc/v1/chat/completions",
+     "https://provider.invalid/v1/chat/completions", False),
+    ("https://provider.invalid:65536/v1/chat/completions",
+     "https://provider.invalid:443/v1/chat/completions", False),
+    ("https://provider.invalid:0/v1/chat/completions",
+     "https://provider.invalid/v1/chat/completions", False),
+    ("https://provider.invalid /v1/chat/completions",
+     "https://provider.invalid/v1/chat/completions", False),
+    ("https://provider.invalid\n/v1/chat/completions",
+     "https://provider.invalid/v1/chat/completions", False),
+    ("http://127.0.0.1:abc/v1/chat/completions",
+     "http://127.0.0.1:11434/v1/chat/completions", True),
+])
+def test_correct_invalid_endpoint_and_continue_with_the_same_transport(
+    monkeypatch, capsys, bad_endpoint, valid_endpoint, local,
+):
+    import httpx
+    from pulse_harness.adapters.chat_http import (
+        ChatHTTPModelAdapter, model_factory_from_env,
+    )
+    from pulse_harness.core import HarnessScope
+    from pulse_harness.core.provider import ModelDeltaKind, ModelRequest
+
+    sent = []
+    original_send = httpx.Client.send
+
+    def observed_send(self, request, *args, **kwargs):
+        sent.append(request)
+        return original_send(self, request, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "send", observed_send)
+    monkeypatch.setenv("P_PULSE_CHAT_ENDPOINT", bad_endpoint)
+    monkeypatch.setenv("P_PULSE_CHAT_MODEL", "sample-model")
+    monkeypatch.setenv("P_PULSE_API_KEY", "synthetic-key")
+    if local:
+        monkeypatch.setenv("P_PULSE_ALLOW_LOCAL_HTTP", "1")
+        monkeypatch.setenv("P_PULSE_LOCAL_NO_AUTH", "1")
+
+    # Neither doctor nor the production factory may declare the invalid
+    # destination ready. No HTTP request (including retries) is sent.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["doctor", "--json"])
+    assert exc.value.code == 2
+    assert read_report(capsys)["state"] == "invalid_config"
+    with pytest.raises(ValueError):
+        model_factory_from_env()
+    assert not sent
+
+    # The operator fixes the endpoint and can continue immediately. Use the
+    # actual factory configuration and native HTTP adapter with synthetic SSE,
+    # not a second model implementation or a live paid provider.
+    monkeypatch.setenv("P_PULSE_CHAT_ENDPOINT", valid_endpoint)
+    cli.main(["doctor", "--json"])
+    assert read_report(capsys)["state"] == "locally_configured"
+    assert not sent
+
+    scope = HarnessScope("world", "subject", "session", 0, "owner")
+    configured = model_factory_from_env()(scope)
+    try:
+        config = configured.config
+    finally:
+        configured.close()
+
+    def reply(request):
+        assert request.url == httpx.URL(valid_endpoint)
+        assert request.headers.get("Authorization") == (
+            None if local else "Bearer synthetic-key"
+        )
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"},
+            content=(
+                'data: {"choices":[{"index":0,"delta":{"content":"Ready."},"finish_reason":null}]}\n\n'
+                'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                'data: [DONE]\n\n'
+            ),
+        )
+
+    adapter = ChatHTTPModelAdapter(config, transport=httpx.MockTransport(reply))
+    try:
+        events = list(adapter.stream(ModelRequest(
+            scope, ({"role": "user", "content": "Continue the Work."},), (), 0,
+        )))
+        assert events[-1].kind is ModelDeltaKind.DONE
+        assert len(sent) == 1
+    finally:
+        adapter.close()

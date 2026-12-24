@@ -364,6 +364,16 @@ class ChatHTTPConfig:
             raise ValueError("model endpoint requires HTTPS, explicit loopback HTTP, or a private LAN IP")
         if url.username or url.password or url.fragment:
             raise ValueError("model endpoint must not contain credentials or fragment")
+        # Validate the destination with the same URL parser used at dispatch.
+        # urlsplit().hostname alone accepts malformed ports, and HTTPX
+        # accepts out-of-range numeric ports until the network layer.
+        try:
+            port = url.port
+            httpx.URL(self.endpoint)
+        except (ValueError, httpx.InvalidURL):
+            raise ValueError("model endpoint URL or port is invalid") from None
+        if port == 0 or any(char.isspace() for char in url.hostname):
+            raise ValueError("model endpoint host or port is invalid")
         if url.query:
             # Azure's versioned Chat Completions endpoint needs a URL query.
             # Allow that non-secret parameter, never credentials in the URL.
