@@ -104,6 +104,10 @@ def _directory_revision(directory: int) -> list[int]:
     return [int(info.st_dev), int(info.st_ino), int(info.st_mtime_ns), int(info.st_ctime_ns)]
 
 
+def _cursor_path_digest(path: str) -> str:
+    return hashlib.sha256(json.dumps(path, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
 def _page_start(cursor: str | None, path: str, revision: list[int]) -> tuple[int, str | None, bool]:
     """Return the offset, optional changed-directory anchor, and change status."""
     if cursor is None:
@@ -115,18 +119,20 @@ def _page_start(cursor: str | None, path: str, revision: list[int]) -> tuple[int
         value = json.loads(raw)
     except (ValueError, UnicodeError, binascii.Error):
         raise FileAccessError("invalid_directory_cursor") from None
-    if (not isinstance(value, dict) or value.get("v") not in (1, 2)
-            or value.get("path") != path
+    if (not isinstance(value, dict) or value.get("v") not in (1, 2, 3)
+            or (value.get("path_sha256") != _cursor_path_digest(path) if value.get("v") == 3
+                else value.get("path") != path)
             or type(value.get("offset")) is not int or value["offset"] < 1):
         raise FileAccessError("invalid_directory_cursor")
     anchor = value.get("after")
-    if value["v"] == 2 and (not isinstance(anchor, str) or not 1 <= len(anchor) <= 255
-                             or "/" in anchor or "\x00" in anchor):
+    if (value["v"] == 2 or (value["v"] == 3 and "after" in value)) and (
+            not isinstance(anchor, str) or not 1 <= len(anchor) <= 255
+            or "/" in anchor or "\x00" in anchor):
         raise FileAccessError("invalid_directory_cursor")
     if value.get("revision") != revision:
         # Resume at the last observed filename when it still exists. Older
         # v1 cursors lack that anchor and visibly restart from the beginning.
-        return 0, anchor if value["v"] == 2 else None, True
+        return 0, anchor if value["v"] in (2, 3) else None, True
     return value["offset"], None, False
 
 
@@ -137,6 +143,16 @@ def _page_cursor(path: str, offset: int, revision: list[int], after: str | None)
     value = {"v": 1, "path": path, "offset": offset, "revision": revision}
     if after is not None:
         value.update(v=2, after=after)
+    body = json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+    cursor = base64.urlsafe_b64encode(body.encode("utf-8")).decode("ascii").rstrip("=")
+    if len(cursor) <= 4096:
+        return cursor
+    # Long Unicode directories can otherwise produce a cursor that our own
+    # API and native tool reject. Bind the exact path without repeating it.
+    value = {"v": 3, "path_sha256": _cursor_path_digest(path),
+             "offset": offset, "revision": revision}
+    if after is not None:
+        value["after"] = after
     body = json.dumps(value, separators=(",", ":"), ensure_ascii=True)
     return base64.urlsafe_b64encode(body.encode("utf-8")).decode("ascii").rstrip("=")
 

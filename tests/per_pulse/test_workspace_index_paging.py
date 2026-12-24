@@ -4,6 +4,7 @@ Local files and scopes below are explicit synthetic fixtures.
 """
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -128,3 +129,28 @@ def test_native_browse_forged_cursor_cannot_probe_unlisted_anchor(tmp_path):
 def test_native_browse_rejects_invalid_cursor_shape(cursor):
     with pytest.raises(ProviderProtocolError):
         workspace_index.validate({"path": "", "cursor": cursor})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Deep fixture uses POSIX path lengths")
+def test_native_browse_long_unicode_directory_reaches_later_sources(tmp_path):
+    path = "/".join(["資料" * 35] * 11)
+    root = tmp_path / path
+    root.mkdir(parents=True)
+    for number in range(73):
+        (root / f"source-{number:03d}.txt").write_text(f"Original {number}", encoding="utf-8")
+    observed, cursor = [], None
+    for _ in range(80):
+        page = _browse(tmp_path, path=path, **({"cursor": cursor} if cursor else {}))
+        assert page["entries"]
+        assert not page["restarted_due_to_change"]
+        observed.extend(page["entries"])
+        cursor = page["nextCursor"]
+        if not cursor:
+            break
+        assert len(cursor) <= 4096
+    else:
+        pytest.fail("Native long-directory listing did not finish")
+    names = [row["name"] for row in observed]
+    assert len(names) == len(set(names)) == 73
+    assert set(names) == {f"source-{number:03d}.txt" for number in range(73)}
+    assert (tmp_path / observed[-1]["path"]).read_text(encoding="utf-8").startswith("Original ")
