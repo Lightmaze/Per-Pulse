@@ -240,8 +240,10 @@ def test_correct_invalid_endpoint_and_continue_with_the_same_transport(
     adapter = ChatHTTPModelAdapter(config, transport=httpx.MockTransport(reply))
     try:
         events = list(adapter.stream(ModelRequest(
-            scope, ({"role": "user", "content": "Continue the Work."},), (), 0,
+            scope.for_turn("first-work-turn"),
+            ({"role": "user", "content": "Continue the Work."},), (), 0,
         )))
+        assert "".join(event.text for event in events if event.kind is ModelDeltaKind.TEXT) == "Ready."
         assert events[-1].kind is ModelDeltaKind.DONE
         assert len(sent) == 1
     finally:
